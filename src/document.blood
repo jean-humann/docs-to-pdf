@@ -4,13 +4,14 @@ namespace docs_to_pdf
 // Pure Document Assembler (caps: [])
 // Builds Cover, Table of Contents, deterministic heading IDs, cross-page
 // internal PDF jump links (#336), native CSS3 @page / @page :first headers &
-// footers, and a clean publication-grade print stylesheet for bloodpdf.
+// footers, and v1-faithful publication-grade print stylesheets for bloodpdf.
 // ============================================================================
 
 pub struct TocEntry {
     pub level: u8
     pub id: str
     pub text: str
+    pub html: str
 }
 
 pub struct PageAnchorEntry {
@@ -35,8 +36,50 @@ priv fn heading_level_from_tag(tag_lower: str) -> u8 {
     0u8
 }
 
+/// Serializes the inner contents of a heading for TOC display, preserving inline
+/// `<svg class="dtp-emoji">` vector icons and inline `<code>`, while unwrapping `<a>` tags
+/// so TOC links never nest `<a>` inside `<a>`.
+priv fn serialize_heading_inner_for_toc(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes.Bytes, depth: u64) {
+    if depth > 32 {
+        return
+    }
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    let kind = tree.nodes[idx].kind
+    if kind == bloodpdf.NodeKind.Comment {
+        return
+    }
+    if kind == bloodpdf.NodeKind.Text {
+        out.push_str(escape_html_raw_only(tree.nodes[idx].text))
+        return
+    }
+    if kind == bloodpdf.NodeKind.Element {
+        let tag = tree.nodes[idx].tag
+        let tag_lower = std.text.ascii_lower_str(tag)
+        if tag_lower == "svg" {
+            let empty_ids = Map.new<u32, str>()
+            let empty_hrefs = Map.new<u32, str>()
+            reserialize_with_overrides(tree, node_id, empty_ids, empty_hrefs, mut out, 0)
+            return
+        }
+        if tag_lower == "code" {
+            out.push_str("<code>")
+            for cid in tree.nodes[idx].children {
+                serialize_heading_inner_for_toc(tree, cid, mut out, depth + 1)
+            }
+            out.push_str("</code>")
+            return
+        }
+    }
+    for cid in tree.nodes[idx].children {
+        serialize_heading_inner_for_toc(tree, cid, mut out, depth + 1)
+    }
+}
+
 /// Processes a single page's HTML through `bloodpdf.parse_html`, assigns deterministic
-/// page-namespaced heading IDs (`{page_slug}--{slug}-{idx}`), records TOC entries (h1..h3),
+/// page-namespaced heading IDs (`{page_slug}--{slug}-{idx}`), records TOC entries (h1..h4),
 /// and maps original heading IDs -> rewritten IDs for internal PDF link resolution.
 priv fn index_and_rewrite_page_headings(
     page_html: str,
@@ -82,11 +125,17 @@ priv fn index_and_rewrite_page_headings(
                         heading_map.insert(text_slug, new_id.clone())
                     }
 
-                    if lvl <= 3u8 {
+                    if lvl <= 4u8 {
+                        let toc_inner_buf = std.bytes.Bytes.new()
+                        for cid in tree.nodes[idx].children {
+                            serialize_heading_inner_for_toc(tree, cid, mut toc_inner_buf, 0)
+                        }
+                        let rich_html = std.text.from_utf8_lossy(toc_inner_buf.view_of()).trim()
                         toc.push(TocEntry {
                             level: lvl
                             id: new_id
-                            text
+                            text: text.clone()
+                            html: if rich_html.is_empty() { escape_html_raw_only(text) } else { rich_html }
                         })
                     }
                 }
@@ -200,7 +249,7 @@ priv fn reserialize_with_overrides(
         return
     }
     if kind == bloodpdf.NodeKind.Text {
-        out.push_str(escape_html_text(tree.nodes[idx].text))
+        out.push_str(escape_html_raw_only(tree.nodes[idx].text))
         return
     }
     if kind == bloodpdf.NodeKind.Document {
@@ -288,7 +337,6 @@ pub fn template_to_css_content(raw_template: str, doc_title: str) -> str {
     if trimmed.is_empty() {
         return "none"
     }
-    // Strip simple HTML tags while keeping Puppeteer placeholder spans
     let normalized = trimmed
         .replace("<span class=\"pageNumber\"></span>", "{page}")
         .replace("<span class='pageNumber'></span>", "{page}")
@@ -370,6 +418,134 @@ priv fn css_quote(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// Extracts the light-mode primary brand/accent color from site CSS across common
+/// documentation frameworks (Infima/Docusaurus, VitePress, MkDocs Material, Starlight,
+/// Tailwind/Mintlify/Nextra, generic CSS vars), falling back to a neutral link blue.
+pub fn detect_accent_color(site_css: str) -> str {
+    if !site_css.is_empty() {
+        let needles: Vec<str> = [
+            "--ifm-color-primary:",
+            "--vp-c-brand-1:",
+            "--vp-c-brand:",
+            "--md-primary-fg-color:",
+            "--sl-color-accent:",
+            "--color-primary:",
+            "--brand-color:",
+            "--accent-color:",
+            "--primary-color:",
+        ]
+        for needle in needles {
+            let pos = 0u64
+            let found_color = ""
+            while pos < site_css.len() {
+                let rel = try {
+                    site_css[pos..site_css.len()].find(needle)?
+                } catch {
+                    NotFound => break
+                }
+                let val_start = pos + rel + needle.len()
+                let val_end = val_start
+                while val_end < site_css.len() && site_css.byte(val_end) != ';' && site_css.byte(val_end) != '}' {
+                    val_end += 1
+                }
+                let candidate = site_css[val_start..val_end].trim()
+                // Skip dark-theme block overrides
+                let ctx_start = if pos + rel > 96 { pos + rel - 96 } else { 0 }
+                let ctx_raw = site_css[ctx_start..(pos + rel)].clone()
+                let ctx = std.text.ascii_lower_str(ctx_raw)
+                if !candidate.is_empty()
+                    && !ctx.contains("dark")
+                    && (candidate.starts_with("#") || candidate.starts_with("rgb") || candidate.starts_with("hsl"))
+                {
+                    found_color = candidate.clone()
+                }
+                pos = val_end
+            }
+            if !found_color.is_empty() {
+                return found_color
+            }
+        }
+    }
+    "#2563eb"
+}
+
+/// Strips web-only `::-webkit-scrollbar*` / `::-moz-scrollbar*` pseudo-element rules
+/// from site CSS (which paged engines otherwise apply directly to the host element,
+/// e.g. shrinking scrollable `<pre>` containers to scrollbar width `7px`).
+pub fn sanitize_site_css(css: str) -> str {
+    strip_scrollbar_pseudo_rules(css)
+}
+
+priv fn strip_scrollbar_pseudo_rules(css: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(css.len())
+    let n = css.len()
+    let i = 0u64
+    let seg_start = 0u64
+
+    while i < n {
+        let b = css.byte(i)
+        if b == '{' {
+            // Check whether this `{ ... }` block is a leaf rule (no nested `{`)
+            let j = i + 1
+            let has_nested = false
+            let in_quote = 0u8
+            while j < n {
+                let c = css.byte(j)
+                if in_quote != 0u8 {
+                    if c == '\\' && j + 1 < n {
+                        j += 2
+                        continue
+                    }
+                    if c == in_quote {
+                        in_quote = 0u8
+                    }
+                } else {
+                    if c == '"' || c == '\'' {
+                        in_quote = c
+                    } else if c == '{' {
+                        has_nested = true
+                        break
+                    } else if c == '}' {
+                        break
+                    }
+                }
+                j += 1
+            }
+
+            if !has_nested && j < n && css.byte(j) == '}' {
+                let header = css[seg_start..i].clone()
+                let lower_hdr = std.text.ascii_lower_str(header)
+                if lower_hdr.contains("-webkit-scrollbar") || lower_hdr.contains("-moz-scrollbar") {
+                    i = j + 1
+                    seg_start = i
+                    continue
+                }
+                out.push_str(css[seg_start..(j + 1)])
+                i = j + 1
+                seg_start = i
+                continue
+            } else {
+                // Container block (@media, @layer, @supports, etc.): emit header + `{` and continue inside
+                out.push_str(css[seg_start..(i + 1)])
+                i += 1
+                seg_start = i
+                continue
+            }
+        }
+        if b == '}' || b == ';' {
+            out.push_str(css[seg_start..(i + 1)])
+            i += 1
+            seg_start = i
+            continue
+        }
+        i += 1
+    }
+    if seg_start < n {
+        out.push_str(css[seg_start..n])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Builds the complete, self-contained HTML5 + CSS3 Paged Media document ready for `bloodpdf`.
 pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
     let doc_title = if !cfg.cover_title.is_empty() {
@@ -427,14 +603,14 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
         content_buf.push_str("\n</section>\n")
     }
 
-    // Build Cover HTML
+    // Build Cover HTML (matches docs-to-pdf v1 centered cover aesthetic)
     let cover_html = if cfg.disable_cover {
         ""
     } else {
-        build_cover_html(doc_title, cfg.cover_sub, crawl.cover_image_html, crawl.pages.len())
+        build_cover_html(doc_title, cfg.cover_sub, crawl.cover_image_html)
     }
 
-    // Build Table of Contents HTML
+    // Build Table of Contents HTML (matches docs-to-pdf v1 bulleted indented TOC)
     let toc_html = if cfg.disable_toc || toc.is_empty() {
         ""
     } else {
@@ -443,16 +619,22 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
 
     // Build CSS3 @page rules (native headers/footers & @page :first cover exclusion!)
     let page_css = build_page_css(cfg, doc_title)
+    let accent = detect_accent_color(crawl.site_css)
 
     let html_buf = std.bytes.Bytes.new()
-    html_buf.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>")
+    html_buf.push_str("<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"light\">\n<head>\n<meta charset=\"utf-8\">\n<title>")
     html_buf.push_str(escape_html_text(doc_title))
-    html_buf.push_str("</title>\n<style>\n")
+    html_buf.push_str("</title>\n")
     if !crawl.site_css.is_empty() {
-        html_buf.push_str(crawl.site_css)
-        html_buf.push_str("\n")
+        let safe_site_css = sanitize_site_css(crawl.site_css)
+        html_buf.push_str("<style>\n")
+        html_buf.push_str(safe_site_css)
+        html_buf.push_str("\n</style>\n<style>\n")
+        html_buf.push_str(site_css_print_hardening_css(accent))
+    } else {
+        html_buf.push_str("<style>\n")
+        html_buf.push_str(default_print_css(accent))
     }
-    html_buf.push_str(default_print_css())
     html_buf.push_str("\n")
     html_buf.push_str(page_css)
     if !cfg.css_style.is_empty() {
@@ -478,21 +660,14 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
     }
 }
 
-priv fn build_cover_html(title: str, subtitle: str, cover_image_html: str, page_count: u64) -> str {
+priv fn build_cover_html(title: str, subtitle: str, cover_image_html: str) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("<div class=\"dtp-cover\">\n")
-    out.push_str("  <div class=\"dtp-cover-accent\"></div>\n")
-    if !cover_image_html.is_empty() {
-        out.push_str("  ")
-        out.push_str(cover_image_html)
-        out.push_str("\n")
-    }
+    out.push_str("<div class=\"pdf-cover dtp-cover\">\n")
     out.push_str("  <div class=\"dtp-cover-title\">")
-    out.push_str(escape_html_text(title))
+    out.push_str(escape_html_text_rich(title))
     out.push_str("</div>\n")
     if !subtitle.is_empty() {
-        // Allow intentional <br/> / <br> line breaks in --coverSub (matches docs-to-pdf v1)
-        let sub_escaped = escape_html_text(subtitle)
+        let sub_escaped = escape_html_text_rich(subtitle)
             .replace("&lt;br/&gt;", "<br/>")
             .replace("&lt;br /&gt;", "<br/>")
             .replace("&lt;br&gt;", "<br/>")
@@ -500,32 +675,33 @@ priv fn build_cover_html(title: str, subtitle: str, cover_image_html: str, page_
         out.push_str(sub_escaped)
         out.push_str("</div>\n")
     }
-    out.push_str("  <div class=\"dtp-cover-meta\">")
-    out.push_u64(page_count)
-    if page_count == 1 {
-        out.push_str(" documentation page")
-    } else {
-        out.push_str(" documentation pages")
+    if !cover_image_html.is_empty() {
+        out.push_str("  ")
+        out.push_str(cover_image_html)
+        out.push_str("\n")
     }
-    out.push_str(" &middot; Generated with docs-to-pdf (Blood + bloodpdf)</div>\n")
     out.push_str("</div>\n")
     std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn build_toc_html(toc_title: str, entries: [TocEntry]) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("<nav class=\"dtp-toc\">\n")
-    out.push_str("  <div class=\"dtp-toc-title\">")
-    out.push_str(escape_html_text(toc_title))
-    out.push_str("</div>\n")
+    out.push_str("<nav class=\"toc-page dtp-toc\">\n")
+    if !toc_title.is_empty() {
+        out.push_str("  <div class=\"toc-header dtp-toc-title\">")
+        out.push_str(escape_html_text_rich(toc_title))
+        out.push_str("</div>\n")
+    }
     out.push_str("  <ul class=\"dtp-toc-list\">\n")
     for e in entries {
-        out.push_str("    <li class=\"dtp-toc-item dtp-toc-l")
+        out.push_str("    <li class=\"toc-item toc-item-")
+        out.push_u64(e.level.to_u64())
+        out.push_str(" dtp-toc-item dtp-toc-l")
         out.push_u64(e.level.to_u64())
         out.push_str("\"><a href=\"#")
         out.push_str(escape_html_attr(e.id))
         out.push_str("\">")
-        out.push_str(escape_html_text(e.text))
+        out.push_str(e.html)
         out.push_str("</a></li>\n")
     }
     out.push_str("  </ul>\n</nav>\n")
@@ -533,39 +709,40 @@ priv fn build_toc_html(toc_title: str, entries: [TocEntry]) -> str {
 }
 
 priv fn build_page_css(cfg: Config, doc_title: str) -> str {
-    let header_content = if !cfg.header_template.is_empty() {
-        template_to_css_content(cfg.header_template, doc_title)
-    } else {
-        css_quote(doc_title)
-    }
-    let footer_content = if !cfg.footer_template.is_empty() {
-        template_to_css_content(cfg.footer_template, doc_title)
-    } else {
-        "\"Page \" counter(page) \" / \" counter(pages)"
+    let has_header = !cfg.header_template.trim().is_empty()
+    let has_footer = !cfg.footer_template.trim().is_empty()
+    if !has_header && !has_footer {
+        return ""
     }
 
     let out = std.bytes.Bytes.new()
     out.push_str("@page {\n")
-    out.push_str("  @top-center {\n")
-    out.push_str("    content: ")
-    out.push_str(header_content)
-    out.push_str(";\n")
-    out.push_str("    font-family: \"DocsSans\", Helvetica, Arial, sans-serif;\n")
-    out.push_str("    font-size: 8pt;\n")
-    out.push_str("    color: #64748b;\n")
-    out.push_str("  }\n")
-    out.push_str("  @bottom-center {\n")
-    out.push_str("    content: ")
-    out.push_str(footer_content)
-    out.push_str(";\n")
-    out.push_str("    font-family: \"DocsSans\", Helvetica, Arial, sans-serif;\n")
-    out.push_str("    font-size: 8pt;\n")
-    out.push_str("    color: #64748b;\n")
-    out.push_str("  }\n")
+    if has_header {
+        let header_content = template_to_css_content(cfg.header_template, doc_title)
+        out.push_str("  @top-center {\n")
+        out.push_str("    content: ")
+        out.push_str(header_content)
+        out.push_str(";\n")
+        out.push_str("    font-family: \"DocsSans\", Helvetica, Arial, sans-serif;\n")
+        out.push_str("    font-size: 8pt;\n")
+        out.push_str("    color: #64748b;\n")
+        out.push_str("  }\n")
+    }
+    if has_footer {
+        let footer_content = template_to_css_content(cfg.footer_template, doc_title)
+        out.push_str("  @bottom-center {\n")
+        out.push_str("    content: ")
+        out.push_str(footer_content)
+        out.push_str(";\n")
+        out.push_str("    font-family: \"DocsSans\", Helvetica, Arial, sans-serif;\n")
+        out.push_str("    font-size: 8pt;\n")
+        out.push_str("    color: #64748b;\n")
+        out.push_str("  }\n")
+    }
     out.push_str("}\n")
 
     // Native CSS3 @page :first replaces Puppeteer's double-render + pdf-lib page swap!
-    if !cfg.disable_cover && (cfg.exclude_cover_page_header_footer || cfg.header_template.is_empty()) {
+    if !cfg.disable_cover && cfg.exclude_cover_page_header_footer {
         out.push_str("@page :first {\n")
         out.push_str("  @top-center { content: none; }\n")
         out.push_str("  @bottom-center { content: none; }\n")
@@ -574,251 +751,681 @@ priv fn build_page_css(cfg: Config, doc_title: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Clean, publication-grade print stylesheet tailored for bloodpdf's CSS3 Paged Media engine.
-pub fn default_print_css() -> str {
+/// Print-hardening compatibility CSS appended after remote/local `--includeSiteCss`
+/// so web-only rules (floated code blocks, scroll overflow, WOFF2 web-font stacks,
+/// hover permalink anchors, block-scrolled tables) render cleanly in `bloodpdf`
+/// across all documentation frameworks while preserving the site's visual theme.
+pub fn site_css_print_hardening_css(accent: str) -> str {
     """
-    * { box-sizing: border-box; }
-    body {
-      font-family: "DocsSans", Helvetica, Arial, sans-serif;
-      font-size: 10pt;
-      line-height: 1.55;
-      color: #1e293b;
-      margin: 0;
-      padding: 0;
+    :root {
+      --ifm-font-family-base: "DocsSans", Helvetica, Arial, sans-serif;
+      --ifm-font-family-monospace: "DocsMono", Courier, monospace;
+      --vp-font-family-base: "DocsSans", Helvetica, Arial, sans-serif;
+      --vp-font-family-mono: "DocsMono", Courier, monospace;
+      --md-text-font: "DocsSans", Helvetica, Arial, sans-serif;
+      --md-code-font: "DocsMono", Courier, monospace;
+      --sl-font: "DocsSans", Helvetica, Arial, sans-serif;
+      --sl-font-mono: "DocsMono", Courier, monospace;
+      --dtp-accent: $accent;
     }
-
-    /* Cover Page */
+    html, body {
+      font-family: "DocsSans", Helvetica, Arial, sans-serif !important;
+      background: #ffffff !important;
+      color: #1c1e21 !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      overflow: visible !important;
+      height: auto !important;
+    }
+    /* Cover Page (v1-compatible centered cover) */
     .dtp-cover {
       page-break-after: always;
       break-after: page;
-      padding-top: 90pt;
-      padding-left: 12pt;
-      padding-right: 12pt;
-    }
-    .dtp-cover-accent {
-      width: 56pt;
-      height: 5pt;
-      background-color: #2563eb;
-      border-radius: 3pt;
-      margin-bottom: 24pt;
-    }
-    .dtp-cover-logo {
-      margin-bottom: 22pt;
-    }
-    .dtp-cover-logo img,
-    .dtp-cover-svg svg {
-      max-width: 140pt;
-      max-height: 90pt;
-      height: auto;
+      padding-top: 215pt;
+      text-align: center;
     }
     .dtp-cover-title {
-      font-size: 28pt;
+      font-size: 24pt;
       font-weight: 700;
-      line-height: 1.18;
-      color: #0f172a;
-      margin-bottom: 14pt;
+      line-height: 1.25;
+      color: #1c1e21;
+      margin: 0 0 12pt 0;
     }
     .dtp-cover-sub {
       font-size: 13pt;
-      line-height: 1.5;
-      color: #475569;
-      margin-bottom: 32pt;
+      font-weight: 700;
+      line-height: 1.45;
+      color: #1c1e21;
+      margin: 0 0 20pt 0;
     }
-    .dtp-cover-meta {
-      margin-top: 48pt;
-      padding-top: 14pt;
-      border-top: 1pt solid #e2e8f0;
-      font-size: 9pt;
-      color: #64748b;
+    .dtp-cover-logo {
+      margin: 18pt auto 0 auto;
+      text-align: center;
     }
-
-    /* Table of Contents */
+    .dtp-cover-logo img,
+    .dtp-cover-svg svg {
+      max-width: 190pt;
+      max-height: 190pt;
+      height: auto;
+      display: inline-block;
+    }
+    /* Table of Contents (v1-compatible bulleted indented TOC) */
     .dtp-toc {
       page-break-after: always;
       break-after: page;
     }
     .dtp-toc-title {
-      font-size: 17pt;
+      font-size: 22pt;
       font-weight: 700;
-      color: #0f172a;
-      padding-bottom: 6pt;
-      margin-bottom: 10pt;
-      border-bottom: 1.5pt solid #e2e8f0;
+      color: #1c1e21;
+      margin: 0 0 14pt 0;
     }
     .dtp-toc-list {
+      margin: 0;
+      padding: 0;
       list-style: none;
+    }
+    .dtp-toc-item {
+      margin: 3.5pt 0;
+      line-height: 1.4;
+      font-size: 9.8pt;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .dtp-toc-item a {
+      color: $accent;
+      text-decoration: none;
+    }
+    .dtp-toc-l1 { list-style: none; margin-left: 0; margin-top: 6pt; }
+    .dtp-toc-l2 { list-style: disc; margin-left: 16pt; }
+    .dtp-toc-l3 { list-style: disc; margin-left: 30pt; }
+    .dtp-toc-l4 { list-style: disc; margin-left: 44pt; }
+    /* Document Sections & Pagination Hygiene */
+    .dtp-doc-page + .dtp-doc-page {
+      page-break-before: always;
+      break-before: page;
+    }
+    h1, h2, h3, h4, h5, h6 {
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    /* Hide web-only hover permalink anchors across doc frameworks */
+    a.hash-link,
+    a.header-anchor,
+    a.headerlink,
+    a.anchor-link,
+    a.sl-anchor-link {
+      display: none !important;
+    }
+    /* Generic print hardening for code blocks, line numbers & syntax highlighters */
+    [class*="codeBlockTitle"],
+    [class*="code-title"] {
+      page-break-after: avoid !important;
+      break-after: avoid !important;
+    }
+    [class*="codeBlockContainer"],
+    .theme-code-block,
+    figure {
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+    }
+    pre {
+      font-family: "DocsMono", Courier, monospace !important;
+      white-space: pre-wrap !important;
+      word-break: break-word !important;
+      overflow: visible !important;
+      display: block !important;
+      width: auto !important;
+      height: auto !important;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    pre code {
+      font-family: "DocsMono", Courier, monospace !important;
+      float: none !important;
+      display: block !important;
+      min-width: 0 !important;
+      width: auto !important;
+      white-space: pre-wrap !important;
+      word-break: break-word !important;
+    }
+    pre code[class*="Numbering"],
+    pre code[class*="numbering"] {
+      display: table !important;
+      width: 100% !important;
+    }
+    .token-line {
+      display: block;
+      min-height: 1.4em;
+    }
+    .token-line br {
+      display: none !important;
+    }
+    [class*="codeLine_"] {
+      display: table-row !important;
+    }
+    [class*="lineNumber"],
+    [class*="LineNumber"],
+    .line-number,
+    .lineno {
+      display: table-cell !important;
+      width: 24pt !important;
+      padding-right: 10pt !important;
+      text-align: right !important;
+      color: #94a3b8 !important;
+      user-select: none;
+    }
+    [class*="lineNumber"]::before,
+    [class*="LineNumber"]::before,
+    .line-number::before,
+    .lineno::before {
+      content: none !important;
+      display: none !important;
+    }
+    [class*="codeLineContent"] {
+      display: table-cell !important;
+    }
+    /* Generic callouts, admonitions & tabs across frameworks */
+    .admonition,
+    .theme-admonition,
+    [class*="admonition_"],
+    .custom-block,
+    .starlight-aside,
+    .callout,
+    .markdown-alert {
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+    }
+    [class*="admonitionHeading"] {
+      display: block !important;
+    }
+    [class*="admonitionIcon"] {
+      display: inline-block !important;
+      width: 12pt !important;
+      height: 12pt !important;
+      vertical-align: -2pt !important;
+      margin-right: 5pt !important;
+    }
+    [class*="browserWindow_"],
+    [class*="playgroundContainer"] {
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+    }
+    ul.tabs,
+    [role="tablist"] {
+      page-break-after: avoid !important;
+      break-after: avoid !important;
+    }
+    [class*="themedComponent--dark"],
+    .dark-only,
+    .only-dark,
+    img[src$="#gh-dark-mode-only"],
+    img[src$="#only-dark"] {
+      display: none !important;
+    }
+    /* Inline SVG, Icons & Vector Emoji sizing */
+    .dtp-inline-svg {
+      display: block;
+      margin: 12pt 0;
+    }
+    .dtp-inline-svg svg {
+      max-width: 100%;
+      height: auto;
+      display: block;
+    }
+    svg.dtp-emoji {
+      display: inline-block !important;
+      width: 11pt !important;
+      height: 11pt !important;
+      vertical-align: -1.5pt !important;
+      margin: 0 2pt 0 0 !important;
+    }
+    h1 svg.dtp-emoji { width: 20pt !important; height: 20pt !important; vertical-align: -3pt !important; }
+    h2 svg.dtp-emoji { width: 15pt !important; height: 15pt !important; vertical-align: -2pt !important; }
+    h3 svg.dtp-emoji { width: 12pt !important; height: 12pt !important; vertical-align: -1.5pt !important; }
+    [class*="admonitionIcon"] svg {
+      width: 12pt !important;
+      height: 12pt !important;
+      display: inline-block !important;
+    }
+    button svg,
+    a svg:not(.dtp-emoji) {
+      max-width: 10pt !important;
+      max-height: 10pt !important;
+      display: inline-block !important;
+      vertical-align: middle;
+    }
+    img {
+      max-width: 100% !important;
+      height: auto !important;
+    }
+    table {
+      display: table !important;
+      width: 100% !important;
+      border-collapse: collapse !important;
+    }
+    thead {
+      display: table-header-group;
+    }
+    tr {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    """
+}
+
+/// Clean, v1-faithful publication stylesheet tailored for bloodpdf's CSS3 Paged Media engine.
+pub fn default_print_css(accent: str) -> str {
+    """
+    * { box-sizing: border-box; }
+    body {
+      font-family: "DocsSans", Helvetica, Arial, sans-serif;
+      font-size: 10.5pt;
+      line-height: 1.62;
+      color: #1c1e21;
       margin: 0;
       padding: 0;
     }
+
+    /* Cover Page (matches docs-to-pdf v1 centered cover layout) */
+    .dtp-cover {
+      page-break-after: always;
+      break-after: page;
+      padding-top: 215pt;
+      text-align: center;
+    }
+    .dtp-cover-title {
+      font-size: 24pt;
+      font-weight: 700;
+      line-height: 1.25;
+      color: #1c1e21;
+      margin: 0 0 12pt 0;
+    }
+    .dtp-cover-sub {
+      font-size: 13pt;
+      font-weight: 700;
+      line-height: 1.45;
+      color: #1c1e21;
+      margin: 0 0 20pt 0;
+    }
+    .dtp-cover-logo {
+      margin: 18pt auto 0 auto;
+      text-align: center;
+    }
+    .dtp-cover-logo img,
+    .dtp-cover-svg svg {
+      max-width: 190pt;
+      max-height: 190pt;
+      height: auto;
+      display: inline-block;
+    }
+
+    /* Table of Contents (matches docs-to-pdf v1 bulleted indented TOC) */
+    .dtp-toc {
+      page-break-after: always;
+      break-after: page;
+    }
+    .dtp-toc-title {
+      font-size: 22pt;
+      font-weight: 700;
+      color: #1c1e21;
+      margin: 0 0 14pt 0;
+    }
+    .dtp-toc-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
     .dtp-toc-item {
-      margin: 1.8pt 0;
-      line-height: 1.32;
+      margin: 3.5pt 0;
+      line-height: 1.4;
+      font-size: 9.8pt;
+      page-break-inside: avoid;
+      break-inside: avoid;
     }
     .dtp-toc-item a {
-      color: #1e293b;
+      color: $accent;
       text-decoration: none;
     }
     .dtp-toc-l1 {
-      font-weight: 700;
-      font-size: 9.8pt;
+      list-style: none;
+      margin-left: 0;
       margin-top: 6pt;
-      color: #0f172a;
     }
     .dtp-toc-l2 {
-      padding-left: 14pt;
-      font-size: 8.9pt;
-      color: #334155;
+      list-style: disc;
+      margin-left: 16pt;
     }
     .dtp-toc-l3 {
-      padding-left: 28pt;
-      font-size: 8.3pt;
-      color: #64748b;
+      list-style: disc;
+      margin-left: 30pt;
+    }
+    .dtp-toc-l4 {
+      list-style: disc;
+      margin-left: 44pt;
     }
 
     /* Document Sections */
     .dtp-doc-page {
-      margin-bottom: 24pt;
+      margin-bottom: 18pt;
     }
     .dtp-doc-page + .dtp-doc-page {
       page-break-before: always;
       break-before: page;
     }
 
-    /* Typography */
+    /* Typography (Infima / Docusaurus scale) */
     h1, h2, h3, h4, h5, h6 {
-      color: #0f172a;
+      color: #1c1e21;
       font-weight: 700;
       line-height: 1.25;
       page-break-after: avoid;
       break-after: avoid;
-      margin-top: 18pt;
-      margin-bottom: 7pt;
+      margin-top: 20pt;
+      margin-bottom: 9pt;
     }
     h1 {
-      font-size: 20pt;
-      margin-top: 0;
-      padding-bottom: 6pt;
-      border-bottom: 1pt solid #e2e8f0;
+      font-size: 27pt;
+      margin-top: 4pt;
+      margin-bottom: 14pt;
     }
-    h2 { font-size: 14.5pt; }
-    h3 { font-size: 12pt; }
-    h4 { font-size: 10.5pt; }
+    h2 { font-size: 18pt; }
+    h3 { font-size: 13.5pt; }
+    h4 { font-size: 11pt; }
     p {
       margin-top: 0;
-      margin-bottom: 8.5pt;
+      margin-bottom: 10pt;
       orphans: 3;
       widows: 3;
     }
     a {
-      color: #2563eb;
+      color: $accent;
       text-decoration: none;
+    }
+    a.hash-link,
+    a.header-anchor,
+    a.headerlink,
+    a.anchor-link,
+    a.sl-anchor-link {
+      display: none !important;
     }
     ul, ol {
       margin-top: 0;
-      margin-bottom: 9pt;
-      padding-left: 18pt;
+      margin-bottom: 10pt;
+      padding-left: 20pt;
     }
     li {
-      margin-bottom: 3pt;
+      margin-bottom: 3.5pt;
+      page-break-inside: avoid;
+      break-inside: avoid;
     }
     hr {
       border: none;
-      border-top: 1pt solid #e2e8f0;
-      margin: 14pt 0;
+      border-top: 1pt solid #dadde1;
+      margin: 16pt 0;
     }
 
-    /* Code */
+    /* Code Blocks (Infima / Prism flat clean aesthetic) */
     code {
       font-family: "DocsMono", Courier, monospace;
-      font-size: 8.6pt;
-      background-color: #f1f5f9;
-      color: #0f172a;
+      font-size: 0.85em;
+      background-color: #f3f4f6;
+      color: #1c1e21;
       padding: 1pt 3.5pt;
-      border-radius: 2.5pt;
+      border-radius: 3pt;
+      border: 0.4pt solid #e5e7eb;
+    }
+    [class*="codeBlockContainer"],
+    .theme-code-block {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="codeBlockTitle"] {
+      font-family: "DocsMono", Courier, monospace;
+      font-size: 8.2pt;
+      font-weight: 600;
+      color: #374151;
+      background-color: #ebedf0;
+      padding: 5pt 11pt;
+      border-top-left-radius: 5pt;
+      border-top-right-radius: 5pt;
+      border-bottom: 0.6pt solid #dadde1;
+      margin-top: 10pt;
+      margin-bottom: 0;
+      page-break-after: avoid;
+      break-after: avoid;
     }
     pre {
       font-family: "DocsMono", Courier, monospace;
-      font-size: 8.2pt;
-      line-height: 1.45;
-      background-color: #f8fafc;
-      border: 0.75pt solid #cbd5e1;
-      border-left: 3pt solid #3b82f6;
-      border-radius: 4pt;
-      padding: 9pt 11pt;
+      font-size: 8.5pt;
+      line-height: 1.5;
+      background-color: #f6f7f8;
+      color: #1c1e21;
+      border-radius: 5pt;
+      padding: 10pt 12pt;
       margin: 10pt 0;
       white-space: pre-wrap;
       word-break: break-word;
       page-break-inside: avoid;
       break-inside: avoid;
     }
+    [class*="codeBlockTitle"] + div pre,
+    [class*="codeBlockTitle"] + pre {
+      margin-top: 0;
+      border-top-left-radius: 0;
+      border-top-right-radius: 0;
+    }
     pre code {
       background-color: transparent;
+      border: none;
       padding: 0;
       border-radius: 0;
-      font-size: 8.2pt;
+      font-size: 8.5pt;
+      display: block;
+    }
+    pre.prism-code,
+    [class*="playgroundEditor"] pre {
+      font-family: "DocsMono", Courier, monospace !important;
+    }
+    .token-line {
+      display: block;
+      min-height: 1.4em;
+    }
+    .token-line br {
+      display: none;
+    }
+    .theme-code-block-highlighted-line {
+      background-color: #e5e7eb;
+      display: block;
+      margin: 0 -12pt;
+      padding: 0 12pt;
+    }
+    .code-block-error-line {
+      background-color: #fee2e2;
+      border-left: 3pt solid #ef4444;
+      display: block;
+      margin: 0 -12pt;
+      padding: 0 9pt;
+    }
+    [class*="codeBlockLinesWithNumbering"] {
+      display: table;
+      width: 100%;
+    }
+    [class*="codeLine_"] {
+      display: table-row;
+    }
+    [class*="codeLineNumber"] {
+      display: table-cell;
+      width: 24pt;
+      padding-right: 10pt;
+      text-align: right;
+      color: #94a3b8;
+    }
+    [class*="codeLineContent"] {
+      display: table-cell;
     }
 
-    /* Blockquotes & Docusaurus Admonitions */
-    blockquote,
+    /* Docusaurus BrowserWindow & React Live Playground Demos */
+    [class*="browserWindow_"] {
+      border: 0.75pt solid #dadde1;
+      border-radius: 6pt;
+      margin: 12pt 0;
+      background-color: #ffffff;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="browserWindowHeader"] {
+      display: flex;
+      align-items: center;
+      gap: 8pt;
+      padding: 5.5pt 10pt;
+      background-color: #f1f5f9;
+      border-bottom: 0.6pt solid #dadde1;
+      border-top-left-radius: 6pt;
+      border-top-right-radius: 6pt;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    [class*="buttons_"] {
+      white-space: nowrap;
+    }
+    [class*="dot_"] {
+      display: inline-block;
+      width: 7.5pt;
+      height: 7.5pt;
+      border-radius: 50%;
+      margin-right: 4pt;
+    }
+    [class*="browserWindowAddressBar"] {
+      flex: 1;
+      background-color: #ffffff;
+      border-radius: 99pt;
+      padding: 2pt 10pt;
+      font-size: 8pt;
+      color: #606770;
+    }
+    [class*="browserWindowBody"] {
+      padding: 10pt 12pt;
+    }
+    [class*="browserWindowBody"] > :first-child {
+      margin-top: 0;
+    }
+    [class*="browserWindowBody"] > :last-child {
+      margin-bottom: 0;
+    }
+    [class*="playgroundContainer"] {
+      border: 0.75pt solid #dadde1;
+      border-radius: 5pt;
+      margin: 10pt 0;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="playgroundHeader_"] {
+      background-color: #ebedf0;
+      color: #374151;
+      font-size: 8pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 4.5pt 10pt;
+      border-bottom: 0.6pt solid #dadde1;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    [class*="playgroundPreview"] {
+      padding: 10pt 12pt;
+      background-color: #ffffff;
+    }
+
+    /* Blockquotes & Multi-Framework Admonitions / Callouts */
+    blockquote {
+      margin: 10pt 0;
+      padding: 6pt 12pt;
+      color: #4b5563;
+      border-left: 3pt solid #dadde1;
+      background-color: transparent;
+    }
     .admonition,
     .theme-admonition,
-    [class*="admonition_"] {
-      margin: 10pt 0;
-      padding: 9pt 12pt;
-      background-color: #f8fafc;
-      border: 0.75pt solid #e2e8f0;
-      border-left: 3.5pt solid #2563eb;
-      border-radius: 4pt;
+    [class*="admonition_"],
+    .custom-block,
+    .starlight-aside,
+    .callout,
+    .markdown-alert {
+      margin: 12pt 0;
+      padding: 10pt 13pt;
+      background-color: #eef9fd;
+      border: 0.6pt solid #bae6fd;
+      border-left: 3.5pt solid #0284c7;
+      border-radius: 5pt;
       page-break-inside: avoid;
       break-inside: avoid;
     }
     .alert--success,
-    .theme-admonition-tip {
-      background-color: #f0fdf4;
-      border-color: #bbf7d0;
-      border-left-color: #16a34a;
+    .theme-admonition-tip,
+    .custom-block.tip,
+    .starlight-aside--tip,
+    .markdown-alert-tip {
+      background-color: #e6f6e6;
+      border-color: #b7e4c7;
+      border-left-color: #009400;
     }
     .alert--warning,
-    .theme-admonition-caution {
-      background-color: #fffbeb;
+    .theme-admonition-caution,
+    .theme-admonition-warning,
+    .custom-block.warning,
+    .starlight-aside--caution,
+    .markdown-alert-warning,
+    .markdown-alert-important {
+      background-color: #fff8e6;
       border-color: #fde68a;
-      border-left-color: #d97706;
+      border-left-color: #e6a700;
     }
     .alert--danger,
-    .theme-admonition-danger {
-      background-color: #fef2f2;
+    .theme-admonition-danger,
+    .custom-block.danger,
+    .starlight-aside--danger,
+    .markdown-alert-caution {
+      background-color: #ffebec;
       border-color: #fecaca;
-      border-left-color: #dc2626;
+      border-left-color: #e13238;
     }
     .alert--secondary,
-    .theme-admonition-note {
-      background-color: #f8fafc;
-      border-color: #cbd5e1;
-      border-left-color: #64748b;
+    .theme-admonition-note,
+    .custom-block.info,
+    .starlight-aside--note,
+    .markdown-alert-note {
+      background-color: #f6f7f8;
+      border-color: #dadde1;
+      border-left-color: #606770;
     }
-    [class*="admonitionHeading"] {
-      display: flex;
-      align-items: center;
-      gap: 5pt;
+    [class*="admonitionHeading"],
+    .admonition-title,
+    .custom-block-title,
+    .starlight-aside__title,
+    .markdown-alert-title {
+      display: block;
       font-weight: 700;
-      font-size: 8.5pt;
+      font-size: 8.8pt;
       text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: #0f172a;
-      margin-bottom: 5pt;
+      letter-spacing: 0.03em;
+      color: #1c1e21;
+      margin-bottom: 6pt;
     }
     [class*="admonitionIcon"] {
       display: inline-block;
       width: 12pt;
       height: 12pt;
+      vertical-align: -2pt;
+      margin-right: 5pt;
     }
     [class*="admonitionIcon"] svg {
       width: 12pt;
       height: 12pt;
-      display: block;
+      display: inline-block;
     }
     [class*="iconExternalLink"],
-    a svg {
+    a svg:not(.dtp-emoji) {
       width: 8.5pt;
       height: 8.5pt;
       display: inline-block;
@@ -828,50 +1435,68 @@ pub fn default_print_css() -> str {
     .theme-doc-version-badge,
     .badge {
       display: inline-block;
-      font-size: 7.8pt;
-      font-weight: 600;
-      color: #334155;
-      background-color: #f1f5f9;
-      border: 0.5pt solid #cbd5e1;
-      border-radius: 99pt;
-      padding: 1.5pt 7pt;
-      margin-bottom: 6pt;
+      font-size: 8.2pt;
+      font-weight: 700;
+      color: #1c1e21;
+      background-color: #ebedf0;
+      border-radius: 5pt;
+      padding: 2pt 7pt;
+      margin-bottom: 8pt;
     }
-    ul.tabs {
+    ul.tabs,
+    [role="tablist"] {
       display: flex;
       list-style: none;
       padding: 0;
-      margin: 8pt 0 4pt 0;
-      gap: 6pt;
-      border-bottom: 1pt solid #e2e8f0;
+      margin: 10pt 0 6pt 0;
+      gap: 4pt;
+      border-bottom: 1pt solid #dadde1;
+      page-break-after: avoid;
+      break-after: avoid;
     }
-    ul.tabs li {
-      padding: 3pt 8pt;
-      font-size: 8.5pt;
-      font-weight: 600;
-      color: #64748b;
+    [class*="themedComponent--dark"],
+    .dark-only,
+    .only-dark,
+    img[src$="#gh-dark-mode-only"],
+    img[src$="#only-dark"] {
+      display: none !important;
+    }
+    ul.tabs li,
+    [role="tab"] {
+      padding: 4pt 10pt;
+      font-size: 9pt;
+      font-weight: 700;
+      color: #606770;
       margin-bottom: 0;
     }
-    ul.tabs li.tabs__item--active {
-      color: #2563eb;
-      border-bottom: 2pt solid #2563eb;
+    ul.tabs li.tabs__item--active,
+    [role="tab"][aria-selected="true"] {
+      color: $accent;
+      border-bottom: 2pt solid $accent;
     }
     button {
       font-family: "DocsSans", Helvetica, Arial, sans-serif;
       font-size: 8.5pt;
       padding: 3pt 8pt;
       border: 0.75pt solid #cbd5e1;
-      border-radius: 3pt;
-      background-color: #f8fafc;
-      color: #334155;
+      border-radius: 4pt;
+      background-color: #f6f7f8;
+      color: #1c1e21;
+    }
+    button svg,
+    [class*="playgroundHeader"] svg {
+      width: 10pt;
+      height: 10pt;
+      display: inline-block;
+      vertical-align: middle;
     }
     kbd {
       font-family: "DocsMono", Courier, monospace;
-      font-size: 8pt;
+      font-size: 8.2pt;
       padding: 1pt 4pt;
       border: 0.6pt solid #cbd5e1;
       border-radius: 3pt;
-      background-color: #f8fafc;
+      background-color: #f6f7f8;
     }
     blockquote p:last-child,
     .admonition p:last-child,
@@ -883,52 +1508,83 @@ pub fn default_print_css() -> str {
     table {
       width: 100%;
       border-collapse: collapse;
-      margin: 11pt 0;
-      font-size: 9pt;
+      margin: 12pt 0;
+      font-size: 9.2pt;
     }
     thead {
       display: table-header-group;
     }
     th {
-      background-color: #f1f5f9;
-      color: #0f172a;
+      background-color: #f6f7f8;
+      color: #1c1e21;
       font-weight: 700;
       text-align: left;
-      padding: 6pt 8pt;
-      border: 0.6pt solid #cbd5e1;
+      padding: 6.5pt 8pt;
+      border: 0.6pt solid #dadde1;
     }
     td {
-      padding: 5.5pt 8pt;
-      border: 0.6pt solid #e2e8f0;
+      padding: 6pt 8pt;
+      border: 0.6pt solid #dadde1;
       vertical-align: top;
+      word-break: break-word;
     }
     tr {
       page-break-inside: avoid;
       break-inside: avoid;
     }
 
-    /* Media */
+    /* Media & Inline Vector Emojis */
     img {
       max-width: 100%;
       height: auto;
       display: block;
-      margin: 8pt 0;
+      margin: 10pt 0;
+    }
+    .dtp-inline-svg {
+      display: block;
+      margin: 12pt 0;
     }
     .dtp-inline-svg svg {
       max-width: 100%;
       height: auto;
+      display: block;
+    }
+    svg.dtp-emoji {
+      display: inline-block;
+      width: 11pt;
+      height: 11pt;
+      vertical-align: -1.5pt;
+      margin-right: 2pt;
+    }
+    h1 svg.dtp-emoji {
+      width: 21pt;
+      height: 21pt;
+      vertical-align: -3pt;
+      margin-right: 4pt;
+    }
+    h2 svg.dtp-emoji {
+      width: 15pt;
+      height: 15pt;
+      vertical-align: -2pt;
+      margin-right: 3pt;
+    }
+    h3 svg.dtp-emoji {
+      width: 12pt;
+      height: 12pt;
+      vertical-align: -1.5pt;
+      margin-right: 2pt;
     }
     details {
-      margin: 8pt 0;
-      padding: 8pt 10pt;
-      border: 0.75pt solid #e2e8f0;
-      border-radius: 4pt;
-      background-color: #f8fafc;
+      margin: 10pt 0;
+      padding: 8pt 12pt;
+      border: 0.75pt solid #dadde1;
+      border-radius: 5pt;
+      background-color: #f6f7f8;
     }
     summary {
       font-weight: 700;
-      color: #0f172a;
-      margin-bottom: 4pt;
+      color: #1c1e21;
+      margin-bottom: 5pt;
     }
     """
 }

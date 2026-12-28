@@ -654,8 +654,122 @@ pub fn collect_image_urls(
     urls
 }
 
+/// Checks if an image URL uses a standard dark-mode-only fragment (`#gh-dark-mode-only`, `#only-dark`, `#dark-mode-only`).
+priv fn is_dark_only_img_src(raw_src: str) -> bool {
+    let lower = std.text.ascii_lower_str(raw_src)
+    lower.ends_with("#gh-dark-mode-only")
+        || lower.ends_with("#only-dark")
+        || lower.ends_with("#dark-mode-only")
+}
+
+/// Checks if a DOM element is a dark-theme-only duplicate across common doc frameworks.
+priv fn is_dark_only_element(node: bloodpdf.DomNode) -> bool {
+    if bloodpdf.DomNode.get_attr(node, "class") is .Some(cls) {
+        let lower = std.text.ascii_lower_str(cls)
+        if lower.contains("themedcomponent--dark")
+            || lower.contains("dark-only")
+            || lower.contains("only-dark")
+            || lower.contains("hidden-light")
+            || lower.contains("show-dark")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses CSS `counter-reset: <name> <N>` from an inline `style` attribute if present.
+priv fn parse_counter_reset_start(node: bloodpdf.DomNode) -> Option<i64> {
+    let style = bloodpdf.DomNode.get_attr(node, "style") ?? ""
+    if style.is_empty() {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(style)
+    let pos = try { lower.find("counter-reset:")? } catch { NotFound => return .None }
+    let i = pos + 14
+    let n = style.len()
+    // Skip whitespace
+    while i < n && (style.byte(i) == ' ' || style.byte(i) == '\t') {
+        i += 1
+    }
+    // Skip counter name token
+    while i < n && style.byte(i) != ' ' && style.byte(i) != '\t' && style.byte(i) != ';' {
+        i += 1
+    }
+    // Skip whitespace before optional integer value
+    while i < n && (style.byte(i) == ' ' || style.byte(i) == '\t') {
+        i += 1
+    }
+    let num_start = i
+    if i < n && (style.byte(i) == '-' || style.byte(i) == '+') {
+        i += 1
+    }
+    while i < n && style.byte(i) >= '0' && style.byte(i) <= '9' {
+        i += 1
+    }
+    if i <= num_start {
+        return .Some(0)
+    }
+    let num_str = style[num_start..i].clone()
+    let parsed = try {
+        std.num.parse_i64(num_str)?
+    } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    .Some(parsed)
+}
+
+/// Handles `data:` URI `<img>` tags: skips dark-mode-only fragments, strips `#fragment` after base64
+/// padding (preventing decode failures), and decodes `data:image/svg+xml;base64,...` into crisp
+/// preprocessed inline `<svg>`. Returns `.Some(html)` if handled, `.None` to fall through.
+priv fn handle_data_uri_img(node: bloodpdf.DomNode, raw_src: str) -> Option<str> {
+    if is_dark_only_img_src(raw_src) {
+        return .Some("")
+    }
+    // Strip any trailing #fragment (e.g. `#gh-light-mode-only`) that breaks base64 decoders
+    let clean_src = strip_fragment(raw_src)
+    let lower = std.text.ascii_lower_str(clean_src)
+    if lower.starts_with("data:image/svg+xml;base64,") {
+        let b64_payload = clean_src[26..clean_src.len()].clone()
+        let svg_text_opt: Option<str> = try {
+            let decoded = bloodpdf.decode_base64(b64_payload)?
+            .Some(std.text.from_utf8_lossy(decoded.view_of()))
+        } catch {
+            bloodpdf.PdfError { .. } => .None
+        }
+        if svg_text_opt is .Some(svg_text) {
+            if extract_svg_element(svg_text) is .Some(svg_el) {
+                let prepped = preprocess_svg_markup(svg_el)
+                return .Some("<div class=\"dtp-inline-svg\">$prepped</div>")
+            }
+        }
+    }
+    if clean_src != raw_src {
+        let out = std.bytes.Bytes.new()
+        out.push_str("<img")
+        for attr in node.attrs {
+            let aname = std.text.ascii_lower_str(attr.name)
+            if aname == "src" || aname == "srcset" || aname == "loading" || aname == "decoding" {
+                continue
+            }
+            out.push_byte(' ')
+            out.push_str(attr.name)
+            out.push_str("=\"")
+            out.push_str(escape_html_attr(attr.value))
+            out.push_byte('"')
+        }
+        out.push_str(" src=\"")
+        out.push_str(escape_html_attr(clean_src))
+        out.push_str("\">")
+        return .Some(std.text.from_utf8_lossy(out.view_of()))
+    }
+    .None
+}
+
 /// Serializes a DOM subtree into clean HTML5, applying exclude selectors,
-/// opening `<details>`, resolving relative links, and substituting inlined images/SVGs.
+/// opening `<details>`, resolving relative links, inlining `<svg>` styles,
+/// numbering Prism code lines, and substituting inlined images/SVGs.
 pub fn serialize_subtree(
     tree: bloodpdf.DomTree,
     root_id: u32,
@@ -666,6 +780,7 @@ pub fn serialize_subtree(
     inlined_assets: Map<str, str>,
 ) -> str {
     let out = std.bytes.Bytes.new()
+    let line_counter = 0i64
     serialize_node_rec(
         tree,
         root_id,
@@ -675,10 +790,60 @@ pub fn serialize_subtree(
         page_url,
         link_base_url,
         inlined_assets,
+        false,
+        mut line_counter,
         mut out,
         0,
     )
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Serializes an inline `<svg>` DOM subtree preserving internal `<style>` blocks,
+/// then passes it through `preprocess_svg_markup` so `<style>` rules are inlined for `bloodpdf`.
+priv fn serialize_raw_svg_subtree(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes.Bytes, depth: u64) {
+    if depth > 64 {
+        return
+    }
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    let kind = tree.nodes[idx].kind
+    if kind == bloodpdf.NodeKind.Comment {
+        return
+    }
+    if kind == bloodpdf.NodeKind.Text {
+        out.push_str(escape_html_raw_only(tree.nodes[idx].text))
+        return
+    }
+    if kind == bloodpdf.NodeKind.Document {
+        for child_id in tree.nodes[idx].children {
+            serialize_raw_svg_subtree(tree, child_id, mut out, depth + 1)
+        }
+        return
+    }
+    let tag = tree.nodes[idx].tag
+    let tag_lower = std.text.ascii_lower_str(tag)
+    out.push_byte('<')
+    out.push_str(tag)
+    for attr in tree.nodes[idx].attrs {
+        out.push_byte(' ')
+        out.push_str(attr.name)
+        out.push_str("=\"")
+        out.push_str(escape_html_attr(attr.value))
+        out.push_byte('"')
+    }
+    out.push_byte('>')
+    for child_id in tree.nodes[idx].children {
+        if tag_lower == "style" && child_id.to_u64() < tree.nodes.len() && tree.nodes[child_id.to_u64()].kind == bloodpdf.NodeKind.Text {
+            out.push_str(tree.nodes[child_id.to_u64()].text)
+        } else {
+            serialize_raw_svg_subtree(tree, child_id, mut out, depth + 1)
+        }
+    }
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_byte('>')
 }
 
 priv fn serialize_node_rec(
@@ -690,6 +855,8 @@ priv fn serialize_node_rec(
     page_url: str,
     link_base_url: str,
     inlined_assets: Map<str, str>,
+    in_raw_text: bool,
+    mut line_counter: i64,
     mut out: std.bytes.Bytes,
     depth: u64,
 ) {
@@ -705,14 +872,18 @@ priv fn serialize_node_rec(
         return
     }
     if kind == bloodpdf.NodeKind.Text {
-        out.push_str(escape_html_text(tree.nodes[idx].text))
+        if in_raw_text {
+            out.push_str(escape_html_text(tree.nodes[idx].text))
+        } else {
+            out.push_str(escape_html_text_rich(tree.nodes[idx].text))
+        }
         return
     }
     if kind == bloodpdf.NodeKind.Document {
         for child_id in tree.nodes[idx].children {
             serialize_node_rec(
                 tree, child_id, root_id, exclude_selectors, open_details,
-                page_url, link_base_url, inlined_assets, mut out, depth + 1,
+                page_url, link_base_url, inlined_assets, in_raw_text, mut line_counter, mut out, depth + 1,
             )
         }
         return
@@ -723,43 +894,75 @@ priv fn serialize_node_rec(
     if is_dropped_tag(tag_lower) {
         return
     }
+    if node_id != root_id && is_dark_only_element(tree.nodes[idx]) {
+        return
+    }
     if node_id != root_id && matches_any_selector(tree, node_id, exclude_selectors) {
         return
     }
 
-    // Special handling for <img>: substitute inlined data: URI or raw inline <svg>
+    // Inline <svg> already present in HTML: preprocess internal <style> rules for bloodpdf!
+    if tag_lower == "svg" {
+        let svg_buf = std.bytes.Bytes.new()
+        serialize_raw_svg_subtree(tree, node_id, mut svg_buf, 0)
+        let raw_svg = std.text.from_utf8_lossy(svg_buf.view_of())
+        out.push_str(preprocess_svg_markup(raw_svg))
+        return
+    }
+
+    // Special handling for <img>: handle data: URIs (SVG base64 / dark-mode fragments) & inlined assets
     if tag_lower == "img" {
         if best_img_src(tree.nodes[idx]) is .Some(raw_src) {
-            if !raw_src.starts_with("data:") {
-                if resolve_url(page_url, raw_src) is .Some(resolved) {
-                    if inlined_assets.lookup(resolved) is .Some(payload) {
-                        if payload.trim().starts_with("<svg") {
-                            out.push_str("<span class=\"dtp-inline-svg\">")
-                            out.push_str(payload)
-                            out.push_str("</span>")
-                            return
-                        }
-                        out.push_str("<img")
-                        for attr in tree.nodes[idx].attrs {
-                            let aname = std.text.ascii_lower_str(attr.name)
-                            if aname == "src" || aname == "srcset" || aname == "loading" || aname == "decoding" {
-                                continue
-                            }
-                            out.push_byte(' ')
-                            out.push_str(attr.name)
-                            out.push_str("=\"")
-                            out.push_str(escape_html_attr(attr.value))
-                            out.push_byte('"')
-                        }
-                        out.push_str(" src=\"")
-                        out.push_str(escape_html_attr(payload))
-                        out.push_str("\">")
+            if is_dark_only_img_src(raw_src) {
+                return
+            }
+            if raw_src.starts_with("data:") {
+                if handle_data_uri_img(tree.nodes[idx], raw_src) is .Some(rendered) {
+                    out.push_str(rendered)
+                    return
+                }
+            } else if resolve_url(page_url, raw_src) is .Some(resolved) {
+                if inlined_assets.lookup(resolved) is .Some(payload) {
+                    if payload.trim().starts_with("<svg") {
+                        out.push_str("<div class=\"dtp-inline-svg\">")
+                        out.push_str(payload)
+                        out.push_str("</div>")
                         return
                     }
+                    out.push_str("<img")
+                    for attr in tree.nodes[idx].attrs {
+                        let aname = std.text.ascii_lower_str(attr.name)
+                        if aname == "src" || aname == "srcset" || aname == "loading" || aname == "decoding" {
+                            continue
+                        }
+                        out.push_byte(' ')
+                        out.push_str(attr.name)
+                        out.push_str("=\"")
+                        out.push_str(escape_html_attr(attr.value))
+                        out.push_byte('"')
+                    }
+                    out.push_str(" src=\"")
+                    out.push_str(escape_html_attr(payload))
+                    out.push_str("\">")
+                    return
                 }
             }
         }
     }
+
+    // Inject deterministic line numbers into empty CSS-counter line-number spans across highlighters
+    let cls_attr = bloodpdf.DomNode.get_attr(tree.nodes[idx], "class") ?? ""
+    let cls_lower = std.text.ascii_lower_str(cls_attr)
+    if tag_lower == "pre" || tag_lower == "code" {
+        if parse_counter_reset_start(tree.nodes[idx]) is .Some(start_val) {
+            line_counter = start_val
+        } else if tag_lower == "code" && cls_lower.contains("numbering") {
+            line_counter = 0
+        }
+    }
+    let inject_line_num = tag_lower == "span"
+        && tree.nodes[idx].children.is_empty()
+        && (cls_lower.contains("linenumber") || cls_lower.contains("line-number") || cls_lower.contains("lineno"))
 
     out.push_byte('<')
     out.push_str(tag)
@@ -797,10 +1000,16 @@ priv fn serialize_node_rec(
         return
     }
 
+    if inject_line_num {
+        line_counter += 1
+        out.push_str("${line_counter}")
+    }
+
+    let child_raw = in_raw_text || tag_lower == "pre" || tag_lower == "code"
     for child_id in tree.nodes[idx].children {
         serialize_node_rec(
             tree, child_id, root_id, exclude_selectors, open_details,
-            page_url, link_base_url, inlined_assets, mut out, depth + 1,
+            page_url, link_base_url, inlined_assets, child_raw, mut line_counter, mut out, depth + 1,
         )
     }
 

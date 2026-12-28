@@ -66,8 +66,8 @@ pub struct Margins {
 }
 
 pub fn Margins.default() -> Margins {
-    // 18mm (~51pt) vertical for clean running headers/footers, 15mm (~42.5pt) horizontal
-    Margins { top: 51.02, right: 42.52, bottom: 51.02, left: 42.52 }
+    // Clean 14mm (~40pt) horizontal & 16mm (~45pt) vertical margins (close to v1 32px-62px)
+    Margins { top: 45.0, right: 40.0, bottom: 45.0, left: 40.0 }
 }
 
 /// Parses a single CSS length into PDF points (1px = 0.75pt, 1mm = 2.834645669pt, 1cm = 28.34645669pt, 1in = 72pt).
@@ -196,7 +196,7 @@ pub fn Config.default() -> Config {
         cover_title: ""
         cover_image: ""
         cover_sub: ""
-        toc_title: "Table of contents"
+        toc_title: "Table of contents:"
         disable_cover: false
         disable_toc: false
         header_template: ""

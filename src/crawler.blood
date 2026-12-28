@@ -273,6 +273,32 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
 
     let cover_image_html = load_cover_image_local(cfg, mut warnings)
 
+    // Optional local site CSS loading when --includeSiteCss is set
+    let site_css_buf = std.bytes.Bytes.new()
+    if cfg.include_site_css && !raw_entries.is_empty() {
+        let seen_css = Set.new<str>()
+        for entry in raw_entries {
+            let tree = bloodpdf.parse_html(entry.html)
+            for cu in extract_stylesheet_urls(tree, entry.url) {
+                if cu.starts_with(synthetic_origin) && !seen_css.contains(cu) {
+                    seen_css.insert(cu.clone())
+                    let css_opt: Option<FetchedAsset> = try {
+                        .Some(read_local_doc(cfg.docs_dir, cu)?)
+                    } catch {
+                        err => {
+                            let _ = DtpError.describe(err)
+                            .None
+                        }
+                    }
+                    if css_opt is .Some(asset) {
+                        site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
+                        site_css_buf.push_byte('\n')
+                    }
+                }
+            }
+        }
+    }
+
     let pages: Vec<CrawledPage> = []
     for entry in raw_entries {
         let tree = bloodpdf.parse_html(entry.html)
@@ -297,7 +323,7 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
     let kept_count = pages.len()
     CrawlResult {
         pages: move pages
-        site_css: ""
+        site_css: std.text.from_utf8_lossy(site_css_buf.view_of())
         cover_image_html
         pages_visited
         pages_kept: kept_count

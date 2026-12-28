@@ -216,7 +216,7 @@ pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> O
     if is_svg {
         let text = std.text.from_utf8_lossy(body)
         if extract_svg_element(text) is .Some(svg) {
-            return .Some(svg)
+            return .Some(preprocess_svg_markup(svg))
         }
     }
 
@@ -226,7 +226,7 @@ pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> O
     if sample.contains("<svg") {
         let text = std.text.from_utf8_lossy(body)
         if extract_svg_element(text) is .Some(svg) {
-            return .Some(svg)
+            return .Some(preprocess_svg_markup(svg))
         }
     }
 

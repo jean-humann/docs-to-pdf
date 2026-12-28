@@ -169,6 +169,8 @@ test "End-to-end offline HTTP crawl + internal PDF link rewriting + bloodpdf PDF
         cfg.exclude_selectors = [".breadcrumbs"]
         cfg.cover_title = "Blood Docs Guide"
         cfg.cover_sub = "Pure Blood Edition"
+        cfg.header_template = "{title}"
+        cfg.footer_template = "Page {page} / {pages}"
         cfg.exclude_cover_page_header_footer = true
 
         let crawl = crawl_http(cfg)?
@@ -206,6 +208,36 @@ test "Unicode text sanitizer maps checkmarks/arrows and keeps French/UTF-8 while
     assert !cleaned.contains("🦖")
     assert !cleaned.contains("⚡")
     assert !cleaned.contains("⏱")
+}
+
+test "SVG style inliner resolves internal <style> classes, normalizes leading-dot opacity, and synthesizes viewBox" {
+    let raw_svg = "<svg width=\"760\" height=\"160\" style=\"background:#4b4b4b\"><style>.U{fill:#44d860}.O{stroke:#979797}.Q{stroke-width:1}</style><g opacity=\".274\"><path d=\"M0 0h10v10z\" class=\"U\"/><path d=\"M0 0L10 10\" class=\"O Q\" style=\"opacity:0.5\"/></g></svg>"
+    let out = preprocess_svg_markup(raw_svg)
+    assert !out.contains("<style>")
+    assert out.contains("viewBox=\"0 0 760 160\"")
+    assert out.contains("opacity=\"0.274\"")
+    assert out.contains("fill:#44d860")
+    assert out.contains("stroke:#979797;stroke-width:1;opacity:0.5")
+}
+
+test "Inline vector emoji renderer converts common docs emojis to crisp vector SVG icons" {
+    let rich = escape_html_text_rich("⚡ Fast Track ⏱️ & 🚀 Launch ⚛️ 🔌 🍎 🍊 🍌")
+    assert rich.contains("<svg class=\"dtp-emoji\"")
+    assert rich.contains("&amp;")
+    assert rich.contains("Fast Track")
+    assert rich.contains("Launch")
+    assert !rich.contains("⚡")
+    assert !rich.contains("🚀")
+    assert !rich.contains("🍎")
+}
+
+test "Site CSS sanitizer strips ::-webkit-scrollbar pseudo rules inside @media while keeping braces balanced" {
+    let raw = "@layer x{@media (pointer:fine){.scrollable{scrollbar-width:thin}.scrollable::-webkit-scrollbar{height:7px;width:7px}.scrollable::-webkit-scrollbar-thumb{background:silver}}:root{--vp-c-brand-1:#646cff}[data-theme='dark']{--vp-c-brand-1:#000000}}"
+    let clean = sanitize_site_css(raw)
+    assert clean.contains(".scrollable{scrollbar-width:thin}")
+    assert !clean.contains("-webkit-scrollbar")
+    assert !clean.contains("width:7px")
+    assert detect_accent_color(clean) == "#646cff"
 }
 
 test "Local --docsDir crawl works directly from MemFs with zero HTTP server" {
