@@ -22,6 +22,19 @@ pub fn make_basic_auth_header(user: str, password: str) -> str {
     "Basic $encoded"
 }
 
+/// Returns `auth_header` ONLY when `url`'s origin is explicitly in `allowed_auth_origins`
+/// (prevents Basic Auth credentials from ever leaking to third-party CDNs or cross-origin assets).
+pub fn scoped_auth_header(url: str, auth_header: str, allowed_auth_origins: Set<str>) -> str {
+    if auth_header.is_empty() {
+        return ""
+    }
+    let origin = url_origin(url)
+    if !origin.is_empty() && allowed_auth_origins.contains(origin) {
+        return auth_header.clone()
+    }
+    ""
+}
+
 priv fn build_get_request(url: str, timeout_ms: u64, auth_header: str) -> http.ClientRequest fails { DtpError } {
     let req = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout {
@@ -47,12 +60,19 @@ priv fn build_get_request(url: str, timeout_ms: u64, auth_header: str) -> http.C
     req2
 }
 
-/// Fetches a single URL via Blood's pure-Blood `http.Client`.
-pub fn fetch_http(url: str, timeout_ms: u64, auth_header: str) -> FetchedAsset
+/// Fetches a single URL via Blood's pure-Blood `http.Client`, attaching Basic Auth
+/// only when `url` matches an allowed origin.
+pub fn fetch_http(
+    url: str,
+    timeout_ms: u64,
+    auth_header: str,
+    allowed_auth_origins: Set<str>,
+) -> FetchedAsset
     needs { http.Client }
     fails { DtpError }
 {
-    let req = build_get_request(url, timeout_ms, auth_header)?
+    let effective_auth = scoped_auth_header(url, auth_header, allowed_auth_origins)
+    let req = build_get_request(url, timeout_ms, effective_auth)?
     let resp = try {
         http.Client.execute(req)?
     } catch {
@@ -78,11 +98,12 @@ pub fn fetch_http(url: str, timeout_ms: u64, auth_header: str) -> FetchedAsset
 }
 
 /// Fetches multiple URLs concurrently using `http.Client.execute_all`, preserving exact
-/// per-URL `DtpError` details (used for parallel seed page prefetching).
+/// per-URL `DtpError` details and scoping Basic Auth strictly to `allowed_auth_origins`.
 pub fn fetch_http_batch_results(
     urls: [str],
     timeout_ms: u64,
     auth_header: str,
+    allowed_auth_origins: Set<str>,
     max_in_flight: u64,
 ) -> Vec<Result<FetchedAsset, DtpError>>
     needs { http.Client }
@@ -92,43 +113,56 @@ pub fn fetch_http_batch_results(
         return out
     }
     let reqs: Vec<http.ClientRequest> = []
-    for u in urls {
-        let req = try {
-            build_get_request(u, timeout_ms, auth_header)?
+    let valid_indices: Vec<u64> = []
+    for i in 0..urls.len() {
+        let u = urls[i]
+        let effective_auth = scoped_auth_header(u, auth_header, allowed_auth_origins)
+        let built: Result<http.ClientRequest, DtpError> = try {
+            .Ok(build_get_request(u, timeout_ms, effective_auth)?)
         } catch {
-            err => {
-                let _ = DtpError.describe(err)
-                http.ClientRequest.get(u)
+            err => .Err(err)
+        }
+        match built {
+            .Ok(req) => {
+                reqs.push(move req)
+                valid_indices.push(i)
+                out.push(.Err(DtpError.FetchFailed { url: u.clone(), message: "pending" }))
+            }
+            .Err(err) => {
+                out.push(.Err(err))
             }
         }
-        reqs.push(move req)
+    }
+    if reqs.is_empty() {
+        return out
     }
     let results = http.Client.execute_all(reqs.view_of(), max_in_flight)
-    for i in 0..results.len() {
-        let url = urls[i]
-        match results[i] {
+    for k in 0..results.len() {
+        let orig_idx = valid_indices[k]
+        let url = urls[orig_idx]
+        match results[k] {
             .Ok(resp) => {
                 if resp.status >= 200u16 && resp.status < 300u16 {
                     let ct = resp.headers.get("content-type") ?? mime_from_path(url)
                     let final_url = if resp.url.is_empty() { url.clone() } else { resp.url.clone() }
-                    out.push(.Ok(FetchedAsset {
+                    out[orig_idx] = .Ok(FetchedAsset {
                         url: final_url
                         status: resp.status
                         content_type: ct
                         body: resp.body.clone()
-                    }))
+                    })
                 } else {
-                    out.push(.Err(DtpError.FetchFailed {
+                    out[orig_idx] = .Err(DtpError.FetchFailed {
                         url: url.clone()
                         message: "HTTP status ${resp.status}"
-                    }))
+                    })
                 }
             }
             .Err(err) => {
-                out.push(.Err(DtpError.FetchFailed {
+                out[orig_idx] = .Err(DtpError.FetchFailed {
                     url: url.clone()
                     message: http.ClientError.describe(err)
-                }))
+                })
             }
         }
     }
@@ -141,11 +175,12 @@ pub fn fetch_http_batch(
     urls: [str],
     timeout_ms: u64,
     auth_header: str,
+    allowed_auth_origins: Set<str>,
     max_in_flight: u64,
 ) -> Vec<Option<FetchedAsset>>
     needs { http.Client }
 {
-    let results = fetch_http_batch_results(urls, timeout_ms, auth_header, max_in_flight)
+    let results = fetch_http_batch_results(urls, timeout_ms, auth_header, allowed_auth_origins, max_in_flight)
     let out: Vec<Option<FetchedAsset>> = []
     for r in results {
         match r {
@@ -156,6 +191,43 @@ pub fn fetch_http_batch(
     out
 }
 
+/// Sanitizes a relative URL pathname for safe containment inside `--docsDir`:
+/// - percent-decodes `%XX` sequences
+/// - rejects NUL bytes and Windows backslashes
+/// - strips ALL leading `/` (preventing `//etc/passwd` absolute-join escapes)
+/// - rejects any `.` or `..` path segment (while permitting benign filenames like `v1..v2.html`)
+pub fn sanitize_local_rel_path(raw_pathname: str) -> Result<str, DtpError> {
+    let q_idx = try { raw_pathname.find("?")? } catch { NotFound => raw_pathname.len() }
+    let decoded = percent_decode_path(raw_pathname[0..q_idx])
+    for i in 0..decoded.len() {
+        let b = decoded.byte(i)
+        if b == 0u8 || b == '\\' {
+            return .Err(DtpError.IoFailed {
+                path: decoded
+                message: "invalid character in local path"
+            })
+        }
+    }
+    let start = 0u64
+    while start < decoded.len() && decoded.byte(start) == '/' {
+        start += 1
+    }
+    let rel = decoded[start..decoded.len()].clone()
+    let clean_parts: Vec<str> = []
+    for seg in rel.split("/") {
+        if seg == ".." || seg == "." {
+            return .Err(DtpError.IoFailed {
+                path: rel
+                message: "path traversal is not permitted in --docsDir"
+            })
+        }
+        if !seg.is_empty() {
+            clean_parts.push(seg.clone())
+        }
+    }
+    .Ok(std.text.join(clean_parts, "/"))
+}
+
 /// Resolves a synthetic `http://docs.local/...` URL against a local `--docsDir` directory
 /// and reads the file directly from disk (no Express server, no ports!).
 pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
@@ -163,21 +235,9 @@ pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
     fails { DtpError }
 {
     let pathname = url_pathname(synthetic_url)
-    let rel = if pathname.starts_with("/") {
-        pathname[1..pathname.len()].clone()
-    } else {
-        pathname
-    }
-    // Strip query string if any slipped through
-    let q_idx = try { rel.find("?")? } catch { NotFound => rel.len() }
-    rel = rel[0..q_idx].clone()
-
-    // Prevent path traversal outside docs_dir
-    if rel.contains("..") {
-        fail DtpError.IoFailed {
-            path: rel
-            message: "path traversal is not permitted in --docsDir"
-        }
+    let rel = match sanitize_local_rel_path(pathname) {
+        .Ok(r) => r
+        .Err(err) => fail err
     }
 
     let candidates: Vec<str> = []
@@ -186,12 +246,8 @@ pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
     } else {
         let exact = std.path.join(docs_dir, rel)
         candidates.push(exact.clone())
-        if !rel.ends_with("/") {
-            candidates.push(std.path.join(exact, "index.html"))
-            candidates.push("$exact.html")
-        } else {
-            candidates.push(std.path.join(exact, "index.html"))
-        }
+        candidates.push(std.path.join(exact, "index.html"))
+        candidates.push("$exact.html")
     }
 
     for candidate in candidates {
@@ -215,7 +271,7 @@ pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
 }
 
 /// Converts raw image bytes (PNG, JPEG, or SVG) into either a `data:` URI or raw inline `<svg>`.
-/// Returns `.None` for unsupported formats (e.g. WebP/ICO) so broken images aren't injected.
+/// Requires true magic bytes for PNG/JPEG so HTML 200-OK fallbacks are never base64-encoded as images.
 pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> Option<str> {
     if body.len == 0 {
         return .None
@@ -223,18 +279,15 @@ pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> O
     let ct_lower = std.text.ascii_lower_str(content_type)
     let url_mime = mime_from_path(source_url)
 
-    // Detect PNG magic bytes (\x89PNG)
-    let is_png = (body.len >= 4 && body[0] == 0x89u8 && body[1] == 0x50u8 && body[2] == 0x4Eu8 && body[3] == 0x47u8)
-        || ct_lower.contains("image/png")
+    // Detect PNG strictly via magic bytes (\x89PNG)
+    let is_png = body.len >= 4 && body[0] == 0x89u8 && body[1] == 0x50u8 && body[2] == 0x4Eu8 && body[3] == 0x47u8
     if is_png {
         let b64 = std.enc.base64_str(body, std.enc.Base64.Standard)
         return .Some("data:image/png;base64,$b64")
     }
 
-    // Detect JPEG magic bytes (\xFF\xD8\xFF)
-    let is_jpeg = (body.len >= 3 && body[0] == 0xFFu8 && body[1] == 0xD8u8 && body[2] == 0xFFu8)
-        || ct_lower.contains("image/jpeg")
-        || ct_lower.contains("image/jpg")
+    // Detect JPEG strictly via magic bytes (\xFF\xD8\xFF)
+    let is_jpeg = body.len >= 3 && body[0] == 0xFFu8 && body[1] == 0xD8u8 && body[2] == 0xFFu8
     if is_jpeg {
         let b64 = std.enc.base64_str(body, std.enc.Base64.Standard)
         return .Some("data:image/jpeg;base64,$b64")
@@ -251,7 +304,7 @@ pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> O
 
     // Fallback check for SVG even when served as text/plain or octet-stream
     let sample_len = if body.len < 512 { body.len } else { 512 }
-    let sample = std.text.from_utf8_lossy(body[0..sample_len])
+    let sample = std.text.ascii_lower_str(std.text.from_utf8_lossy(body[0..sample_len]))
     if sample.contains("<svg") {
         let text = std.text.from_utf8_lossy(body)
         if extract_svg_element(text) is .Some(svg) {
@@ -262,18 +315,49 @@ pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> O
     .None
 }
 
-/// Extracts `<svg ...>...</svg>` cleanly, stripping XML declarations and DOCTYPE headers.
+/// Extracts `<svg ...>...</svg>` cleanly (case-insensitive, supports nested `<svg>` elements),
+/// stripping XML declarations and DOCTYPE headers.
 pub fn extract_svg_element(raw: str) -> Option<str> {
-    let start = try {
-        raw.find("<svg")?
-    } catch {
-        NotFound => return .None
+    let n = raw.len()
+    let start = n
+    let i = 0u64
+    while i + 4 <= n {
+        if raw.byte(i) == '<' && matches_ascii_at(raw, i, "<svg") {
+            let next_b = if i + 4 < n { raw.byte(i + 4) } else { '>' }
+            if next_b == '>' || next_b == ' ' || next_b == '\t' || next_b == '\n' || next_b == '\r' || next_b == '/' {
+                start = i
+                break
+            }
+        }
+        i += 1
     }
-    let tail = raw[start..raw.len()]
-    let end_rel = try {
-        tail.find("</svg>")?
-    } catch {
-        NotFound => return .None
+    if start >= n {
+        return .None
     }
-    .Some(tail[0..(end_rel + 6)].clone())
+
+    let depth = 0u64
+    let pos = start
+    while pos < n {
+        if raw.byte(pos) == '<' {
+            if matches_ascii_at(raw, pos, "<svg") {
+                let next_b = if pos + 4 < n { raw.byte(pos + 4) } else { '>' }
+                if next_b == '>' || next_b == ' ' || next_b == '\t' || next_b == '\n' || next_b == '\r' || next_b == '/' {
+                    depth += 1
+                    pos += 4
+                    continue
+                }
+            } else if matches_ascii_at(raw, pos, "</svg>") {
+                if depth > 0 {
+                    depth -= 1
+                }
+                if depth == 0 {
+                    return .Some(raw[start..(pos + 6)].clone())
+                }
+                pos += 6
+                continue
+            }
+        }
+        pos += 1
+    }
+    .None
 }

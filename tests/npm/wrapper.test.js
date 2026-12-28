@@ -10,6 +10,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
 const {
+  generatePDF,
   generateDocusaurusPDF,
   buildCoreArgs,
   buildDocusaurusArgs,
@@ -25,24 +26,25 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const CLI_PATH = path.join(ROOT, 'bin', 'docs-to-pdf.js');
 const LOCAL_BINARY = path.join(ROOT, 'docs-to-pdf');
 
-test('strict CommonJS CLI loads with --no-experimental-require-module (guards #562)', () => {
+test('strict CommonJS CLI loads with --no-experimental-require-module (guards #562)', (t) => {
   if (!fs.existsSync(LOCAL_BINARY)) {
+    t.skip('local Blood binary not built yet');
     return;
   }
-  const helpOut = execFileSync(
-    process.execPath,
-    ['--no-experimental-require-module', CLI_PATH, '--help'],
-    { encoding: 'utf8' },
-  );
+  const nodeFlags = process.allowedNodeEnvironmentFlags.has('--experimental-require-module')
+    ? ['--no-experimental-require-module']
+    : [];
+
+  const helpOut = execFileSync(process.execPath, [...nodeFlags, CLI_PATH, '--help'], {
+    encoding: 'utf8',
+  });
   assert.match(helpOut, /docs-to-pdf v/);
   assert.match(helpOut, /--initialDocURLs/);
   assert.match(helpOut, /--extractIframes/);
 
-  const versOut = execFileSync(
-    process.execPath,
-    ['--no-experimental-require-module', CLI_PATH, '--vers'],
-    { encoding: 'utf8' },
-  );
+  const versOut = execFileSync(process.execPath, [...nodeFlags, CLI_PATH, '--vers'], {
+    encoding: 'utf8',
+  });
   assert.match(versOut, /docs-to-pdf \d+\.\d+\.\d+/);
 });
 
@@ -52,8 +54,8 @@ test('buildCoreArgs & buildDocusaurusArgs map all v1/v2 options accurately', () 
     docsDir: './build',
     outputPDFFilename: 'out.pdf',
     paperFormat: 'Letter',
-    pdfMargin: { top: '10mm', right: '15mm', bottom: '20mm', left: '15mm' },
-    excludeSelectors: ['.nav', '.footer'],
+    pdfMargin: { top: '10mm' },
+    excludeSelectors: [],
     coverTitle: 'My Docs',
     excludeCoverPageHeaderFooter: true,
     openDetail: false,
@@ -68,16 +70,24 @@ test('buildCoreArgs & buildDocusaurusArgs map all v1/v2 options accurately', () 
   assert.ok(args.includes('3'));
   assert.ok(args.includes('--docsDir'));
   assert.ok(args.includes('./build'));
-  assert.ok(args.includes('--pdfMargin'));
-  assert.ok(args.includes('10mm,15mm,20mm,15mm'));
-  assert.ok(args.includes('--excludeSelectors'));
-  assert.ok(args.includes('.nav,.footer'));
+
+  // Partial PDFMarginObject must default omitted sides to 0 (matching Puppeteer v1)
+  const mIdx = args.indexOf('--pdfMargin');
+  assert.equal(args[mIdx + 1], '10mm,0,0,0');
+
+  // Empty excludeSelectors array must be preserved to override Docusaurus defaults
+  const exIdx = args.indexOf('--excludeSelectors');
+  assert.equal(args[exIdx + 1], '');
+
+  // Empty {} pdfMargin should omit --pdfMargin; numeric 0 should be preserved
+  assert.ok(!buildCoreArgs({ pdfMargin: {} }).includes('--pdfMargin'));
+  const zeroArgs = buildCoreArgs({ pdfMargin: 0 });
+  assert.equal(zeroArgs[zeroArgs.indexOf('--pdfMargin') + 1], '0');
+
   assert.ok(args.includes('--excludeCoverPageHeaderFooter'));
   assert.ok(args.includes('--noOpenDetail'));
   assert.ok(args.includes('--extractIframes'));
   assert.ok(args.includes('--includeSiteCss'));
-  assert.ok(args.includes('--httpAuthUser'));
-  assert.ok(args.includes('--httpAuthPassword'));
 
   assert.throws(
     () => buildCoreArgs({ pdfFormat: 'A4' }),
@@ -85,11 +95,14 @@ test('buildCoreArgs & buildDocusaurusArgs map all v1/v2 options accurately', () 
   );
 });
 
-test('parseSha256Sums parses standard sha256sum output', () => {
+test('parseSha256Sums parses standard sha256sum output linearly', () => {
   const digest = 'a'.repeat(64);
-  const map = parseSha256Sums(`${digest}  docs-to-pdf-linux-x86_64\n# comment\n${'b'.repeat(64)} *bin/docs-to-pdf-macos-arm64\n`);
+  const map = parseSha256Sums(
+    `${digest}  docs-to-pdf-linux-x86_64\n# comment\n${'b'.repeat(64)} *bin/docs-to-pdf-macos-arm64\ninvalid-line\n`,
+  );
   assert.equal(map.get('docs-to-pdf-linux-x86_64'), digest);
   assert.equal(map.get('docs-to-pdf-macos-arm64'), 'b'.repeat(64));
+  assert.equal(map.size, 2);
 });
 
 test('downloadBinary verifies SHA-256 checksum and rejects tampered payloads', async () => {
@@ -146,10 +159,26 @@ test('downloadBinary verifies SHA-256 checksum and rejects tampered payloads', a
   }
 });
 
-test('programmatic generateDocusaurusPDF renders a real PDF 1.7 from --docsDir', async () => {
+test('programmatic API redacts httpAuthPassword on failure and renders real PDF 1.7 from --docsDir', async (t) => {
   if (!getBinaryPath()) {
+    t.skip('local Blood binary not built yet');
     return;
   }
+
+  // Error path must never leak --httpAuthPassword
+  await assert.rejects(
+    () =>
+      generatePDF({
+        httpAuthUser: 'alice',
+        httpAuthPassword: 'SUPER_SECRET_PASSWORD_123',
+      }),
+    (err) => {
+      assert.ok(!err.message.includes('SUPER_SECRET_PASSWORD_123'));
+      return true;
+    },
+  );
+
+  // Happy path renders valid %PDF-1.7
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dtp-e2e-npm-'));
   try {
     const docsIntro = path.join(tmpDir, 'site', 'docs', 'intro');

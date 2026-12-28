@@ -255,45 +255,41 @@ priv fn extract_svg_styles(svg: str) -> (Vec<SvgCssRule>, str) {
     let pos = 0u64
 
     while pos < n {
-        if svg.byte(pos) == '<' && pos + 6 <= n {
-            let probe_slice = svg[pos..(pos + 6)].clone()
-            let probe = std.text.ascii_lower_str(probe_slice)
-            if probe == "<style" {
-                let after = if pos + 6 < n { svg.byte(pos + 6) } else { '>' }
-                if after == '>' || after == ' ' || after == '\t' || after == '\n' || after == '\r' {
-                    // Find end of <style ...>
-                    let gt = pos + 6
-                    while gt < n && svg.byte(gt) != '>' {
-                        gt += 1
+        if svg.byte(pos) == '<' && matches_ascii_at(svg, pos, "<style") {
+            let after = if pos + 6 < n { svg.byte(pos + 6) } else { '>' }
+            if after == '>' || after == ' ' || after == '\t' || after == '\n' || after == '\r' {
+                // Find end of <style ...>
+                let gt = pos + 6
+                while gt < n && svg.byte(gt) != '>' {
+                    gt += 1
+                }
+                if gt < n {
+                    let body_start = gt + 1
+                    let tail_slice = svg[body_start..n].clone()
+                    let tail_lower = std.text.ascii_lower_str(tail_slice)
+                    let close_rel = try {
+                        tail_lower.find("</style>")?
+                    } catch {
+                        NotFound => tail_lower.len()
                     }
-                    if gt < n {
-                        let body_start = gt + 1
-                        let tail_slice = svg[body_start..n].clone()
-                        let tail_lower = std.text.ascii_lower_str(tail_slice)
-                        let close_rel = try {
-                            tail_lower.find("</style>")?
-                        } catch {
-                            NotFound => tail_lower.len()
-                        }
-                        let css_body = svg[body_start..(body_start + close_rel)].clone()
-                        // Strip optional CDATA wrapper
-                        let unwrapped = css_body
-                            .replace("<![CDATA[", "")
-                            .replace("]]>", "")
-                        let parsed = parse_svg_style_rules(unwrapped)
-                        for r in parsed {
-                            rules.push(SvgCssRule {
-                                selector: r.selector.clone()
-                                declarations: r.declarations.clone()
-                            })
-                        }
-                        if body_start + close_rel + 8 <= n {
-                            pos = body_start + close_rel + 8
-                        } else {
-                            pos = n
-                        }
-                        continue
+                    let css_body = svg[body_start..(body_start + close_rel)].clone()
+                    // Strip optional CDATA wrapper
+                    let unwrapped = css_body
+                        .replace("<![CDATA[", "")
+                        .replace("]]>", "")
+                    let parsed = parse_svg_style_rules(unwrapped)
+                    for r in parsed {
+                        rules.push(SvgCssRule {
+                            selector: r.selector.clone()
+                            declarations: r.declarations.clone()
+                        })
                     }
+                    if body_start + close_rel + 8 <= n {
+                        pos = body_start + close_rel + 8
+                    } else {
+                        pos = n
+                    }
+                    continue
                 }
             }
         }
@@ -380,10 +376,10 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             pos += 1
             continue
         }
-        // Comments <!-- ... -->
-        if pos + 4 <= n && body[pos..(pos + 4)] == "<!--" {
+        // Comments <!-- ... --> (UTF-8 safe via matches_ascii_at)
+        if matches_ascii_at(body, pos, "<!--") {
             let end_c = pos + 4
-            while end_c + 3 <= n && body[end_c..(end_c + 3)] != "-->" {
+            while end_c + 3 <= n && !matches_ascii_at(body, end_c, "-->") {
                 end_c += 1
             }
             if end_c + 3 <= n {

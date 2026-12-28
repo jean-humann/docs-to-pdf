@@ -29,16 +29,8 @@
     "test:blood": "blood check && blood test && blood lint"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.17.0"
   },
-  "os": [
-    "linux",
-    "darwin"
-  ],
-  "cpu": [
-    "x64",
-    "arm64"
-  ],
   "keywords": [
     "pdf",
     "docusaurus",

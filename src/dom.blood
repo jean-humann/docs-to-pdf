@@ -887,9 +887,16 @@ priv fn serialize_raw_svg_subtree(tree: bloodpdf.DomTree, node_id: u32, mut out:
     }
     let tag = tree.nodes[idx].tag
     let tag_lower = std.text.ascii_lower_str(tag)
+    if tag_lower == "script" || tag_lower == "foreignobject" {
+        return
+    }
     out.push_byte('<')
     out.push_str(tag)
     for attr in tree.nodes[idx].attrs {
+        let aname_lower = std.text.ascii_lower_str(attr.name)
+        if aname_lower.starts_with("on") {
+            continue
+        }
         out.push_byte(' ')
         out.push_str(attr.name)
         out.push_str("=\"")
@@ -1062,7 +1069,7 @@ priv fn serialize_node_rec(
     if tag_lower == "pre" || tag_lower == "code" {
         if parse_counter_reset_start(tree.nodes[idx]) is .Some(start_val) {
             line_counter = start_val
-        } else if tag_lower == "code" && cls_lower.contains("numbering") {
+        } else if tag_lower == "pre" || (tag_lower == "code" && cls_lower.contains("numbering")) {
             line_counter = 0
         }
     }
@@ -1085,8 +1092,7 @@ priv fn serialize_node_rec(
         if tag_lower == "a" && aname == "href" {
             let trimmed = val.trim()
             if !trimmed.is_empty() && !trimmed.starts_with("#") && !trimmed.starts_with("mailto:") && !trimmed.starts_with("tel:") && !trimmed.starts_with("javascript:") {
-                let effective_base = if !opts.link_base_url.is_empty() { opts.link_base_url } else { opts.page_url }
-                if resolve_url(effective_base, trimmed) is .Some(resolved) {
+                if resolve_url(opts.page_url, trimmed) is .Some(resolved) {
                     val = resolved
                 }
             }
@@ -1112,7 +1118,17 @@ priv fn serialize_node_rec(
     }
 
     let child_raw = in_raw_text || tag_lower == "pre" || tag_lower == "code"
+    let hide_details_body = tag_lower == "details" && !opts.open_details && !has_open_attr
     for child_id in tree.nodes[idx].children {
+        if hide_details_body {
+            let cidx = child_id.to_u64()
+            if cidx >= tree.nodes.len()
+                || tree.nodes[cidx].kind != bloodpdf.NodeKind.Element
+                || std.text.ascii_lower_str(tree.nodes[cidx].tag) != "summary"
+            {
+                continue
+            }
+        }
         serialize_node_rec(
             tree, child_id, root_id, exclude_selectors, opts,
             inlined_assets, inlined_iframes, child_raw, mut line_counter, mut out, depth + 1,

@@ -85,6 +85,13 @@ pub fn Margins.default() -> Margins {
     Margins { top: 45.0, right: 40.0, bottom: 45.0, left: 40.0 }
 }
 
+priv fn checked_length_pt(v: f64, scale: f64, raw: str) -> Result<f64, str> {
+    if !(v >= 0.0) || v > 100_000.0 {
+        return .Err("margin value '$raw' must be a finite non-negative number")
+    }
+    .Ok(v * scale)
+}
+
 /// Parses a single CSS length into PDF points (1px = 0.75pt, 1mm = 2.834645669pt, 1cm = 28.34645669pt, 1in = 72pt).
 /// Bare numbers follow Puppeteer's convention (pixels -> 0.75pt).
 pub fn parse_length_pt(raw: str) -> Result<f64, str> {
@@ -95,30 +102,30 @@ pub fn parse_length_pt(raw: str) -> Result<f64, str> {
     if s.ends_with("mm") {
         let num_str = s[0..(s.len() - 2)].trim()
         let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid mm value '$raw'") }
-        return .Ok(v * 2.834645669)
+        return checked_length_pt(v, 2.834645669, raw)
     }
     if s.ends_with("cm") {
         let num_str = s[0..(s.len() - 2)].trim()
         let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid cm value '$raw'") }
-        return .Ok(v * 28.34645669)
+        return checked_length_pt(v, 28.34645669, raw)
     }
     if s.ends_with("in") {
         let num_str = s[0..(s.len() - 2)].trim()
         let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid in value '$raw'") }
-        return .Ok(v * 72.0)
+        return checked_length_pt(v, 72.0, raw)
     }
     if s.ends_with("pt") {
         let num_str = s[0..(s.len() - 2)].trim()
         let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid pt value '$raw'") }
-        return .Ok(v)
+        return checked_length_pt(v, 1.0, raw)
     }
     if s.ends_with("px") {
         let num_str = s[0..(s.len() - 2)].trim()
         let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid px value '$raw'") }
-        return .Ok(v * 0.75)
+        return checked_length_pt(v, 0.75, raw)
     }
     let v = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return .Err("invalid margin value '$raw'") }
-    .Ok(v * 0.75)
+    checked_length_pt(v, 0.75, raw)
 }
 
 /// Parses `--pdfMargin` ("top,right,bottom,left" or 1/2/3-value CSS shorthand).

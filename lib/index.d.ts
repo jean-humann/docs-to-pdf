@@ -20,13 +20,14 @@ export interface PDFMarginObject {
 
 export interface GeneratePDFOptions {
   initialDocURLs?: string[] | string;
+  docsDir?: string;
   excludeURLs?: string[] | string;
   contentSelector?: string;
   paginationSelector?: string;
   excludeSelectors?: string[] | string;
   cssStyle?: string;
   outputPDFFilename?: string;
-  pdfMargin?: string | PDFMarginObject;
+  pdfMargin?: string | number | PDFMarginObject;
   paperFormat?: PaperFormat | string;
   landscape?: boolean;
   coverTitle?: string;
@@ -55,6 +56,10 @@ export interface GeneratePDFOptions {
   debug?: boolean;
   json?: boolean;
   dumpHtml?: string;
+  /** @deprecated Unused without Chromium; accepted for v1 API compatibility. */
+  waitForRender?: number;
+  /** @deprecated Unused without Chromium; accepted for v1 API compatibility. */
+  puppeteerArgs?: string[] | string;
 }
 
 export interface DocusaurusOptions extends GeneratePDFOptions {

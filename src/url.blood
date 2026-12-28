@@ -128,6 +128,79 @@ pub fn build_page_slug(page_key: str) -> str {
     s
 }
 
+/// Returns the origin (`scheme://host[:port]`) of an HTTP(S) URL, or `""` on error.
+pub fn url_origin(url: str) -> str {
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => return ""
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return ""
+    }
+    parsed.origin()
+}
+
+/// UTF-8 safe byte-by-byte ASCII case-insensitive match of `needle_lower` at byte offset `pos`.
+/// Never slices `s`, so it can never panic on multi-byte UTF-8 codepoints.
+pub fn matches_ascii_at(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    for k in 0..nlen {
+        let b = s.byte(pos + k)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != needle_lower.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Percent-decodes a URL pathname (`%20` -> space, UTF-8 sequences preserved).
+pub fn percent_decode_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        if raw.byte(i) == '%' && i + 2 < n {
+            if hex_nibble(raw.byte(i + 1)) is .Some(hi) {
+                if hex_nibble(raw.byte(i + 2)) is .Some(lo) {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_rfc1918_172(h: str) -> bool {
+    if !h.starts_with("172.") {
+        return false
+    }
+    let rest = h[4..h.len()]
+    let dot = try { rest.find(".")? } catch { NotFound => return false }
+    let octet = try {
+        std.num.parse_u64(rest[0..dot])?
+    } catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    octet >= 16 && octet <= 31
+}
+
 /// Returns `(needs_allow_http, needs_allow_private_ips)` for a list of seed URLs
 /// so the HTTP reactor stays fail-closed for public HTTPS sites.
 pub fn transport_policy_for_urls(urls: [str]) -> (bool, bool) {
@@ -143,13 +216,20 @@ pub fn transport_policy_for_urls(urls: [str]) -> (bool, bool) {
             allow_http = true
         }
         let h = std.text.ascii_lower_str(parsed.host)
+        let is_single_label = !h.is_empty() && !h.contains(".") && !h.contains(":")
         if h == "localhost"
+            || h.ends_with(".localhost")
             || h == "127.0.0.1"
             || h == "[::1]"
+            || h == "::1"
             || h.starts_with("127.")
             || h.starts_with("10.")
             || h.starts_with("192.168.")
+            || is_rfc1918_172(h)
+            || h.starts_with("[fc")
+            || h.starts_with("[fd")
             || h.ends_with(".local")
+            || is_single_label
         {
             allow_private = true
         }

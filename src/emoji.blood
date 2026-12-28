@@ -63,12 +63,12 @@ pub fn emoji_to_inline_svg(cp: u32) -> Option<str> {
     if cp == 0x1F996u32 || cp == 0x1F995u32 {
         return .Some("<svg class=\"dtp-emoji\" viewBox=\"0 0 16 16\" width=\"11\" height=\"11\"><rect x=\"3.5\" y=\"2.5\" width=\"9\" height=\"11\" rx=\"2.5\" fill=\"#22c55e\" stroke=\"#15803d\" stroke-width=\"0.8\"/><circle cx=\"6.4\" cy=\"5.5\" r=\"0.9\" fill=\"#0f172a\"/><circle cx=\"10.2\" cy=\"5.5\" r=\"0.9\" fill=\"#0f172a\"/><rect x=\"5.5\" y=\"7.5\" width=\"6\" height=\"2\" rx=\"0.6\" fill=\"#ffffff\"/><rect x=\"5.5\" y=\"10.2\" width=\"5.5\" height=\"2.6\" rx=\"0.4\" fill=\"#fde047\"/></svg>")
     }
-    // ✅ U+2705 / ✔ U+2714 Check Mark
-    if cp == 0x2705u32 || cp == 0x2714u32 {
+    // ✅ U+2705 / ✔ U+2714 / ✓ U+2713 Check Mark
+    if cp == 0x2705u32 || cp == 0x2714u32 || cp == 0x2713u32 {
         return .Some("<svg class=\"dtp-emoji\" viewBox=\"0 0 16 16\" width=\"11\" height=\"11\"><rect x=\"1.5\" y=\"1.5\" width=\"13\" height=\"13\" rx=\"2.6\" fill=\"#16a34a\"/><polyline points=\"4.2,8.4 6.9,11.1 12,5.3\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>")
     }
-    // ❌ U+274C / ✖ U+2716 / ❎ U+274E Cross Mark
-    if cp == 0x274Cu32 || cp == 0x2716u32 || cp == 0x274Eu32 {
+    // ❌ U+274C / ✖ U+2716 / ✗ U+2717 / ❎ U+274E Cross Mark
+    if cp == 0x274Cu32 || cp == 0x2716u32 || cp == 0x2717u32 || cp == 0x274Eu32 {
         return .Some("<svg class=\"dtp-emoji\" viewBox=\"0 0 16 16\" width=\"11\" height=\"11\"><rect x=\"1.5\" y=\"1.5\" width=\"13\" height=\"13\" rx=\"2.6\" fill=\"#dc2626\"/><line x1=\"4.8\" y1=\"4.8\" x2=\"11.2\" y2=\"11.2\" stroke=\"#ffffff\" stroke-width=\"1.8\" stroke-linecap=\"round\"/><line x1=\"11.2\" y1=\"4.8\" x2=\"4.8\" y2=\"11.2\" stroke=\"#ffffff\" stroke-width=\"1.8\" stroke-linecap=\"round\"/></svg>")
     }
     // ⚠ U+26A0 Warning
@@ -240,8 +240,8 @@ pub fn escape_html_text_rich(input: str) -> str {
             out.push_str("&#8592;")
             continue
         }
-        // Strip remaining unrenderable color-emoji planes so zero tofu boxes appear
-        if cp >= 0x1F000u32
+        // Strip remaining unrenderable color-emoji planes (preserve CJK Extension B+ U+20000+)
+        if (cp >= 0x1F000u32 && cp <= 0x1FAFFu32)
             || (cp >= 0x2300u32 && cp <= 0x23FFu32)
             || (cp >= 0x2600u32 && cp <= 0x27BFu32)
         {

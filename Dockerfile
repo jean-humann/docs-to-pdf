@@ -16,13 +16,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
-      amd64) ARCH="linux-x86_64" ;; \
-      arm64) ARCH="linux-arm64" ;; \
+      amd64) \
+        ARCH="linux-x86_64"; \
+        SHA256="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84" ;; \
+      arm64) \
+        ARCH="linux-arm64"; \
+        SHA256="68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249" ;; \
       *) echo "Unsupported TARGETARCH=${TARGETARCH}" && exit 1 ;; \
     esac; \
     mkdir -p /opt/blood; \
-    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${ARCH}.tar.gz" \
-      | tar -xz -C /opt/blood; \
+    curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/blood.tar.gz \
+      "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${ARCH}.tar.gz"; \
+    echo "${SHA256}  /tmp/blood.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/blood.tar.gz -C /opt/blood; \
+    rm -f /tmp/blood.tar.gz; \
     /opt/blood/blood --version
 
 ENV PATH="/opt/blood:${PATH}"
@@ -41,10 +48,13 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     fonts-dejavu-core \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /work \
+    && chown ubuntu:ubuntu /work
 
 COPY --from=builder /usr/local/bin/docs-to-pdf /usr/local/bin/docs-to-pdf
 
 WORKDIR /work
+USER ubuntu
 ENTRYPOINT ["docs-to-pdf"]
 CMD ["--help"]

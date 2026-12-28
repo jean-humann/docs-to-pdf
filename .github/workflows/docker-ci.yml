@@ -24,16 +24,41 @@ jobs:
       - name: Build Docker image
         run: docker build -t docs-to-pdf:blood-test .
 
-      - name: Smoke-test CLI & image size
+      - name: Smoke-test CLI, non-root user & image size
         run: |
           docker images docs-to-pdf:blood-test
+          test "$(docker run --rm --entrypoint id docs-to-pdf:blood-test -u)" != "0"
           docker run --rm docs-to-pdf:blood-test --vers
           docker run --rm docs-to-pdf:blood-test --help
+
+      - name: Test offline local-directory PDF export
+        run: |
+          mkdir -p out fixture/docs
+          cat > fixture/docs/index.html <<'EOF'
+          <!DOCTYPE html>
+          <html><head><title>Offline Smoke</title></head>
+          <body><article><h1>Offline Smoke Test</h1><p>Pure Blood Docker container check.</p></article></body>
+          </html>
+          EOF
+          docker run --rm -u "$(id -u):$(id -g)" \
+            -v "${{ github.workspace }}/fixture:/fixture:ro" \
+            -v "${{ github.workspace }}/out:/work" \
+            docs-to-pdf:blood-test \
+            --docsDir="/fixture" \
+            --initialDocURLs="https://example.local/docs/index.html" \
+            --contentSelector="article" \
+            --outputPDFFilename="/work/offline-smoke.pdf" \
+            --json
+          ls -lh out/offline-smoke.pdf
+          test -r out/offline-smoke.pdf
+          test -s out/offline-smoke.pdf
 
       - name: Test live Docusaurus v3 PDF export
         run: |
           mkdir -p out
-          docker run --rm -v "${{ github.workspace }}/out:/work" docs-to-pdf:blood-test \
+          docker run --rm -u "$(id -u):$(id -g)" \
+            -v "${{ github.workspace }}/out:/work" \
+            docs-to-pdf:blood-test \
             docusaurus --version=3 \
             --initialDocURLs="https://docusaurus.io/docs" \
             --paginationSelector="" \
@@ -42,6 +67,7 @@ jobs:
             --outputPDFFilename="/work/docusaurus-v3.pdf" \
             --json
           ls -lh out/docusaurus-v3.pdf
+          test -r out/docusaurus-v3.pdf
           test -s out/docusaurus-v3.pdf
 
       - name: Upload PDF artifact

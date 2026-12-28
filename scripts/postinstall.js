@@ -4,26 +4,26 @@
 const { downloadBinary, getArtifactName, getBinaryPath } = require('../lib/binary');
 
 async function main() {
-  if (process.env.DOCS_TO_PDF_SKIP_DOWNLOAD === '1' || process.env.DOCS_TO_PDF_SKIP_DOWNLOAD === 'true') {
-    return;
-  }
-
-  if (getBinaryPath()) {
-    return;
-  }
-
-  const artifact = getArtifactName();
-  if (!artifact) {
-    process.stderr.write(
-      `docs-to-pdf: no prebuilt binary for ${process.platform}/${process.arch}; set DOCS_TO_PDF_BINARY or use Docker.\n`,
-    );
-    return;
-  }
-
   try {
+    if (process.env.DOCS_TO_PDF_SKIP_DOWNLOAD === '1' || process.env.DOCS_TO_PDF_SKIP_DOWNLOAD === 'true') {
+      return;
+    }
+
+    if (getBinaryPath()) {
+      return;
+    }
+
+    const artifact = getArtifactName();
+    if (!artifact) {
+      process.stderr.write(
+        `docs-to-pdf: no prebuilt binary for ${process.platform}/${process.arch}; set DOCS_TO_PDF_BINARY or use Docker.\n`,
+      );
+      return;
+    }
+
     await downloadBinary();
   } catch (err) {
-    // Don't fail `npm install` in offline environments or before a release's binaries are uploaded;
+    // Never fail `npm install` in offline environments or containers without writable HOME;
     // the CLI will retry downloading automatically on first execution.
     process.stderr.write(
       `docs-to-pdf: warning: could not pre-download native binary (${err instanceof Error ? err.message : String(err)}). ` +
@@ -32,4 +32,6 @@ async function main() {
   }
 }
 
-main();
+main().catch((err) => {
+  process.stderr.write(`docs-to-pdf: postinstall warning: ${err instanceof Error ? err.message : String(err)}\n`);
+});

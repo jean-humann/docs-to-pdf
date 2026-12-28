@@ -406,9 +406,95 @@ test "Parallel multi-seed HTTP crawl preserves exact seed order" {
 }
 
 test "Site CSS sanitizer is comment-safe and quoted-string-safe around scrollbar rules" {
-    let raw = "/* { unmatched brace in comment */ .a::-webkit-scrollbar{width:8px} .b{content:\"}\";color:#123456} /* ::-webkit-scrollbar */ .c{padding:4px}"
+    let raw = "/* { unmatched brace in comment */ .a::-webkit-scrollbar{width:8px} .b{content:\"}\";color:#123456} /* ::-webkit-scrollbar */ .c{padding:4px} /* </STYLE><script>alert(1)</script> */"
     let clean = sanitize_site_css(raw)
     assert !clean.contains("width:8px")
     assert clean.contains(".b{content:\"}\";color:#123456}")
     assert clean.contains(".c{padding:4px}")
+    assert !std.text.ascii_lower_str(clean).contains("</style")
+}
+
+test "Security: --docsDir blocks double-slash & traversal escapes while allowing percent-decoded & double-dot filenames" {
+    assert sanitize_local_rel_path("//etc/passwd").is_ok()
+    let .Ok(stripped) = sanitize_local_rel_path("//etc/passwd") else { return }
+    assert !stripped.starts_with("/")
+    assert stripped == "etc/passwd"
+    assert sanitize_local_rel_path("/docs/../../etc/passwd").is_err()
+    assert sanitize_local_rel_path("/docs/..\\secret").is_err()
+    assert sanitize_local_rel_path("/docs/v1..v2.html").ok() == .Some("docs/v1..v2.html")
+    assert sanitize_local_rel_path("/docs/my%20guide.html").ok() == .Some("docs/my guide.html")
+}
+
+test "Security: HTTP Basic Auth header is scoped strictly to seed origins" {
+    let allowed = Set.new<str>()
+    allowed.insert("https://docs.example.com")
+    let hdr = make_basic_auth_header("alice", "secret")
+    assert scoped_auth_header("https://docs.example.com/img/a.png", hdr, allowed) == hdr
+    assert scoped_auth_header("https://cdn.thirdparty.example/img/a.png", hdr, allowed) == ""
+    assert scoped_auth_header("http://docs.example.com/img/a.png", hdr, allowed) == ""
+}
+
+test "Parity & safety: same-page #fragment rewrite, UTF-8 CSS/SVG/templates, boolean=false, and ✓/✗ icons" {
+    // Boolean --flag=false parsing & negative margin rejection
+    let cfg_opt = parse_cli_args([
+        "--initialDocURLs=https://docs.example.com/docs",
+        "--disableCover=false",
+        "--openDetail=false",
+    ]).ok()
+    assert cfg_opt is .Some(_)
+    let .Some(c) = cfg_opt else { return }
+    assert !c.disable_cover
+    assert !c.open_detail
+    assert parse_cli_args(["--initialDocURLs=https://docs.example.com", "--pdfMargin=-10mm"]).is_err()
+
+    // UTF-8 safe accent color + CSS injection rejection
+    let utf8_css = "/* ————— © café résumé ————— */ :root { --ifm-color-primary: #2e8555; } :root { --color-primary: #ff0; </style><script>alert(1)</script>; }"
+    assert detect_accent_color(utf8_css) == "#2e8555"
+    let bad_css = ":root { --color-primary: #112233</style><script>; }"
+    assert detect_accent_color(bad_css) == "#2563eb"
+
+    // UTF-8 safe SVG preprocessing & comment skipping
+    let utf8_svg = "<svg width=\"40\" height=\"20\"><!-- café résumé €€€ --><g>é</g><rect width=\"10\" height=\"10\"/></svg>"
+    let pre_svg = preprocess_svg_markup(utf8_svg)
+    assert pre_svg.contains("viewBox=\"0 0 40 20\"")
+    assert !pre_svg.contains("café")
+
+    // Template HTML with <style> & styled spans + UTF-8 braces
+    let tpl = template_to_css_content(
+        "<style>.x{color:red}</style><div>{café} Page <span style=\"color:gray\" class=\"pageNumber\"></span> / <span class=\"totalPages\"></span></div>",
+        "Guide",
+    )
+    assert !tpl.contains("color:red")
+    assert tpl.contains("counter(page)")
+    assert tpl.contains("counter(pages)")
+
+    // ✓ and ✗ render as inline vector SVGs instead of being dropped
+    let check_html = escape_html_text_rich("Supported ✓ / Unsupported ✗")
+    assert check_html.contains("#16a34a")
+    assert check_html.contains("#dc2626")
+
+    // Same-page #fragment anchor rewriting
+    let page_html = "<h1 id=\"top\">Intro</h1><p>Jump to <a href=\"#setup\">Setup</a></p><h2 id=\"setup\">Setup</h2>"
+    let crawl = CrawlResult {
+        pages: [CrawledPage { url: "https://docs.example.com/docs/intro", title: "Intro", content_html: page_html }]
+        site_css: ""
+        cover_image_html: ""
+        pages_visited: 1
+        pages_kept: 1
+        assets_inlined: 0
+        warnings: []
+    }
+    let cfg = Config.default()
+    cfg.disable_cover = true
+    cfg.disable_toc = true
+    let doc = assemble_document(crawl, cfg)
+    assert doc.internal_links_rewritten == 1
+    assert doc.html.contains("href=\"#docs-intro--setup-")
+
+    // --excludePaths checks pathname only (not hostname!)
+    let dummy_tree = bloodpdf.parse_html("<html><body><h1>Hi</h1></body></html>")
+    let fcfg = Config.default()
+    fcfg.exclude_paths = ["docs"]
+    assert is_page_kept("https://docs.example.com/guide/start", "https://docs.example.com/guide/start", "/guide", dummy_tree, fcfg)
+    assert !is_page_kept("https://docs.example.com/docs/start", "https://docs.example.com/docs/start", "/docs", dummy_tree, fcfg)
 }

@@ -25,25 +25,37 @@ pub struct CrawlResult {
 /// Checks whether a crawled page should be kept given exclusion & scope filters.
 pub fn is_page_kept(
     page_url: str,
+    raw_url: str,
     seed_path_prefix: str,
     tree: bloodpdf.DomTree,
     cfg: Config,
 ) -> bool {
+    let canon_page = canonicalize_path(url_pathname(page_url))
+    let canon_raw = canonicalize_path(url_pathname(raw_url))
     for ex in cfg.exclude_urls {
-        if ex == page_url || strip_fragment(ex) == page_url {
+        let ex_clean = strip_fragment(ex)
+        if ex == page_url || ex_clean == page_url || ex == raw_url || ex_clean == raw_url {
             return false
         }
     }
     if !cfg.filter_keyword.is_empty() && !match_filter_keyword(tree, cfg.filter_keyword) {
         return false
     }
+    let pathname = url_pathname(page_url)
     for ex_path in cfg.exclude_paths {
-        if !ex_path.is_empty() && page_url.contains(ex_path) {
+        if !ex_path.is_empty() && (pathname.contains(ex_path) || canon_page.contains(ex_path)) {
             return false
         }
     }
-    if cfg.restrict_paths && !seed_path_prefix.is_empty() && !page_url.contains(seed_path_prefix) {
-        return false
+    if cfg.restrict_paths && !seed_path_prefix.is_empty() {
+        let canon_seed = canonicalize_path(seed_path_prefix)
+        if canon_seed != "/" {
+            let exact = canon_page == canon_seed || canon_raw == canon_seed
+            let under = canon_page.starts_with("$canon_seed/") || canon_raw.starts_with("$canon_seed/")
+            if !exact && !under {
+                return false
+            }
+        }
     }
     true
 }
@@ -66,6 +78,13 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     fails { DtpError }
 {
     let auth_header = make_basic_auth_header(cfg.http_auth_user, cfg.http_auth_password)
+    let allowed_auth_origins = Set.new<str>()
+    for seed in cfg.initial_doc_urls {
+        let orig = url_origin(seed)
+        if !orig.is_empty() {
+            allowed_auth_origins.insert(orig)
+        }
+    }
     let visited = Set.new<str>()
     let raw_entries: Vec<RawCrawledEntry> = []
     let all_image_urls: Vec<str> = []
@@ -89,7 +108,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     }
     let prefetched_seeds = Map.new<str, Result<FetchedAsset, DtpError>>()
     if unique_seeds.len() > 1 {
-        let batch_res = fetch_http_batch_results(unique_seeds.view_of(), cfg.timeout_ms, auth_header, 16)
+        let batch_res = fetch_http_batch_results(unique_seeds.view_of(), cfg.timeout_ms, auth_header, allowed_auth_origins, 16)
         for i in 0..batch_res.len() {
             prefetched_seeds.insert(unique_seeds[i].clone(), batch_res[i].clone())
         }
@@ -123,7 +142,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                     .Err(err) => fail err
                 }
             } else {
-                fetch_http(url, cfg.timeout_ms, auth_header)?
+                fetch_http(url, cfg.timeout_ms, auth_header, allowed_auth_origins)?
             }
             let effective_url = strip_fragment(fetched.url)
             visited.insert(effective_url.clone())
@@ -133,10 +152,15 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
             // Discover next page before filtering (same semantics as docs-to-pdf v1)
             let next_opt = find_next_url(tree, cfg.pagination_selector, effective_url)
 
-            if is_page_kept(effective_url, seed_path, tree, cfg) {
+            if is_page_kept(effective_url, url, seed_path, tree, cfg) {
                 let title = extract_page_title(tree)
-                let content_root = query_first(tree, tree.root, cfg.content_selector)
-                    ?? bloodpdf.dom_find_body(tree)
+                let content_root = match query_first(tree, tree.root, cfg.content_selector) {
+                    .Some(id) => id
+                    .None => {
+                        warnings.push("contentSelector '${cfg.content_selector}' did not match on '$effective_url'; falling back to <body>")
+                        bloodpdf.dom_find_body(tree)
+                    }
+                }
 
                 let imgs = collect_image_urls(tree, content_root, cfg.exclude_selectors.view_of(), effective_url)
                 for img_u in imgs {
@@ -210,7 +234,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     }
 
     let fetched_batch = if !batch_urls.is_empty() {
-        fetch_http_batch(batch_urls.view_of(), cfg.timeout_ms, auth_header, 16)
+        fetch_http_batch(batch_urls.view_of(), cfg.timeout_ms, auth_header, allowed_auth_origins, 16)
     } else {
         []
     }
@@ -331,16 +355,25 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
         let fetched = read_local_doc(cfg.docs_dir, url)?
         let html_text = std.text.from_utf8_lossy(fetched.body.view_of())
         let tree = bloodpdf.parse_html(html_text)
-        let next_opt = find_next_url(tree, cfg.pagination_selector, url)
+        let raw_next = find_next_url(tree, cfg.pagination_selector, url)
+        let next_opt: Option<str> = match raw_next {
+            .Some(nu) => if is_same_origin(nu, synthetic_origin) { .Some(nu) } else { .None }
+            .None => .None
+        }
 
-        if is_page_kept(url, seed_path, tree, cfg) {
+        if is_page_kept(url, url, seed_path, tree, cfg) {
             let title = extract_page_title(tree)
-            let content_root = query_first(tree, tree.root, cfg.content_selector)
-                ?? bloodpdf.dom_find_body(tree)
+            let content_root = match query_first(tree, tree.root, cfg.content_selector) {
+                .Some(id) => id
+                .None => {
+                    warnings.push("contentSelector '${cfg.content_selector}' did not match on '$url'; falling back to <body>")
+                    bloodpdf.dom_find_body(tree)
+                }
+            }
 
             let imgs = collect_image_urls(tree, content_root, cfg.exclude_selectors.view_of(), url)
             for img_u in imgs {
-                if !inlined_assets.contains(img_u) && img_u.starts_with(synthetic_origin) {
+                if !inlined_assets.contains(img_u) && is_same_origin(img_u, synthetic_origin) {
                     let asset_opt: Option<FetchedAsset> = try {
                         .Some(read_local_doc(cfg.docs_dir, img_u)?)
                     } catch {
@@ -360,7 +393,7 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
 
             if cfg.include_site_css {
                 for cu in extract_stylesheet_urls(tree, url) {
-                    if cu.starts_with(synthetic_origin) && !seen_css.contains(cu) {
+                    if is_same_origin(cu, synthetic_origin) && !seen_css.contains(cu) {
                         seen_css.insert(cu.clone())
                         let css_opt: Option<FetchedAsset> = try {
                             .Some(read_local_doc(cfg.docs_dir, cu)?)
@@ -380,7 +413,7 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
 
             if cfg.extract_iframes {
                 for iu in collect_iframe_urls(tree, content_root, cfg.exclude_selectors.view_of(), url) {
-                    if !inlined_iframes.contains(iu) && iu.starts_with(synthetic_origin) {
+                    if !inlined_iframes.contains(iu) && is_same_origin(iu, synthetic_origin) {
                         let iframe_opt: Option<FetchedAsset> = try {
                             .Some(read_local_doc(cfg.docs_dir, iu)?)
                         } catch {
@@ -450,14 +483,12 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
 priv fn discover_local_seed_url(docs_dir: str, base_url: str, origin: str) -> str needs { std.sys.Fs } {
     let candidates: Vec<(str, str)> = []
     if !base_url.is_empty() {
-        let bp = url_pathname(base_url)
-        let rel_bp = if bp.starts_with("/") { bp[1..bp.len()].clone() } else { bp }
-        while rel_bp.ends_with("/") && !rel_bp.is_empty() {
-            rel_bp = rel_bp[0..(rel_bp.len() - 1)].clone()
-        }
-        if !rel_bp.is_empty() && !rel_bp.contains("..") {
-            candidates.push(("$rel_bp/index.html", "$origin/$rel_bp"))
-            candidates.push(("$rel_bp.html", "$origin/$rel_bp"))
+        let bp = if is_http_url(base_url) { url_pathname(base_url) } else { base_url.clone() }
+        if sanitize_local_rel_path(bp) is .Ok(rel_bp) {
+            if !rel_bp.is_empty() {
+                candidates.push(("$rel_bp/index.html", "$origin/$rel_bp"))
+                candidates.push(("$rel_bp.html", "$origin/$rel_bp"))
+            }
         }
     }
     candidates.push(("docs/intro/index.html", "$origin/docs/intro"))
@@ -489,18 +520,30 @@ priv fn load_cover_image_local(cfg: Config, mut warnings: Vec<str>) -> str needs
         return ""
     }
     if cfg.cover_image.starts_with("data:") {
+        let lower_data = std.text.ascii_lower_str(cfg.cover_image)
+        if lower_data.starts_with("data:image/svg+xml;base64,") {
+            let b64 = cfg.cover_image[26..cfg.cover_image.len()]
+            let b64_bytes = std.bytes.of_str(b64)
+            let decoded_opt: Option<Vec<u8>> = try {
+                .Some(std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.Standard)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            if decoded_opt is .Some(raw_svg) {
+                if extract_svg_element(std.text.from_utf8_lossy(raw_svg.view_of())) is .Some(svg) {
+                    return render_cover_image_tag(preprocess_svg_markup(svg))
+                }
+            }
+        }
         return render_cover_image_tag(cfg.cover_image)
     }
 
     let candidates: Vec<str> = []
     if !cfg.docs_dir.is_empty() {
-        let rel = if cfg.cover_image.starts_with("/") {
-            cfg.cover_image[1..cfg.cover_image.len()].clone()
-        } else {
-            cfg.cover_image.clone()
-        }
-        if !rel.is_empty() && !rel.contains("..") {
-            candidates.push(std.path.join(cfg.docs_dir, rel))
+        if sanitize_local_rel_path(cfg.cover_image) is .Ok(rel) {
+            if !rel.is_empty() {
+                candidates.push(std.path.join(cfg.docs_dir, rel))
+            }
         }
     }
     candidates.push(cfg.cover_image.clone())

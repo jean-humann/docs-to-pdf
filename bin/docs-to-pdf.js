@@ -1,33 +1,47 @@
 #!/usr/bin/env node
 'use strict';
 
-const { spawnSync } = require('node:child_process');
-const { ensureBinarySync } = require('../lib/binary');
+const os = require('node:os');
+const { spawn } = require('node:child_process');
+const { ensureBinary } = require('../lib/binary');
 
 async function main() {
-  let binaryPath;
-  try {
-    binaryPath = await ensureBinarySync();
-  } catch (err) {
-    process.stderr.write(`docs-to-pdf: ${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(1);
-  }
+  const binaryPath = await ensureBinary();
+  const child = spawn(binaryPath, process.argv.slice(2), { stdio: 'inherit' });
 
-  const result = spawnSync(binaryPath, process.argv.slice(2), {
-    stdio: 'inherit',
+  const forwardSignal = (sig) => {
+    if (!child.killed) {
+      try {
+        child.kill(sig);
+      } catch {
+        // Child may already have exited
+      }
+    }
+  };
+  process.on('SIGINT', forwardSignal);
+  process.on('SIGTERM', forwardSignal);
+
+  await new Promise((resolve) => {
+    child.on('error', (err) => {
+      process.stderr.write(`docs-to-pdf: failed to execute '${binaryPath}': ${err.message}\n`);
+      process.exitCode = 1;
+      resolve();
+    });
+    child.on('close', (code, signal) => {
+      process.off('SIGINT', forwardSignal);
+      process.off('SIGTERM', forwardSignal);
+      if (signal) {
+        const sigNum = (os.constants.signals && os.constants.signals[signal]) || 1;
+        process.exitCode = 128 + sigNum;
+      } else {
+        process.exitCode = code ?? 1;
+      }
+      resolve();
+    });
   });
-
-  if (result.error) {
-    process.stderr.write(`docs-to-pdf: failed to execute '${binaryPath}': ${result.error.message}\n`);
-    process.exit(1);
-  }
-
-  if (result.signal) {
-    process.kill(process.pid, result.signal);
-    return;
-  }
-
-  process.exit(result.status ?? 1);
 }
 
-main();
+main().catch((err) => {
+  process.stderr.write(`docs-to-pdf: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exitCode = 1;
+});

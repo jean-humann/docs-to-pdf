@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       BLOOD_VERSION: '0.0.25'
+      BLOOD_SHA256: '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84'
       BLOOD_CPU: 'generic'
 
     steps:
@@ -25,8 +26,11 @@ jobs:
       - name: Install Blood toolchain
         run: |
           mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
-            | tar -xz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          rm -f /tmp/blood.tar.gz
           echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
 
       - name: Verify Blood toolchain & fetch dependencies

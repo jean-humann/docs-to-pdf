@@ -24,8 +24,23 @@ priv fn try_load_font(family: str, weight: u16, style: bloodpdf.FontStyle, path:
     })
 }
 
+priv fn load_first_face(
+    family: str,
+    weight: u16,
+    style: bloodpdf.FontStyle,
+    paths: [str],
+    mut fonts: Vec<bloodpdf.FontInput>,
+) needs { std.sys.Fs } {
+    for path in paths {
+        if try_load_font(family, weight, style, path) is .Some(f) {
+            fonts.push(move f)
+            return
+        }
+    }
+}
+
 /// Loads user-specified `--font` TTFs and supplements them with system UTF-8 TrueType
-/// fonts ("DocsSans" & "DocsMono") when available on macOS or Linux.
+/// fonts ("DocsSans" & "DocsMono") across macOS, Debian/Ubuntu, Fedora/Arch/Alpine, and Windows.
 pub fn load_fonts(specs: [FontSpec]) -> Vec<bloodpdf.FontInput>
     needs { std.sys.Fs }
     fails { DtpError }
@@ -64,53 +79,57 @@ pub fn load_fonts(specs: [FontSpec]) -> Vec<bloodpdf.FontInput>
     }
 
     if !has_docs_sans {
-        let sans_candidates = [
-            // macOS Supplemental TrueType (full UTF-8 Latin/French/symbols)
-            ("/System/Library/Fonts/Supplemental/Arial.ttf", 400u16, bloodpdf.FontStyle.Normal),
-            ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
-            ("/System/Library/Fonts/Supplemental/Arial Italic.ttf", 400u16, bloodpdf.FontStyle.Italic),
-            ("/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf", 700u16, bloodpdf.FontStyle.Italic),
-            // Linux DejaVu / Liberation fallbacks
-            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 400u16, bloodpdf.FontStyle.Normal),
-            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
-            ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 400u16, bloodpdf.FontStyle.Normal),
-            ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
-        ]
-        let loaded_regular = false
-        for item in sans_candidates {
-            let (path, weight, style) = item
-            if loaded_regular && path.starts_with("/usr/share") {
-                continue
-            }
-            if try_load_font("DocsSans", weight, style, path) is .Some(f) {
-                if weight == 400u16 && style == bloodpdf.FontStyle.Normal {
-                    loaded_regular = true
-                }
-                fonts.push(move f)
-            }
-        }
+        load_first_face("DocsSans", 400u16, bloodpdf.FontStyle.Normal, [
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        ], mut fonts)
+        load_first_face("DocsSans", 700u16, bloodpdf.FontStyle.Normal, [
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "C:\\Windows\\Fonts\\arialbd.ttf",
+        ], mut fonts)
+        load_first_face("DocsSans", 400u16, bloodpdf.FontStyle.Italic, [
+            "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Oblique.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+            "C:\\Windows\\Fonts\\ariali.ttf",
+        ], mut fonts)
+        load_first_face("DocsSans", 700u16, bloodpdf.FontStyle.Italic, [
+            "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-BoldOblique.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-BoldOblique.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+            "C:\\Windows\\Fonts\\arialbi.ttf",
+        ], mut fonts)
     }
 
     if !has_docs_mono {
-        let mono_candidates = [
-            ("/System/Library/Fonts/Supplemental/Courier New.ttf", 400u16, bloodpdf.FontStyle.Normal),
-            ("/System/Library/Fonts/Supplemental/Courier New Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
-            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16, bloodpdf.FontStyle.Normal),
-            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
-        ]
-        let loaded_mono = false
-        for item in mono_candidates {
-            let (path, weight, style) = item
-            if loaded_mono && path.starts_with("/usr/share") {
-                continue
-            }
-            if try_load_font("DocsMono", weight, style, path) is .Some(f) {
-                if weight == 400u16 {
-                    loaded_mono = true
-                }
-                fonts.push(move f)
-            }
-        }
+        load_first_face("DocsMono", 400u16, bloodpdf.FontStyle.Normal, [
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "C:\\Windows\\Fonts\\cour.ttf",
+        ], mut fonts)
+        load_first_face("DocsMono", 700u16, bloodpdf.FontStyle.Normal, [
+            "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+            "C:\\Windows\\Fonts\\courbd.ttf",
+        ], mut fonts)
     }
 
     fonts

@@ -35,6 +35,9 @@ pub fn parse_font_spec(raw: str) -> Result<FontSpec, str> {
             std.Malformed { .. } => return .Err("invalid font weight in '$raw'")
             std.Overflow { .. } => return .Err("font weight overflow in '$raw'")
         }
+        if w < 1 || w > 1000 {
+            return .Err("font weight in '$raw' must be between 1 and 1000")
+        }
         weight = w.to_u16()
     }
     if parts.len() >= 3 {
@@ -46,6 +49,22 @@ pub fn parse_font_spec(raw: str) -> Result<FontSpec, str> {
         }
     }
     .Ok(FontSpec { family, weight, style, path })
+}
+
+priv fn parse_bool_flag(flag_name: str, inline_val: Option<str>) -> Result<bool, str> {
+    match inline_val {
+        .None => .Ok(true)
+        .Some(v) => {
+            let lower = std.text.ascii_lower_str(v.trim())
+            if lower == "true" || lower == "1" || lower == "yes" {
+                return .Ok(true)
+            }
+            if lower == "false" || lower == "0" || lower == "no" {
+                return .Ok(false)
+            }
+            .Err("invalid boolean value '$v' for $flag_name (expected true or false)")
+        }
+    }
 }
 
 priv fn take_flag_value(args: [str], mut idx: u64, flag_name: str, inline_val: Option<str>) -> Result<str, str> {
@@ -146,7 +165,7 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
             let v = take_flag_value(args, mut i, flag, inline_val)?
             cfg.paper_format = PaperFormat.parse(v)?
         } else if flag == "--landscape" {
-            cfg.landscape = true
+            cfg.landscape = parse_bool_flag(flag, inline_val)?
         } else if flag == "--coverTitle" {
             cfg.cover_title = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--coverImage" {
@@ -156,15 +175,15 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
         } else if flag == "--tocTitle" {
             cfg.toc_title = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--disableCover" {
-            cfg.disable_cover = true
+            cfg.disable_cover = parse_bool_flag(flag, inline_val)?
         } else if flag == "--disableTOC" {
-            cfg.disable_toc = true
+            cfg.disable_toc = parse_bool_flag(flag, inline_val)?
         } else if flag == "--headerTemplate" {
             cfg.header_template = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--footerTemplate" {
             cfg.footer_template = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--excludeCoverPageHeaderFooter" {
-            cfg.exclude_cover_page_header_footer = true
+            cfg.exclude_cover_page_header_footer = parse_bool_flag(flag, inline_val)?
         } else if flag == "--filterKeyword" {
             cfg.filter_keyword = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--baseUrl" {
@@ -173,15 +192,15 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
             let v = take_flag_value(args, mut i, flag, inline_val)?
             cfg.exclude_paths = split_csv(v)
         } else if flag == "--restrictPaths" {
-            cfg.restrict_paths = true
+            cfg.restrict_paths = parse_bool_flag(flag, inline_val)?
         } else if flag == "--openDetail" {
-            cfg.open_detail = true
+            cfg.open_detail = parse_bool_flag(flag, inline_val)?
         } else if flag == "--noOpenDetail" {
-            cfg.open_detail = false
+            cfg.open_detail = !parse_bool_flag(flag, inline_val)?
         } else if flag == "--noInternalLinks" {
-            cfg.no_internal_links = true
+            cfg.no_internal_links = parse_bool_flag(flag, inline_val)?
         } else if flag == "--includeSiteCss" {
-            cfg.include_site_css = true
+            cfg.include_site_css = parse_bool_flag(flag, inline_val)?
         } else if flag == "--httpAuthUser" {
             cfg.http_auth_user = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--httpAuthPassword" {
@@ -209,16 +228,16 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
             }
             cfg.timeout_ms = n
         } else if flag == "--json" {
-            cfg.json_output = true
+            cfg.json_output = parse_bool_flag(flag, inline_val)?
         } else if flag == "--debug" {
-            cfg.debug = true
+            cfg.debug = parse_bool_flag(flag, inline_val)?
         } else if flag == "--dumpHtml" {
             cfg.dump_html_path = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--waitForRender" || flag == "--puppeteerArgs" {
             // Accepted for CLI backward compatibility (unused without Chromium).
             let _ = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--extractIframes" {
-            cfg.extract_iframes = true
+            cfg.extract_iframes = parse_bool_flag(flag, inline_val)?
         } else {
             return .Err("unknown option '$arg' (run with --help for usage)")
         }
