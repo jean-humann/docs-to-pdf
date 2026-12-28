@@ -23,6 +23,33 @@ pub struct RunTelemetry {
     pub warnings: Vec<str>
 }
 
+priv fn sat_elapsed_ms(end_ns: u64, start_ns: u64) -> u64 {
+    if end_ns > start_ns { (end_ns - start_ns) / 1_000_000 } else { 0 }
+}
+
+priv fn apply_auth_env_fallback(mut cfg: Config) needs { std.sys.Env } {
+    if cfg.http_auth_user.is_empty() {
+        let env_user: Option<str> = try {
+            .Some(std.os.env("DOCS_TO_PDF_HTTP_AUTH_USER")?)
+        } catch {
+            NotFound => .None
+        }
+        if env_user is .Some(u) && !u.is_empty() {
+            cfg.http_auth_user = u
+        }
+    }
+    if cfg.http_auth_password.is_empty() {
+        let env_pass: Option<str> = try {
+            .Some(std.os.env("DOCS_TO_PDF_HTTP_AUTH_PASSWORD")?)
+        } catch {
+            NotFound => .None
+        }
+        if env_pass is .Some(p) && !p.is_empty() {
+            cfg.http_auth_password = p
+        }
+    }
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -43,8 +70,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             return 0u8
         }
 
+        apply_auth_env_fallback(mut cfg)
+
         if cfg.debug {
-            let auth_desc = if cfg.http_auth_password.is_empty() { "none" } else { "***" }
+            let has_auth = !cfg.http_auth_user.is_empty() || !cfg.http_auth_password.is_empty()
+            let auth_desc = if has_auth { "***" } else { "none" }
             std.sys.Stdio.eprintln(
                 "docs-to-pdf v$VERSION | mode=${cfg.subcommand} | selector='${cfg.content_selector}' | auth=$auth_desc"
             )
@@ -104,7 +134,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 
         if !cfg.dump_html_path.is_empty() {
             let _ = try {
-                std.sys.write_text(cfg.dump_html_path, assembled.html)?
+                std.sys.Fs.write_atomic(cfg.dump_html_path, std.bytes.of_str(assembled.html).view_of())?
             } catch {
                 std.sys.IoError { path, .. } => {
                     all_warnings.push("failed to dump HTML to '$path'")
@@ -121,6 +151,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 return 1u8
             }
         }
+        if fonts.is_empty() && cfg.font_specs.is_empty() {
+            all_warnings.push("no system TrueType fonts found; falling back to built-in WinAnsi PDF fonts (pass --font to embed UTF-8 TTFs)")
+        }
 
         let toc_count = assembled.toc_entries.len()
         let links_rewritten = assembled.internal_links_rewritten
@@ -136,10 +169,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             return 1u8
         }
 
-        // Step 4: Write output PDF
+        // Step 4: Atomically write output PDF
         let pdf_len = rendered.pdf_bytes.len()
         let write_ok = try {
-            std.sys.Fs.write(cfg.output_pdf_filename, rendered.pdf_bytes)?
+            std.sys.Fs.write_atomic(cfg.output_pdf_filename, rendered.pdf_bytes.view_of())?
             true
         } catch {
             std.sys.IoError { path, .. } => {
@@ -151,10 +184,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             return 1u8
         }
 
-        let crawl_ms = (t_after_crawl - t_start) / 1_000_000
-        let assemble_ms = (t_after_assemble - t_after_crawl) / 1_000_000
-        let render_ms = (t_after_render - t_after_assemble) / 1_000_000
-        let total_ms = (t_after_render - t_start) / 1_000_000
+        let crawl_ms = sat_elapsed_ms(t_after_crawl, t_start)
+        let assemble_ms = sat_elapsed_ms(t_after_assemble, t_after_crawl)
+        let render_ms = sat_elapsed_ms(t_after_render, t_after_assemble)
+        let total_ms = sat_elapsed_ms(t_after_render, t_start)
 
         if cfg.json_output {
             let telemetry = RunTelemetry {

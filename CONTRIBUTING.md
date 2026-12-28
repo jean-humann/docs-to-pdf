@@ -12,7 +12,7 @@ Thank you for your interest in contributing to **docs-to-pdf**!
 ## Prerequisites
 
 - [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25` (required for building & testing the native core)
-- Node.js `>= 18` (only needed to run the zero-dependency npm wrapper tests)
+- Node.js `>= 20.17.0` (only needed to run the zero-dependency npm wrapper tests)
 
 ## Development Workflow
 

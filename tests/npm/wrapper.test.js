@@ -19,8 +19,10 @@ const {
 const {
   downloadBinary,
   getArtifactName,
+  getDownloadBaseUrl,
   parseSha256Sums,
 } = require('../../lib/binary');
+const pkg = require('../../package.json');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const CLI_PATH = path.join(ROOT, 'bin', 'docs-to-pdf.js');
@@ -46,6 +48,8 @@ test('strict CommonJS CLI loads with --no-experimental-require-module (guards #5
     encoding: 'utf8',
   });
   assert.match(versOut, /docs-to-pdf \d+\.\d+\.\d+/);
+  // Matches publish.yml parity check: `./docs-to-pdf --vers | awk '{print $2}'` === package.json version
+  assert.equal(versOut.trim().split(/\s+/)[1], pkg.version);
 });
 
 test('buildCoreArgs & buildDocusaurusArgs map all v1/v2 options accurately', () => {
@@ -89,10 +93,40 @@ test('buildCoreArgs & buildDocusaurusArgs map all v1/v2 options accurately', () 
   assert.ok(args.includes('--extractIframes'));
   assert.ok(args.includes('--includeSiteCss'));
 
+  // Empty tocTitle / cssStyle strings must be preserved as explicit overrides
+  const emptyStrArgs = buildCoreArgs({ tocTitle: '', cssStyle: '' });
+  assert.equal(emptyStrArgs[emptyStrArgs.indexOf('--tocTitle') + 1], '');
+  assert.equal(emptyStrArgs[emptyStrArgs.indexOf('--cssStyle') + 1], '');
+
   assert.throws(
     () => buildCoreArgs({ pdfFormat: 'A4' }),
     /--pdfFormat is deprecated/,
   );
+});
+
+test('binary downloader validates versions and blocks non-loopback HTTP overrides by default', async () => {
+  assert.throws(() => getDownloadBaseUrl('../evil'), /Invalid version/);
+  assert.throws(() => getDownloadBaseUrl('2.0.0/../../x'), /Invalid version/);
+
+  const prevBase = process.env.DOCS_TO_PDF_DOWNLOAD_BASE_URL;
+  const prevInsecure = process.env.DOCS_TO_PDF_ALLOW_INSECURE_HTTP;
+  process.env.DOCS_TO_PDF_DOWNLOAD_BASE_URL = 'http://example.com/releases';
+  delete process.env.DOCS_TO_PDF_ALLOW_INSECURE_HTTP;
+  try {
+    await assert.rejects(
+      () => downloadBinary({ platform: 'linux', arch: 'x64' }),
+      /refusing insecure protocol/,
+    );
+  } finally {
+    if (prevBase === undefined) {
+      delete process.env.DOCS_TO_PDF_DOWNLOAD_BASE_URL;
+    } else {
+      process.env.DOCS_TO_PDF_DOWNLOAD_BASE_URL = prevBase;
+    }
+    if (prevInsecure !== undefined) {
+      process.env.DOCS_TO_PDF_ALLOW_INSECURE_HTTP = prevInsecure;
+    }
+  }
 });
 
 test('parseSha256Sums parses standard sha256sum output linearly', () => {
@@ -165,17 +199,26 @@ test('programmatic API redacts httpAuthPassword on failure and renders real PDF 
     return;
   }
 
-  // Error path must never leak --httpAuthPassword
+  // Error path must never leak --httpAuthPassword, --httpAuthUser, or URL userinfo
   await assert.rejects(
     () =>
       generatePDF({
-        httpAuthUser: 'alice',
+        initialDocURLs: 'https://URL_USER_999:URL_PASS_999@docs.example.com/intro',
+        paperFormat: 'NOT_A_FORMAT',
+        httpAuthUser: 'SECRET_USER_999',
         httpAuthPassword: 'SUPER_SECRET_PASSWORD_123',
       }),
     (err) => {
       assert.ok(!err.message.includes('SUPER_SECRET_PASSWORD_123'));
+      assert.ok(!err.message.includes('SECRET_USER_999'));
+      assert.ok(!err.message.includes('URL_USER_999'));
+      assert.ok(!err.message.includes('URL_PASS_999'));
       return true;
     },
+  );
+  await assert.rejects(
+    () => generatePDF({ httpAuthUser: 'alice', httpAuthPassword: 'secret' }),
+    /requires initialDocURLs or docsDir/,
   );
 
   // Happy path renders valid %PDF-1.7

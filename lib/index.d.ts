@@ -63,7 +63,7 @@ export interface GeneratePDFOptions {
 }
 
 export interface DocusaurusOptions extends GeneratePDFOptions {
-  version?: 1 | 2 | 3;
+  version?: 1 | 2 | 3 | '1' | '2' | '3';
   docsDir?: string;
 }
 

@@ -102,10 +102,10 @@ test "DOM extraction, exclude selectors, details expansion, and next-page discov
         assert false
         return
     }
-    let out = serialize_subtree(
+    let out = serialize_subtree_compiled(
         tree,
         art_id,
-        [".breadcrumbs", ".theme-edit-this-page"],
+        compile_selectors([".breadcrumbs", ".theme-edit-this-page"]),
         SerializeOptions {
             open_details: true
             extract_iframes: false
@@ -237,7 +237,9 @@ test "Inline vector emoji renderer converts common docs emojis to crisp vector S
 
 test "Site CSS sanitizer strips ::-webkit-scrollbar pseudo rules inside @media while keeping braces balanced" {
     let raw = "@layer x{@media (pointer:fine){.scrollable{scrollbar-width:thin}.scrollable::-webkit-scrollbar{height:7px;width:7px}.scrollable::-webkit-scrollbar-thumb{background:silver}}:root{--vp-c-brand-1:#646cff}[data-theme='dark']{--vp-c-brand-1:#000000}}"
-    let clean = sanitize_site_css(raw)
+    let clean_buf = std.bytes.Bytes.new()
+    push_sanitized_site_css(mut clean_buf, raw)
+    let clean = std.text.from_utf8_lossy(clean_buf.view_of())
     assert clean.contains(".scrollable{scrollbar-width:thin}")
     assert !clean.contains("-webkit-scrollbar")
     assert !clean.contains("width:7px")
@@ -407,7 +409,9 @@ test "Parallel multi-seed HTTP crawl preserves exact seed order" {
 
 test "Site CSS sanitizer is comment-safe and quoted-string-safe around scrollbar rules" {
     let raw = "/* { unmatched brace in comment */ .a::-webkit-scrollbar{width:8px} .b{content:\"}\";color:#123456} /* ::-webkit-scrollbar */ .c{padding:4px} /* </STYLE><script>alert(1)</script> */"
-    let clean = sanitize_site_css(raw)
+    let clean_buf = std.bytes.Bytes.new()
+    push_sanitized_site_css(mut clean_buf, raw)
+    let clean = std.text.from_utf8_lossy(clean_buf.view_of())
     assert !clean.contains("width:8px")
     assert clean.contains(".b{content:\"}\";color:#123456}")
     assert clean.contains(".c{padding:4px}")
@@ -495,6 +499,227 @@ test "Parity & safety: same-page #fragment rewrite, UTF-8 CSS/SVG/templates, boo
     let dummy_tree = bloodpdf.parse_html("<html><body><h1>Hi</h1></body></html>")
     let fcfg = Config.default()
     fcfg.exclude_paths = ["docs"]
-    assert is_page_kept("https://docs.example.com/guide/start", "https://docs.example.com/guide/start", "/guide", dummy_tree, fcfg)
-    assert !is_page_kept("https://docs.example.com/docs/start", "https://docs.example.com/docs/start", "/docs", dummy_tree, fcfg)
+    assert is_page_kept_for_seed(
+        PageScope {
+            page_url: "https://docs.example.com/guide/start"
+            raw_url: "https://docs.example.com/guide/start"
+            seed_url: "https://docs.example.com/guide"
+            seed_path_prefix: "/guide"
+        },
+        dummy_tree,
+        fcfg,
+    )
+    assert !is_page_kept_for_seed(
+        PageScope {
+            page_url: "https://docs.example.com/docs/start"
+            raw_url: "https://docs.example.com/docs/start"
+            seed_url: "https://docs.example.com/docs"
+            seed_path_prefix: "/docs"
+        },
+        dummy_tree,
+        fcfg,
+    )
+}
+
+test "Security: SVG sanitizer strips dangerous tags/events/hrefs, preserves entities, skips dark rules & supports ancestor selectors" {
+    let hostile = """
+    <svg width="100" height="50">
+      <style>
+        .dark .label { fill: #ffffff; }
+        g.box > rect.hl { fill: #10b981; }
+      </style>
+      <script>alert(1)</script>
+      <foreignObject><div>evil</div></foreignObject>
+      <g class="box" onclick="steal()">
+        <rect class="hl" width="20" height="20" data-note="A &amp; &quot;B&quot;"/>
+        <a href="javascript:alert(1)" xlink:href="https://evil.example/x"><text class="label">Hi</text></a>
+        <use href="#icon-ok"/>
+      </g>
+    </svg>
+    """
+    let out = preprocess_svg_markup(hostile)
+    assert !out.contains("<script")
+    assert !out.contains("alert(1)")
+    assert !out.contains("<foreignObject")
+    assert !out.contains("onclick")
+    assert !out.contains("javascript:")
+    assert !out.contains("evil.example")
+    assert out.contains("href=\"#icon-ok\"")
+    assert out.contains("fill: #10b981")
+    assert !out.contains("#ffffff")
+    // Entity must NOT be double-escaped into &amp;amp; or &amp;quot;
+    assert out.contains("A &amp; &quot;B&quot;")
+    assert !out.contains("&amp;amp;")
+    assert !out.contains("&amp;quot;")
+}
+
+test "Security: CSS/template breakout escaping, metadata host blocking, URL redaction & Basic Auth guards" {
+    // Untrusted doc_title containing </style> must be safely escaped in @page content
+    let css_val = template_to_css_content("{title} - {page}", "Bad </style><script>alert(1)</script>")
+    assert !std.text.ascii_lower_str(css_val).contains("</style")
+    assert css_val.contains("\\3c ")
+
+    // Plain text angle brackets in templates must NOT be eaten as HTML tags
+    let plain_tpl = template_to_css_content("Docs <2.0> — Page {page}", "Guide")
+    assert plain_tpl.contains("2.0")
+    assert plain_tpl.contains("counter(page)")
+
+    // Brace-aware dark-mode skipping even past 200 bytes inside dark block
+    let pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let long_dark = ":root { --ifm-color-primary: #2e8555; } [data-theme='dark'] { /* $pad */ --ifm-color-primary: #000000; }"
+    assert detect_accent_color(long_dark) == "#2e8555"
+
+    // @import stripping in site CSS
+    let import_buf = std.bytes.Bytes.new()
+    push_sanitized_site_css(mut import_buf, "@import url(\"https://fonts.example/a.css\"); body { color: #111; }")
+    let import_clean = std.text.from_utf8_lossy(import_buf.view_of())
+    assert !import_clean.contains("@import")
+    assert import_clean.contains("body { color: #111; }")
+
+    // Metadata / link-local / unspecified hosts blocked even in private mode
+    assert is_blocked_metadata_host("169.254.169.254")
+    assert is_blocked_metadata_host("0.0.0.0")
+    assert is_blocked_metadata_host("[fe80::1]")
+    assert !is_fetchable_url("http://169.254.169.254/latest/meta-data/")
+    assert !is_fetchable_url("http://[fe80::1]/docs")
+
+    // URL credential redaction
+    assert redact_url("https://alice:topsecret@docs.example.com/guide?x=1") == "https://docs.example.com/guide?x=1"
+    assert redact_url("https://docs.example.com/guide") == "https://docs.example.com/guide"
+
+    // Basic Auth rejects ':' in user and refuses plaintext non-loopback http://
+    assert make_basic_auth_header("bad:user", "pw") == ""
+    let allowed = Set.new<str>()
+    allowed.insert("http://docs.example.com")
+    allowed.insert("http://127.0.0.1:8080")
+    let hdr = make_basic_auth_header("alice", "pw")
+    assert scoped_auth_header("http://docs.example.com/page", hdr, allowed) == ""
+    assert scoped_auth_header("http://127.0.0.1:8080/page", hdr, allowed) == hdr
+}
+
+test "Parity: --noInternalLinks keeps same-page #fragments, percent-encoded fragments, Sphinx <section id> & permalink stripping" {
+    let sphinx_html = """
+    <section id="api-reference">
+      <h1>API Reference<a class="headerlink" href="#api-reference" title="Permalink">¶</a></h1>
+      <p>See <a href="#api-reference">top</a>, <a href="#caf%C3%A9-section">café</a>, or <a href="/docs/other">other page</a>.</p>
+      <h2 id="café-section">Café Section<a class="hash-link" href="#café-section">#</a></h2>
+    </section>
+    """
+    let tree = bloodpdf.parse_html(sphinx_html)
+    let body = bloodpdf.dom_find_body(tree)
+    let cleaned = serialize_subtree_compiled(
+        tree,
+        body,
+        compile_selectors([]),
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/docs/api"
+            link_base_url: ""
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    // Web-only permalink anchors must be stripped cleanly (no stray ¶ or #)
+    assert !cleaned.contains("¶")
+    assert !cleaned.contains("headerlink")
+    assert !cleaned.contains("hash-link")
+
+    let crawl = CrawlResult {
+        pages: [
+            CrawledPage { url: "https://docs.example.com/docs/api", title: "API", content_html: cleaned },
+            CrawledPage { url: "https://docs.example.com/docs/other", title: "Other", content_html: "<h1>Other</h1>" },
+        ]
+        site_css: ""
+        cover_image_html: ""
+        pages_visited: 2
+        pages_kept: 2
+        assets_inlined: 0
+        warnings: []
+    }
+    let cfg = Config.default()
+    cfg.disable_cover = true
+    cfg.disable_toc = true
+    cfg.no_internal_links = true
+    let doc = assemble_document(crawl, cfg)
+    // Same-page #api-reference (via Sphinx <section id>) and percent-encoded #caf%C3%A9-section MUST still rewrite
+    assert doc.internal_links_rewritten == 2
+    assert doc.html.contains("href=\"#docs-api--api-reference-")
+    assert doc.html.contains("href=\"#docs-api--caf")
+    // Cross-page link MUST NOT be rewritten when --noInternalLinks is true
+    assert doc.html.contains("href=\"https://docs.example.com/docs/other\"")
+}
+
+test "Parity: multi-framework features (<base href>, srcset, alternate CSS skipped, mid-chain 404 recovery, keyboard glyphs & CJK)" {
+    let page1 = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>Framework Test</title>
+      <base href="https://docs.example.com/v2/">
+      <link rel="stylesheet" href="theme.css">
+      <link rel="alternate stylesheet" href="dark.css">
+      <link rel="stylesheet" media="(prefers-color-scheme: dark)" href="night.css">
+    </head>
+    <body>
+      <article>
+        <h1>Shortcuts: ⌘K / ⌥Space &amp; 𠀀</h1>
+        <img src="data:image/svg+xml,<svg/>" data-src="img/hero.png" srcset="img/hero-1x.png 1x, img/hero-2x.png 2x">
+      </article>
+      <a class="next" href="broken-page">Next</a>
+    </body>
+    </html>
+    """
+    let tree = bloodpdf.parse_html(page1)
+    let css_urls = extract_stylesheet_urls(tree, "https://docs.example.com/v2/guide/intro")
+    assert css_urls.len() == 1
+    assert css_urls[0] == "https://docs.example.com/v2/theme.css"
+
+    let rich = escape_html_text_rich("Press ⌘K + ⌥Space + ⏎ and CJK 𠀀")
+    assert rich.contains("Cmd")
+    assert rich.contains("Opt")
+    assert rich.contains("Enter")
+    assert rich.contains("𠀀")
+
+    // Mid-chain 404 pagination link warns gracefully instead of aborting the whole crawl
+    provide { std.sys.MemFs, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/v2/guide/intro", 200u16, page1)
+        http.ClientStubCtrl.on_get("/v2/broken-page", 404u16, "Not Found")
+
+        let cfg = Config.default()
+        cfg.initial_doc_urls = ["https://docs.example.com/v2/guide/intro"]
+        cfg.content_selector = "article"
+        cfg.pagination_selector = "a.next"
+
+        let crawl = crawl_http(cfg)?
+        assert crawl.pages_kept == 1
+        assert !crawl.warnings.is_empty()
+    }
+}
+
+test "CLI parsing: quote-aware selector CSV, repeatable flags, space booleans, bounds & margin validation" {
+    let cfg_opt = parse_cli_args([
+        "--docsDir=/tmp/site",
+        "--initialDocURLs=/guide/start",
+        "--excludeSelectors=.nav,a[title=\"a,b\"]",
+        "--excludeSelectors=.footer",
+        "--openDetail", "false",
+        "--maxPages=25",
+        "--timeout=15000",
+        "--puppeteerArgs", "--no-sandbox", "--disable-gpu",
+    ]).ok()
+    assert cfg_opt is .Some(_)
+    let .Some(c) = cfg_opt else { return }
+    assert c.exclude_selectors.len() == 3
+    assert c.exclude_selectors[1] == "a[title=\"a,b\"]"
+    assert c.exclude_selectors[2] == ".footer"
+    assert !c.open_detail
+    assert c.max_pages == 25
+    assert c.timeout_ms == 15000
+
+    // Bounds & excessive margin validation
+    assert parse_cli_args(["--initialDocURLs=https://a.com", "--maxPages=0"]).is_err()
+    assert parse_cli_args(["--initialDocURLs=https://a.com", "--maxPages=99999"]).is_err()
+    assert parse_cli_args(["--initialDocURLs=https://a.com", "--timeout=500"]).is_err()
+    assert parse_cli_args(["--initialDocURLs=https://a.com", "--paperFormat=A4", "--pdfMargin=200mm"]).is_err()
 }

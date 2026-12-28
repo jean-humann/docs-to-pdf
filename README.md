@@ -8,7 +8,7 @@ See **[AVANT_APRES.md](AVANT_APRES.md)** for the full measured Before vs After b
 
 ## Highlights
 
-- **Single 3.7 MB static binary + 8.8 KB zero-dependency npm wrapper** — zero Chromium, zero Puppeteer, zero `node_modules` bloat.
+- **Single 3.7 MB standalone native binary + 9 KB zero-dependency npm wrapper** — zero Chromium, zero Puppeteer, zero `node_modules` bloat.
 - **Up to 310× faster locally, 21× faster on live HTTPS** — **63 ms** end-to-end on a 5-page local `--docsDir` build (**106 ms** with `--includeSiteCss`) vs **19.6 s** with Puppeteer + Chrome; **1.01 s** on live `docusaurus.io` with `--includeSiteCss` (parallel Wave 1 seed prefetch + unified Wave 2 asset batch) vs **20.9 s**.
 - **Up to 46× less memory & 194× less CPU** — ~55–73 MB peak RSS vs 1.7–2.5 GB for Headless Chrome.
 - **Full v1 CLI, npm & programmatic API continuity**:
@@ -43,32 +43,41 @@ The npm package (`8.8 KB`, zero dependencies) automatically downloads and verifi
 
 Environment variables for custom setups:
 - `DOCS_TO_PDF_BINARY=/path/to/docs-to-pdf` — use a custom/preinstalled binary directly
-- `DOCS_TO_PDF_DOWNLOAD_BASE_URL=https://mirror.internal/docs-to-pdf/v2.0.0` — use a private artifact mirror
+- `DOCS_TO_PDF_DOWNLOAD_BASE_URL=https://mirror.internal/docs-to-pdf/v2.0.0` — use a private artifact mirror (HTTPS required; set `DOCS_TO_PDF_ALLOW_INSECURE_HTTP=1` for non-loopback HTTP)
+- `DOCS_TO_PDF_CACHE_DIR=/path/to/cache` — override the binary cache directory
 - `DOCS_TO_PDF_SKIP_DOWNLOAD=1` — skip the `postinstall` binary download
+- `DOCS_TO_PDF_HTTP_AUTH_USER` / `DOCS_TO_PDF_HTTP_AUTH_PASSWORD` — supply HTTP Basic Auth credentials via environment variables instead of CLI arguments
 
 ### 2. Standalone native binary (zero Node.js)
 
 Download `docs-to-pdf-{linux-x86_64,linux-arm64,macos-arm64}` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/jean-humann/docs-to-pdf/releases).
 
-### 3. Docker (~111 MB image, zero Chromium)
+### 3. Docker (~105 MB image, zero Chromium)
 
 ```sh
-docker run --rm -v "$PWD:/work" -w /work ghcr.io/jean-humann/docs-to-pdf:latest \
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work ghcr.io/jean-humann/docs-to-pdf:latest \
   docusaurus --version=3 \
   --initialDocURLs="https://docusaurus.io/docs" \
   --includeSiteCss \
   -o /work/docusaurus.pdf
+
+# Offline local static build (zero HTTP server)
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD/build:/site:ro" -v "$PWD:/work" ghcr.io/jean-humann/docs-to-pdf:latest \
+  docusaurus --version=3 \
+  --docsDir=/site \
+  --includeSiteCss \
+  -o /work/docs.pdf
 ```
 
 ### 4. Build from source
 
-Requires [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25` (and Node.js `>= 18` only if running the npm wrapper tests):
+Requires [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25` (and Node.js `>= 20.17.0` only if running the npm wrapper tests):
 
 ```sh
 blood pkg fetch
-blood check && blood test && blood lint   # 18 offline Blood tests, 0 lint findings
+blood check && blood test && blood lint   # 26 offline Blood tests, 0 lint findings
 blood build --release -o docs-to-pdf
-npm test                                  # 5 npm wrapper & programmatic API tests
+npm test                                  # 6 npm wrapper & programmatic API tests
 ```
 
 ## Usage
@@ -150,8 +159,8 @@ src/
 ├── document.blood         Pure Cover + TOC + fast-path internal link rewriter + comment-safe site-CSS sanitizer & CSS3 @page print
 ├── fonts.blood            Custom --font loader + system TrueType UTF-8 discovery
 ├── render.blood           Pure bridge to bloodpdf.render_html_to_pdf (caps: [])
-└── docs_to_pdf_tests.blood  18 offline unit & end-to-end PDF 1.7 verification tests
-tests/npm/wrapper.test.js  5 npm CLI, CommonJS, SHA-256 & API E2E tests
+└── docs_to_pdf_tests.blood  26 offline unit, security, parity & end-to-end PDF 1.7 tests
+tests/npm/wrapper.test.js  6 npm CLI, CommonJS, SHA-256 & API E2E tests
 ```
 
 ## License

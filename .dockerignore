@@ -1,0 +1,5 @@
+*
+!package.blood
+!package.lock
+!src/
+!src/**

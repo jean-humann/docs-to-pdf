@@ -6,15 +6,19 @@ on:
   push:
     branches:
       - master
-      - feat/blood
   pull_request:
     branches:
       - '**'
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  blood-and-npm:
-    name: Blood Core + npm Wrapper CI
+  blood-core:
+    name: Blood Core (check, test, lint, release build)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       BLOOD_VERSION: '0.0.25'
       BLOOD_SHA256: '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84'
@@ -23,7 +27,15 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v0.0.25
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
       - name: Install Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
           curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/blood.tar.gz \
@@ -31,7 +43,9 @@ jobs:
           echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
           rm -f /tmp/blood.tar.gz
-          echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Add Blood toolchain to PATH
+        run: echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
 
       - name: Verify Blood toolchain & fetch dependencies
         run: |
@@ -54,10 +68,38 @@ jobs:
           ./docs-to-pdf --vers
           ./docs-to-pdf --help
 
-      - name: Setup Node.js (for npm wrapper verification)
-        uses: actions/setup-node@v6
+      - name: Upload built binary for npm wrapper matrix
+        uses: actions/upload-artifact@v6
         with:
-          node-version: 22
+          name: docs-to-pdf-ci-linux-x86_64
+          path: docs-to-pdf
+          retention-days: 1
+
+  npm-wrapper:
+    name: npm Wrapper CI (Node ${{ matrix.node-version }})
+    needs: blood-core
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Download built Blood binary
+        uses: actions/download-artifact@v5
+        with:
+          name: docs-to-pdf-ci-linux-x86_64
+          path: .
+
+      - name: Make binary executable
+        run: chmod +x docs-to-pdf
 
       - name: Run npm wrapper tests (strict CommonJS + SHA-256 + API E2E)
         run: npm test

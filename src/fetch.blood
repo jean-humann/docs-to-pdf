@@ -4,6 +4,8 @@ namespace docs_to_pdf
 // Source Fetcher: HTTP/HTTPS (pkg/http) & Local --docsDir (direct std.sys.Fs)
 // ============================================================================
 
+priv const MAX_LOCAL_DOC_BYTES: u64 = 32 * 1024 * 1024
+
 pub struct FetchedAsset {
     pub url: str
     pub status: u16
@@ -12,8 +14,12 @@ pub struct FetchedAsset {
 }
 
 /// Builds an HTTP Basic Auth header value ("Basic <base64(user:pass)>"), or "" if empty.
+/// Rejects `:` in `user` per RFC 7617.
 pub fn make_basic_auth_header(user: str, password: str) -> str {
     if user.is_empty() && password.is_empty() {
+        return ""
+    }
+    if user.contains(":") {
         return ""
     }
     let creds = "$user:$password"
@@ -23,19 +29,24 @@ pub fn make_basic_auth_header(user: str, password: str) -> str {
 }
 
 /// Returns `auth_header` ONLY when `url`'s origin is explicitly in `allowed_auth_origins`
-/// (prevents Basic Auth credentials from ever leaking to third-party CDNs or cross-origin assets).
+/// and uses HTTPS (or loopback `http://`), preventing credential leakage to third-party CDNs
+/// or cleartext interception over non-loopback HTTP.
 pub fn scoped_auth_header(url: str, auth_header: str, allowed_auth_origins: Set<str>) -> str {
     if auth_header.is_empty() {
         return ""
     }
     let origin = url_origin(url)
-    if !origin.is_empty() && allowed_auth_origins.contains(origin) {
-        return auth_header.clone()
+    if origin.is_empty() || !allowed_auth_origins.contains(origin) {
+        return ""
     }
-    ""
+    if origin.starts_with("http://") && !is_loopback_origin(url) {
+        return ""
+    }
+    auth_header.clone()
 }
 
 priv fn build_get_request(url: str, timeout_ms: u64, auth_header: str) -> http.ClientRequest fails { DtpError } {
+    let safe_url = redact_url(url)
     let req = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout {
             connect_ms: if timeout_ms < 10_000 { timeout_ms } else { 10_000 }
@@ -47,13 +58,13 @@ priv fn build_get_request(url: str, timeout_ms: u64, auth_header: str) -> http.C
     let req2 = try {
         req.with_header("User-Agent", "docs-to-pdf/$VERSION (Pure Blood)")?
     } catch {
-        err => fail DtpError.FetchFailed { url: url.clone(), message: "invalid User-Agent header: $err" }
+        err => fail DtpError.FetchFailed { url: safe_url, message: "invalid User-Agent header: $err" }
     }
     if !auth_header.is_empty() {
         let req3 = try {
             req2.with_header("Authorization", auth_header)?
         } catch {
-            err => fail DtpError.FetchFailed { url: url.clone(), message: "invalid Authorization header: $err" }
+            _ => fail DtpError.FetchFailed { url: safe_url, message: "invalid Authorization header" }
         }
         return req3
     }
@@ -71,19 +82,20 @@ pub fn fetch_http(
     needs { http.Client }
     fails { DtpError }
 {
+    let safe_url = redact_url(url)
     let effective_auth = scoped_auth_header(url, auth_header, allowed_auth_origins)
     let req = build_get_request(url, timeout_ms, effective_auth)?
     let resp = try {
         http.Client.execute(req)?
     } catch {
         err => fail DtpError.FetchFailed {
-            url: url.clone()
+            url: safe_url
             message: http.ClientError.describe(err)
         }
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
         fail DtpError.FetchFailed {
-            url: url.clone()
+            url: safe_url
             message: "HTTP status ${resp.status}"
         }
     }
@@ -126,7 +138,7 @@ pub fn fetch_http_batch_results(
             .Ok(req) => {
                 reqs.push(move req)
                 valid_indices.push(i)
-                out.push(.Err(DtpError.FetchFailed { url: u.clone(), message: "pending" }))
+                out.push(.Err(DtpError.FetchFailed { url: redact_url(u), message: "pending" }))
             }
             .Err(err) => {
                 out.push(.Err(err))
@@ -137,10 +149,15 @@ pub fn fetch_http_batch_results(
         return out
     }
     let results = http.Client.execute_all(reqs.view_of(), max_in_flight)
-    for k in 0..results.len() {
+    // Pop from the end to move `resp.body` without an extra Vec<u8> copy
+    let k = results.len()
+    while k > 0 {
+        k -= 1
+        let item = try { results.pop()? } catch { NotFound => break }
         let orig_idx = valid_indices[k]
         let url = urls[orig_idx]
-        match results[k] {
+        let safe_url = redact_url(url)
+        match item {
             .Ok(resp) => {
                 if resp.status >= 200u16 && resp.status < 300u16 {
                     let ct = resp.headers.get("content-type") ?? mime_from_path(url)
@@ -149,18 +166,18 @@ pub fn fetch_http_batch_results(
                         url: final_url
                         status: resp.status
                         content_type: ct
-                        body: resp.body.clone()
+                        body: move resp.body
                     })
                 } else {
                     out[orig_idx] = .Err(DtpError.FetchFailed {
-                        url: url.clone()
+                        url: safe_url
                         message: "HTTP status ${resp.status}"
                     })
                 }
             }
             .Err(err) => {
                 out[orig_idx] = .Err(DtpError.FetchFailed {
-                    url: url.clone()
+                    url: safe_url
                     message: http.ClientError.describe(err)
                 })
             }
@@ -169,7 +186,7 @@ pub fn fetch_http_batch_results(
     out
 }
 
-/// Fetches multiple URLs concurrently using `http.Client.execute_all`.
+/// Fetches multiple URLs concurrently using `http.Client.execute_all` with zero extra body copies.
 /// Failed or non-2xx requests yield `.None` in their corresponding slot.
 pub fn fetch_http_batch(
     urls: [str],
@@ -180,28 +197,65 @@ pub fn fetch_http_batch(
 ) -> Vec<Option<FetchedAsset>>
     needs { http.Client }
 {
-    let results = fetch_http_batch_results(urls, timeout_ms, auth_header, allowed_auth_origins, max_in_flight)
     let out: Vec<Option<FetchedAsset>> = []
-    for r in results {
-        match r {
-            .Ok(asset) => out.push(.Some(asset.clone()))
-            .Err(_) => out.push(.None)
+    if urls.is_empty() {
+        return out
+    }
+    let reqs: Vec<http.ClientRequest> = []
+    let valid_indices: Vec<u64> = []
+    for i in 0..urls.len() {
+        let u = urls[i]
+        let effective_auth = scoped_auth_header(u, auth_header, allowed_auth_origins)
+        let built: Result<http.ClientRequest, DtpError> = try {
+            .Ok(build_get_request(u, timeout_ms, effective_auth)?)
+        } catch {
+            err => .Err(err)
+        }
+        out.push(.None)
+        if built is .Ok(req) {
+            reqs.push(move req)
+            valid_indices.push(i)
+        }
+    }
+    if reqs.is_empty() {
+        return out
+    }
+    let results = http.Client.execute_all(reqs.view_of(), max_in_flight)
+    let k = results.len()
+    while k > 0 {
+        k -= 1
+        let item = try { results.pop()? } catch { NotFound => break }
+        let orig_idx = valid_indices[k]
+        let url = urls[orig_idx]
+        if item is .Ok(resp) {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                let ct = resp.headers.get("content-type") ?? mime_from_path(url)
+                let final_url = if resp.url.is_empty() { url.clone() } else { resp.url.clone() }
+                out[orig_idx] = .Some(FetchedAsset {
+                    url: final_url
+                    status: resp.status
+                    content_type: ct
+                    body: move resp.body
+                })
+            }
         }
     }
     out
 }
 
 /// Sanitizes a relative URL pathname for safe containment inside `--docsDir`:
+/// - strips `#fragment` and `?query`
 /// - percent-decodes `%XX` sequences
-/// - rejects NUL bytes and Windows backslashes
+/// - rejects NUL bytes, Windows backslashes, and `:` (drive letters / NTFS ADS)
 /// - strips ALL leading `/` (preventing `//etc/passwd` absolute-join escapes)
 /// - rejects any `.` or `..` path segment (while permitting benign filenames like `v1..v2.html`)
 pub fn sanitize_local_rel_path(raw_pathname: str) -> Result<str, DtpError> {
-    let q_idx = try { raw_pathname.find("?")? } catch { NotFound => raw_pathname.len() }
-    let decoded = percent_decode_path(raw_pathname[0..q_idx])
+    let no_frag = strip_fragment(raw_pathname)
+    let q_idx = try { no_frag.find("?")? } catch { NotFound => no_frag.len() }
+    let decoded = percent_decode_path(no_frag[0..q_idx])
     for i in 0..decoded.len() {
         let b = decoded.byte(i)
-        if b == 0u8 || b == '\\' {
+        if b == 0u8 || b == '\\' || b == ':' {
             return .Err(DtpError.IoFailed {
                 path: decoded
                 message: "invalid character in local path"
@@ -228,9 +282,55 @@ pub fn sanitize_local_rel_path(raw_pathname: str) -> Result<str, DtpError> {
     .Ok(std.text.join(clean_parts, "/"))
 }
 
-/// Resolves a synthetic `http://docs.local/...` URL against a local `--docsDir` directory
-/// and reads the file directly from disk (no Express server, no ports!).
-pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
+priv fn rel_has_extension(rel: str) -> bool {
+    let n = rel.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = rel.byte(i)
+        if b == '/' {
+            return false
+        }
+        if b == '.' {
+            return i + 1 < n
+        }
+    }
+    false
+}
+
+priv fn push_local_candidates(docs_dir: str, rel: str, mut candidates: Vec<str>) {
+    if rel.is_empty() {
+        candidates.push(std.path.join(docs_dir, "index.html"))
+        return
+    }
+    let exact = std.path.join(docs_dir, rel)
+    if rel_has_extension(rel) {
+        candidates.push(exact.clone())
+        candidates.push(std.path.join(exact, "index.html"))
+        candidates.push("$exact.html")
+    } else {
+        // Extensionless doc routes (/docs/intro) live at index.html or .html; avoid guaranteed EISDIR first
+        candidates.push(std.path.join(exact, "index.html"))
+        candidates.push("$exact.html")
+        candidates.push(exact)
+    }
+}
+
+priv fn path_within_root(canon_root: str, canon_candidate: str) -> bool {
+    if canon_root.is_empty() {
+        return true
+    }
+    if canon_candidate == canon_root {
+        return true
+    }
+    let prefix = if canon_root.ends_with("/") { canon_root.clone() } else { "$canon_root/" }
+    canon_candidate.starts_with(prefix)
+}
+
+/// Safely resolves a synthetic `http://docs.local/...` URL against a local `--docsDir` directory
+/// (optionally stripping a non-root `base_path` prefix such as `/my-repo/`), enforcing symlink
+/// containment and regular-file size bounds (<= 32 MB).
+pub fn read_local_doc_with_base(docs_dir: str, synthetic_url: str, base_path: str) -> FetchedAsset
     needs { std.sys.Fs }
     fails { DtpError }
 {
@@ -240,27 +340,54 @@ pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
         .Err(err) => fail err
     }
 
+    let canon_root_opt: Option<str> = try {
+        .Some(std.sys.Fs.resolve(docs_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
     let candidates: Vec<str> = []
-    if rel.is_empty() {
-        candidates.push(std.path.join(docs_dir, "index.html"))
-    } else {
-        let exact = std.path.join(docs_dir, rel)
-        candidates.push(exact.clone())
-        candidates.push(std.path.join(exact, "index.html"))
-        candidates.push("$exact.html")
+    push_local_candidates(docs_dir, rel, mut candidates)
+
+    // Support static builds mounted under a non-root --baseUrl (e.g., GitHub Pages `/my-repo/`):
+    // if `/my-repo/docs/intro` isn't at `build/my-repo/...`, also try `build/docs/intro`.
+    if !base_path.is_empty() {
+        if sanitize_local_rel_path(base_path) is .Ok(clean_bp) {
+            if !clean_bp.is_empty() {
+                if rel == clean_bp {
+                    push_local_candidates(docs_dir, "", mut candidates)
+                } else if rel.starts_with("$clean_bp/") {
+                    let stripped = rel[(clean_bp.len() + 1)..rel.len()].clone()
+                    push_local_candidates(docs_dir, stripped, mut candidates)
+                }
+            }
+        }
     }
 
     for candidate in candidates {
-        let bytes = try {
-            std.sys.Fs.read(candidate)?
-        } catch {
-            std.sys.IoError { .. } => continue
+        // Verify symlink containment when canonical root is available (real OS FS)
+        if canon_root_opt is .Some(canon_root) {
+            let canon_cand = try {
+                std.sys.Fs.resolve(candidate)?
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+            if !path_within_root(canon_root, canon_cand) {
+                continue
+            }
         }
-        return FetchedAsset {
-            url: synthetic_url.clone()
-            status: 200u16
-            content_type: mime_from_path(candidate)
-            body: move bytes
+        let raw_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(candidate, MAX_LOCAL_DOC_BYTES)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if raw_opt is .Some(raw) {
+            return FetchedAsset {
+                url: synthetic_url.clone()
+                status: 200u16
+                content_type: mime_from_path(candidate)
+                body: std.bytes.Bytes.into_vec(move raw)
+            }
         }
     }
 
@@ -270,31 +397,35 @@ pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
     }
 }
 
+/// Backward-compatible wrapper for `read_local_doc_with_base` with empty `base_path`.
+pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
+    needs { std.sys.Fs }
+    fails { DtpError }
+{
+    read_local_doc_with_base(docs_dir, synthetic_url, "")?
+}
+
 /// Converts raw image bytes (PNG, JPEG, or SVG) into either a `data:` URI or raw inline `<svg>`.
 /// Requires true magic bytes for PNG/JPEG so HTML 200-OK fallbacks are never base64-encoded as images.
 pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> Option<str> {
     if body.len == 0 {
         return .None
     }
-    let ct_lower = std.text.ascii_lower_str(content_type)
-    let url_mime = mime_from_path(source_url)
 
-    // Detect PNG strictly via magic bytes (\x89PNG)
-    let is_png = body.len >= 4 && body[0] == 0x89u8 && body[1] == 0x50u8 && body[2] == 0x4Eu8 && body[3] == 0x47u8
-    if is_png {
+    // Fast path: detect PNG strictly via magic bytes (\x89PNG) before any string work
+    if body.len >= 4 && body[0] == 0x89u8 && body[1] == 0x50u8 && body[2] == 0x4Eu8 && body[3] == 0x47u8 {
         let b64 = std.enc.base64_str(body, std.enc.Base64.Standard)
         return .Some("data:image/png;base64,$b64")
     }
 
-    // Detect JPEG strictly via magic bytes (\xFF\xD8\xFF)
-    let is_jpeg = body.len >= 3 && body[0] == 0xFFu8 && body[1] == 0xD8u8 && body[2] == 0xFFu8
-    if is_jpeg {
+    // Fast path: detect JPEG strictly via magic bytes (\xFF\xD8\xFF)
+    if body.len >= 3 && body[0] == 0xFFu8 && body[1] == 0xD8u8 && body[2] == 0xFFu8 {
         let b64 = std.enc.base64_str(body, std.enc.Base64.Standard)
         return .Some("data:image/jpeg;base64,$b64")
     }
 
     // Detect SVG (inline directly for crisp native vector rendering in bloodpdf!)
-    let is_svg = ct_lower.contains("image/svg") || url_mime == "image/svg+xml"
+    let is_svg = contains_ascii_ci(content_type, "image/svg") || mime_from_path(source_url) == "image/svg+xml"
     if is_svg {
         let text = std.text.from_utf8_lossy(body)
         if extract_svg_element(text) is .Some(svg) {
@@ -304,8 +435,8 @@ pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> O
 
     // Fallback check for SVG even when served as text/plain or octet-stream
     let sample_len = if body.len < 512 { body.len } else { 512 }
-    let sample = std.text.ascii_lower_str(std.text.from_utf8_lossy(body[0..sample_len]))
-    if sample.contains("<svg") {
+    let sample = std.text.from_utf8_lossy(body[0..sample_len])
+    if contains_ascii_ci(sample, "<svg") {
         let text = std.text.from_utf8_lossy(body)
         if extract_svg_element(text) is .Some(svg) {
             return .Some(preprocess_svg_markup(svg))
@@ -315,18 +446,28 @@ pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> O
     .None
 }
 
-/// Extracts `<svg ...>...</svg>` cleanly (case-insensitive, supports nested `<svg>` elements),
-/// stripping XML declarations and DOCTYPE headers.
+/// Extracts `<svg ...>...</svg>` cleanly (case-insensitive, supports nested `<svg>` elements,
+/// skips XML comments and handles self-closing `<svg .../>`), stripping XML declarations and DOCTYPE.
 pub fn extract_svg_element(raw: str) -> Option<str> {
     let n = raw.len()
     let start = n
     let i = 0u64
     while i + 4 <= n {
-        if raw.byte(i) == '<' && matches_ascii_at(raw, i, "<svg") {
-            let next_b = if i + 4 < n { raw.byte(i + 4) } else { '>' }
-            if next_b == '>' || next_b == ' ' || next_b == '\t' || next_b == '\n' || next_b == '\r' || next_b == '/' {
-                start = i
-                break
+        if raw.byte(i) == '<' {
+            if matches_ascii_at(raw, i, "<!--") {
+                i += 4
+                while i + 3 <= n && !matches_ascii_at(raw, i, "-->") {
+                    i += 1
+                }
+                i = if i + 3 <= n { i + 3 } else { n }
+                continue
+            }
+            if matches_ascii_at(raw, i, "<svg") {
+                let next_b = if i + 4 < n { raw.byte(i + 4) } else { '>' }
+                if next_b == '>' || next_b == ' ' || next_b == '\t' || next_b == '\n' || next_b == '\r' || next_b == '/' {
+                    start = i
+                    break
+                }
             }
         }
         i += 1
@@ -339,22 +480,60 @@ pub fn extract_svg_element(raw: str) -> Option<str> {
     let pos = start
     while pos < n {
         if raw.byte(pos) == '<' {
+            if matches_ascii_at(raw, pos, "<!--") {
+                pos += 4
+                while pos + 3 <= n && !matches_ascii_at(raw, pos, "-->") {
+                    pos += 1
+                }
+                pos = if pos + 3 <= n { pos + 3 } else { n }
+                continue
+            }
             if matches_ascii_at(raw, pos, "<svg") {
                 let next_b = if pos + 4 < n { raw.byte(pos + 4) } else { '>' }
                 if next_b == '>' || next_b == ' ' || next_b == '\t' || next_b == '\n' || next_b == '\r' || next_b == '/' {
-                    depth += 1
-                    pos += 4
+                    // Check for self-closing <svg .../>
+                    let gt = pos + 4
+                    let in_q = 0u8
+                    while gt < n {
+                        let c = raw.byte(gt)
+                        if in_q == 0u8 && (c == '"' || c == '\'') {
+                            in_q = c
+                        } else if in_q != 0u8 && c == in_q {
+                            in_q = 0u8
+                        } else if in_q == 0u8 && c == '>' {
+                            break
+                        }
+                        gt += 1
+                    }
+                    if gt >= n {
+                        return .None
+                    }
+                    let self_close = gt > pos + 4 && raw.byte(gt - 1) == '/'
+                    if self_close {
+                        if depth == 0 {
+                            return .Some(raw[start..(gt + 1)].clone())
+                        }
+                    } else {
+                        depth += 1
+                    }
+                    pos = gt + 1
                     continue
                 }
-            } else if matches_ascii_at(raw, pos, "</svg>") {
-                if depth > 0 {
-                    depth -= 1
+            } else if matches_ascii_at(raw, pos, "</svg") {
+                let q = pos + 5
+                while q < n && (raw.byte(q) == ' ' || raw.byte(q) == '\t' || raw.byte(q) == '\n' || raw.byte(q) == '\r') {
+                    q += 1
                 }
-                if depth == 0 {
-                    return .Some(raw[start..(pos + 6)].clone())
+                if q < n && raw.byte(q) == '>' {
+                    if depth > 0 {
+                        depth -= 1
+                    }
+                    if depth == 0 {
+                        return .Some(raw[start..(q + 1)].clone())
+                    }
+                    pos = q + 1
+                    continue
                 }
-                pos += 6
-                continue
             }
         }
         pos += 1

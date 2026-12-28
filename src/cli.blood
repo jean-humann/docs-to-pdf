@@ -12,6 +12,54 @@ pub fn split_csv(raw: str) -> Vec<str> {
     out
 }
 
+/// Splits a comma-separated CSS selector list while respecting quotes, `[...]` and `(...)`
+/// so selectors like `:is(article, main)` or `[attr="a,b"]` stay intact.
+pub fn split_selector_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start = 0u64
+    let i = 0u64
+    let paren_depth = 0u64
+    let bracket_depth = 0u64
+    let in_q = 0u8
+    while i < n {
+        let b = raw.byte(i)
+        if in_q != 0u8 {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == in_q {
+                in_q = 0u8
+            }
+        } else if b == '"' || b == '\'' {
+            in_q = b
+        } else if b == '(' {
+            paren_depth += 1
+        } else if b == ')' && paren_depth > 0 {
+            paren_depth -= 1
+        } else if b == '[' {
+            bracket_depth += 1
+        } else if b == ']' && bracket_depth > 0 {
+            bracket_depth -= 1
+        } else if b == ',' && paren_depth == 0 && bracket_depth == 0 {
+            let t = raw[start..i].trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        let t = raw[start..n].trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
 /// Parses `--font family=path.ttf` (or `family:weight:style=path.ttf`).
 pub fn parse_font_spec(raw: str) -> Result<FontSpec, str> {
     let eq_idx = try {
@@ -51,9 +99,22 @@ pub fn parse_font_spec(raw: str) -> Result<FontSpec, str> {
     .Ok(FontSpec { family, weight, style, path })
 }
 
-priv fn parse_bool_flag(flag_name: str, inline_val: Option<str>) -> Result<bool, str> {
+priv fn parse_bool_flag(args: [str], mut idx: u64, flag_name: str, inline_val: Option<str>) -> Result<bool, str> {
     match inline_val {
-        .None => .Ok(true)
+        .None => {
+            if idx + 1 < args.len() {
+                let next_lower = std.text.ascii_lower_str(args[idx + 1].trim())
+                if next_lower == "true" {
+                    idx += 1
+                    return .Ok(true)
+                }
+                if next_lower == "false" {
+                    idx += 1
+                    return .Ok(false)
+                }
+            }
+            .Ok(true)
+        }
         .Some(v) => {
             let lower = std.text.ascii_lower_str(v.trim())
             if lower == "true" || lower == "1" || lower == "yes" {
@@ -78,6 +139,31 @@ priv fn take_flag_value(args: [str], mut idx: u64, flag_name: str, inline_val: O
     .Ok(args[idx].clone())
 }
 
+priv fn is_known_cli_flag(token: str) -> bool {
+    let flag = if token.starts_with("--") {
+        let eq = try { token.find("=")? } catch { NotFound => token.len() }
+        token[0..eq]
+    } else {
+        token
+    }
+    flag == "-h" || flag == "--help" || flag == "-v" || flag == "--vers" || flag == "--version"
+        || flag == "--docsDir" || flag == "--initialDocURLs" || flag == "--excludeURLs"
+        || flag == "--contentSelector" || flag == "--paginationSelector" || flag == "--excludeSelectors"
+        || flag == "--cssStyle" || flag == "--outputPDFFilename" || flag == "-o"
+        || flag == "--pdfMargin" || flag == "--pdfFormat" || flag == "--paperFormat"
+        || flag == "--landscape" || flag == "--coverTitle" || flag == "--coverImage"
+        || flag == "--coverSub" || flag == "--tocTitle" || flag == "--disableCover"
+        || flag == "--disableTOC" || flag == "--headerTemplate" || flag == "--footerTemplate"
+        || flag == "--excludeCoverPageHeaderFooter" || flag == "--filterKeyword"
+        || flag == "--baseUrl" || flag == "--excludePaths" || flag == "--restrictPaths"
+        || flag == "--openDetail" || flag == "--noOpenDetail" || flag == "--noInternalLinks"
+        || flag == "--includeSiteCss" || flag == "--httpAuthUser" || flag == "--httpAuthPassword"
+        || flag == "--font" || flag == "--maxPages" || flag == "--timeout"
+        || flag == "--protocolTimeout" || flag == "--json" || flag == "--debug"
+        || flag == "--dumpHtml" || flag == "--waitForRender" || flag == "--puppeteerArgs"
+        || flag == "--extractIframes"
+}
+
 /// Parses CLI arguments (`std.os.args()` — note: args[0] is the first user argument in Blood).
 pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
     let cfg = Config.default()
@@ -91,6 +177,7 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
     let has_content_sel = false
     let has_pagination_sel = false
     let has_exclude_sels = false
+    let has_css_style = false
 
     // Optional subcommand: `docusaurus` / `d` / `core`
     if args[0] == "docusaurus" || args[0] == "d" {
@@ -138,10 +225,14 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
             cfg.docs_dir = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--initialDocURLs" {
             let v = take_flag_value(args, mut i, flag, inline_val)?
-            cfg.initial_doc_urls = split_csv(v)
+            for item in split_csv(v) {
+                cfg.initial_doc_urls.push(item.clone())
+            }
         } else if flag == "--excludeURLs" {
             let v = take_flag_value(args, mut i, flag, inline_val)?
-            cfg.exclude_urls = split_csv(v)
+            for item in split_csv(v) {
+                cfg.exclude_urls.push(item.clone())
+            }
         } else if flag == "--contentSelector" {
             cfg.content_selector = take_flag_value(args, mut i, flag, inline_val)?
             has_content_sel = true
@@ -150,10 +241,18 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
             has_pagination_sel = true
         } else if flag == "--excludeSelectors" {
             let v = take_flag_value(args, mut i, flag, inline_val)?
-            cfg.exclude_selectors = split_csv(v)
+            let parsed_sels = split_selector_csv(v)
+            if parsed_sels.is_empty() && !has_exclude_sels {
+                cfg.exclude_selectors = []
+            } else {
+                for item in parsed_sels {
+                    cfg.exclude_selectors.push(item.clone())
+                }
+            }
             has_exclude_sels = true
         } else if flag == "--cssStyle" {
             cfg.css_style = take_flag_value(args, mut i, flag, inline_val)?
+            has_css_style = true
         } else if flag == "--outputPDFFilename" || flag == "-o" {
             cfg.output_pdf_filename = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--pdfMargin" {
@@ -165,7 +264,7 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
             let v = take_flag_value(args, mut i, flag, inline_val)?
             cfg.paper_format = PaperFormat.parse(v)?
         } else if flag == "--landscape" {
-            cfg.landscape = parse_bool_flag(flag, inline_val)?
+            cfg.landscape = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--coverTitle" {
             cfg.cover_title = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--coverImage" {
@@ -175,32 +274,34 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
         } else if flag == "--tocTitle" {
             cfg.toc_title = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--disableCover" {
-            cfg.disable_cover = parse_bool_flag(flag, inline_val)?
+            cfg.disable_cover = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--disableTOC" {
-            cfg.disable_toc = parse_bool_flag(flag, inline_val)?
+            cfg.disable_toc = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--headerTemplate" {
             cfg.header_template = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--footerTemplate" {
             cfg.footer_template = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--excludeCoverPageHeaderFooter" {
-            cfg.exclude_cover_page_header_footer = parse_bool_flag(flag, inline_val)?
+            cfg.exclude_cover_page_header_footer = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--filterKeyword" {
             cfg.filter_keyword = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--baseUrl" {
             cfg.base_url = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--excludePaths" {
             let v = take_flag_value(args, mut i, flag, inline_val)?
-            cfg.exclude_paths = split_csv(v)
+            for item in split_csv(v) {
+                cfg.exclude_paths.push(item.clone())
+            }
         } else if flag == "--restrictPaths" {
-            cfg.restrict_paths = parse_bool_flag(flag, inline_val)?
+            cfg.restrict_paths = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--openDetail" {
-            cfg.open_detail = parse_bool_flag(flag, inline_val)?
+            cfg.open_detail = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--noOpenDetail" {
-            cfg.open_detail = !parse_bool_flag(flag, inline_val)?
+            cfg.open_detail = !parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--noInternalLinks" {
-            cfg.no_internal_links = parse_bool_flag(flag, inline_val)?
+            cfg.no_internal_links = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--includeSiteCss" {
-            cfg.include_site_css = parse_bool_flag(flag, inline_val)?
+            cfg.include_site_css = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--httpAuthUser" {
             cfg.http_auth_user = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--httpAuthPassword" {
@@ -217,6 +318,9 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
                 std.Malformed { .. } => return .Err("invalid --maxPages '$v'")
                 std.Overflow { .. } => return .Err("invalid --maxPages '$v'")
             }
+            if n < 1 || n > 10_000 {
+                return .Err("--maxPages must be between 1 and 10000")
+            }
             cfg.max_pages = n
         } else if flag == "--timeout" || flag == "--protocolTimeout" {
             let v = take_flag_value(args, mut i, flag, inline_val)?
@@ -226,18 +330,29 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
                 std.Malformed { .. } => return .Err("invalid $flag '$v'")
                 std.Overflow { .. } => return .Err("invalid $flag '$v'")
             }
+            if n < 1_000 || n > 300_000 {
+                return .Err("$flag must be between 1000 and 300000 ms")
+            }
             cfg.timeout_ms = n
         } else if flag == "--json" {
-            cfg.json_output = parse_bool_flag(flag, inline_val)?
+            cfg.json_output = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--debug" {
-            cfg.debug = parse_bool_flag(flag, inline_val)?
+            cfg.debug = parse_bool_flag(args, mut i, flag, inline_val)?
         } else if flag == "--dumpHtml" {
             cfg.dump_html_path = take_flag_value(args, mut i, flag, inline_val)?
-        } else if flag == "--waitForRender" || flag == "--puppeteerArgs" {
+        } else if flag == "--waitForRender" {
             // Accepted for CLI backward compatibility (unused without Chromium).
             let _ = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--puppeteerArgs" {
+            // Accepted for v1 CLI compatibility (variadic: `--puppeteerArgs --no-sandbox --disable-setuid-sandbox`).
+            let _ = take_flag_value(args, mut i, flag, inline_val)?
+            if inline_val.is_none() {
+                while i + 1 < args.len() && !is_known_cli_flag(args[i + 1]) {
+                    i += 1
+                }
+            }
         } else if flag == "--extractIframes" {
-            cfg.extract_iframes = parse_bool_flag(flag, inline_val)?
+            cfg.extract_iframes = parse_bool_flag(args, mut i, flag, inline_val)?
         } else {
             return .Err("unknown option '$arg' (run with --help for usage)")
         }
@@ -250,15 +365,22 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
             content: has_content_sel
             pagination: has_pagination_sel
             exclude: has_exclude_sels
+            css_style: has_css_style
         }
         apply_docusaurus_preset(mut cfg, overrides)?
     }
 
+    validate_margins_for_page(cfg.margins, cfg.paper_format, cfg.landscape)?
+
     if !cfg.docs_dir.is_empty() && !cfg.initial_doc_urls.is_empty() {
-        return .Err("cannot combine --docsDir with --initialDocURLs")
+        for seed in cfg.initial_doc_urls {
+            if is_http_url(seed) {
+                return .Err("cannot combine --docsDir with remote HTTP(S) --initialDocURLs (use relative paths like /docs/intro)")
+            }
+        }
     }
     if cfg.docs_dir.is_empty() && cfg.initial_doc_urls.is_empty() {
-        return .Err("missing --initialDocURLs (or --docsDir for local Docusaurus build)")
+        return .Err("missing --initialDocURLs (or --docsDir for local static build)")
     }
 
     .Ok(cfg)
@@ -273,20 +395,20 @@ USAGE:
   docs-to-pdf docusaurus [--version=1|2|3] (--initialDocURLs=<urls> | --docsDir=<dir>) [options]
 
 CRAWL OPTIONS:
-  --initialDocURLs <urls>        Comma-separated starting URLs
-  --docsDir <dir>                Local static Docusaurus build directory (direct FS read, zero server)
+  --initialDocURLs <urls>        Comma-separated starting URLs (or relative paths with --docsDir)
+  --docsDir <dir>                Local static build directory (direct FS read, zero server)
   --contentSelector <css>        CSS3 selector for main content (default: article)
   --paginationSelector <css>     CSS3 selector for next-page link
   --excludeSelectors <css,...>   Comma-separated CSS3 selectors to remove
-  --excludeURLs <urls>           Comma-separated URLs to skip
+  --excludeURLs <urls>           Comma-separated URLs or paths to skip
   --excludePaths <paths>         Comma-separated path substrings to skip
-  --restrictPaths                Only keep URLs sharing the seed URL path prefix
+  --restrictPaths                Only keep URLs sharing the seed URL origin and path prefix
   --filterKeyword <keyword>      Only keep pages whose <meta name="keywords"> contains keyword
-  --baseUrl <url>                Base URL for resolving relative links
-  --maxPages <n>                 Safety cap on crawled pages (default: 500)
-  --timeout <ms>                 HTTP request timeout in ms (default: 30000)
-  --httpAuthUser <user>          HTTP Basic Auth username
-  --httpAuthPassword <pass>      HTTP Basic Auth password (redacted in logs)
+  --baseUrl <url>                Base URL or path prefix for resolving relative links
+  --maxPages <n>                 Safety cap on crawled pages (1..10000, default: 500)
+  --timeout <ms>                 HTTP request timeout in ms (1000..300000, default: 30000)
+  --httpAuthUser <user>          HTTP Basic Auth username (or DOCS_TO_PDF_HTTP_AUTH_USER env)
+  --httpAuthPassword <pass>      HTTP Basic Auth password (or DOCS_TO_PDF_HTTP_AUTH_PASSWORD env)
 
 DOCUMENT & PDF OPTIONS:
   -o, --outputPDFFilename <file> Output PDF path (default: docs-to-pdf.pdf)
@@ -296,7 +418,7 @@ DOCUMENT & PDF OPTIONS:
   --coverTitle <title>           Cover page title
   --coverSub <subtitle>          Cover page subtitle
   --coverImage <src>             Cover image URL or local path (PNG, JPEG, or crisp inline SVG)
-  --tocTitle <title>             Table of contents title (default: "Table of contents")
+  --tocTitle <title>             Table of contents title (default: "Table of contents:")
   --disableCover                 Omit cover page
   --disableTOC                   Omit table of contents
   --headerTemplate <text>        Running page header (supports {title}, {page}, {pages})

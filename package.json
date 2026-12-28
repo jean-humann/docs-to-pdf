@@ -12,6 +12,13 @@
   "homepage": "https://github.com/jean-humann/docs-to-pdf",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "docs-to-pdf": "bin/docs-to-pdf.js"
   },

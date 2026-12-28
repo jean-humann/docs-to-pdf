@@ -6,11 +6,29 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: 'Publish npm wrapper package'
+        type: boolean
+        default: true
+      publish_docker:
+        description: 'Build and push multi-arch Docker image'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Run verification & packaging checks without publishing'
+        type: boolean
+        default: true
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-binaries:
     name: Build Release Binary (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     permissions:
       contents: read
     env:
@@ -61,12 +79,14 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
+          retention-days: 7
 
   publish-release-assets:
     name: Upload Binaries & SHA256SUMS to GitHub Release
     needs: build-binaries
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -96,8 +116,15 @@ jobs:
   publish-npm:
     name: Publish npm wrapper package (OIDC Trusted Publishing)
     needs: [build-binaries, publish-release-assets]
-    if: always() && needs.build-binaries.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.publish-release-assets.result == 'success')
+    if: >-
+      always() &&
+      needs.build-binaries.result == 'success' &&
+      (
+        (github.event_name == 'release' && needs.publish-release-assets.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_npm)
+      )
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
@@ -118,9 +145,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           PKG_VERSION="$(node -p "require('./package.json').version")"
-          BIN_VERSION="$(chmod +x docs-to-pdf-linux-x86_64 && ./docs-to-pdf-linux-x86_64 --vers)"
+          BIN_VERSION="$(chmod +x docs-to-pdf-linux-x86_64 && ./docs-to-pdf-linux-x86_64 --vers | awk '{print $2}')"
           if [ "$BIN_VERSION" != "$PKG_VERSION" ]; then
             echo "Version mismatch: binary=$BIN_VERSION package.json=$PKG_VERSION" >&2
             exit 1
@@ -129,29 +157,34 @@ jobs:
             echo "Tag mismatch: release=$RELEASE_TAG expected=v${PKG_VERSION}" >&2
             exit 1
           fi
-          ASSETS="$(gh release view "v${PKG_VERSION}" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')"
-          for required in SHA256SUMS.txt docs-to-pdf-linux-x86_64 docs-to-pdf-linux-arm64 docs-to-pdf-macos-arm64; do
-            echo "$ASSETS" | grep -Fxq "$required" || {
-              echo "Missing required release asset $required on v${PKG_VERSION}" >&2
-              exit 1
-            }
-          done
+          if [ "$DRY_RUN" != "true" ]; then
+            ASSETS="$(gh release view "v${PKG_VERSION}" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')"
+            for required in SHA256SUMS.txt docs-to-pdf-linux-x86_64 docs-to-pdf-linux-arm64 docs-to-pdf-macos-arm64; do
+              echo "$ASSETS" | grep -Fxq "$required" || {
+                echo "Missing required release asset $required on v${PKG_VERSION}" >&2
+                exit 1
+              }
+            done
+          fi
 
       - name: Smoke-test npm wrapper
         run: |
           mv docs-to-pdf-linux-x86_64 docs-to-pdf
           chmod +x docs-to-pdf
           npm test
+          npm pack --dry-run
           rm -f docs-to-pdf
 
       - name: Publish docs-to-pdf npm package
+        if: github.event_name == 'release' || !inputs.dry_run
         run: npm publish --provenance --access public
 
   publish-docker:
     name: Publish Docker image to GHCR
     needs: build-binaries
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_docker)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -168,6 +201,7 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Login to GitHub Container Registry
+        if: github.event_name == 'release' || !inputs.dry_run
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -190,6 +224,8 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ github.event_name == 'release' || !inputs.dry_run }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

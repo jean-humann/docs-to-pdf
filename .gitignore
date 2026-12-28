@@ -1,5 +1,8 @@
-# Blood build artifacts
+# Blood build & release artifacts
 /docs-to-pdf
+/docs-to-pdf-*
+/dist/
+SHA256SUMS.txt
 /target/
 *.pdf
 *.tmp

@@ -1,17 +1,49 @@
 namespace docs_to_pdf
 
 // ============================================================================
-// Pure-Blood SVG Style Inliner & Normalizer (caps: [])
+// Pure-Blood SVG Style Inliner, Sanitizer & Normalizer (caps: [])
 // bloodpdf's native SVG vectorizer reads presentation attributes and inline
 // `style="..."`, but skips `<style>` blocks and `class="..."` selectors.
-// This preprocessor parses `<style>` inside any `<svg>` and inlines matching
-// CSS declarations directly onto each element's `style="..."` attribute so
-// SVGO / Sketch / Figma / Illustrator SVGs render with full vector fidelity.
+// This preprocessor:
+// 1. Parses `<style>` blocks in O(N) time with strict anti-amplification caps.
+// 2. Strips dangerous elements (<script>, <foreignObject>, <iframe>, <object>,
+//    <embed>, <animate>, <set>), all `on*` event attributes, invalid attribute
+//    names, and unsafe `href`/`xlink:href` URLs.
+// 3. Inlines matching light-mode CSS declarations (respecting ancestor chains)
+//    onto each element's `style="..."` attribute with O(1) `.class` indexing.
+// 4. Decodes XML entities cleanly before re-escaping (zero double-escaping),
+//    normalizes leading-dot floats, and synthesizes `viewBox` when needed.
 // ============================================================================
 
-priv struct SvgCssRule {
-    selector: str
+priv const MAX_SVG_STYLE_RULES: u64 = 512
+priv const MAX_SVG_SELECTORS_PER_RULE: u64 = 64
+priv const MAX_SVG_DECL_BYTES: u64 = 8 * 1024
+priv const MIN_SVG_OUTPUT_CAP: u64 = 2 * 1024 * 1024
+
+priv struct SvgCompound {
+    tag_lower: str
+    id_val: str
+    classes: Vec<str>
+    unsupported: bool
+}
+
+priv struct CompiledSvgRule {
+    compounds: Vec<SvgCompound>
+    combinators: Vec<u8> // ' ' or '>'
     declarations: str
+    pure_class: str // non-empty when rule is a single `.cls` selector
+}
+
+priv struct SvgRuleSet {
+    rules: Vec<CompiledSvgRule>
+    by_class: Map<str, Vec<u64>>
+    generic_indices: Vec<u64>
+}
+
+priv struct SvgElemFrame {
+    tag_lower: str
+    id_val: str
+    class_val: str
 }
 
 /// Strips `/* ... */` CSS comments from a `<style>` body.
@@ -19,8 +51,12 @@ priv fn strip_css_comments(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let n = raw.len()
     let i = 0u64
+    let run_start = 0u64
     while i < n {
         if i + 1 < n && raw.byte(i) == '/' && raw.byte(i + 1) == '*' {
+            if i > run_start {
+                out.push_str(raw[run_start..i])
+            }
             i += 2
             while i + 1 < n && !(raw.byte(i) == '*' && raw.byte(i + 1) == '/') {
                 i += 1
@@ -30,23 +66,159 @@ priv fn strip_css_comments(raw: str) -> str {
             } else {
                 i = n
             }
+            run_start = i
         } else {
-            out.push_byte(raw.byte(i))
             i += 1
         }
     }
-    std.text.from_utf8_lossy(out.view_of())
+    if run_start < n {
+        out.push_str(raw[run_start..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// Parses simple CSS rules (`sel1, sel2 { prop: val; ... }`) from an SVG `<style>` block.
-priv fn parse_svg_style_rules(css_raw: str) -> Vec<SvgCssRule> {
+priv fn parse_svg_compound(raw: str) -> SvgCompound {
+    let s = raw.trim()
+    let classes: Vec<str> = []
+    if s.is_empty() {
+        return SvgCompound { tag_lower: "", id_val: "", classes: move classes, unsupported: true }
+    }
+    if s == "*" {
+        return SvgCompound { tag_lower: "*", id_val: "", classes: move classes, unsupported: false }
+    }
+    let n = s.len()
+    let i = 0u64
+    let tag_lower = ""
+    let id_val = ""
+
+    let b0 = s.byte(0)
+    if b0 != '.' && b0 != '#' && b0 != '[' && b0 != ':' {
+        while i < n && s.byte(i) != '.' && s.byte(i) != '#' && s.byte(i) != '[' && s.byte(i) != ':' {
+            i += 1
+        }
+        let raw_tag = s[0..i].clone()
+        tag_lower = std.text.ascii_lower_str(raw_tag)
+    }
+
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '.' {
+            i += 1
+            let start = i
+            while i < n && s.byte(i) != '.' && s.byte(i) != '#' && s.byte(i) != '[' && s.byte(i) != ':' {
+                i += 1
+            }
+            if i > start {
+                classes.push(s[start..i].clone())
+            } else {
+                return SvgCompound { tag_lower: "", id_val: "", classes: move classes, unsupported: true }
+            }
+        } else if ch == '#' {
+            i += 1
+            let start = i
+            while i < n && s.byte(i) != '.' && s.byte(i) != '#' && s.byte(i) != '[' && s.byte(i) != ':' {
+                i += 1
+            }
+            if i > start {
+                id_val = s[start..i].clone()
+            } else {
+                return SvgCompound { tag_lower: "", id_val: "", classes: move classes, unsupported: true }
+            }
+        } else {
+            // Unsupported pseudo-class or attribute selector in SVG style rule
+            return SvgCompound { tag_lower: "", id_val: "", classes: move classes, unsupported: true }
+        }
+    }
+
+    SvgCompound { tag_lower, id_val, classes: move classes, unsupported: false }
+}
+
+priv fn compile_svg_rule(raw_sel: str, declarations: str) -> Option<CompiledSvgRule> {
+    let sel = raw_sel.trim()
+    if sel.is_empty() {
+        return .None
+    }
+    // Never inline dark-mode SVG rules onto light PDF pages
+    if contains_ascii_ci(sel, "dark") || contains_ascii_ci(sel, "prefers-color-scheme") {
+        return .None
+    }
+    let parts: Vec<str> = []
+    let combs: Vec<u8> = []
+    let cur = std.bytes.Bytes.new()
+    let pending_comb = 0u8
+    let n = sel.len()
+    let i = 0u64
+    while i < n {
+        let b = sel.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '>' {
+            if !cur.is_empty() {
+                parts.push(std.bytes.Bytes.into_str_lossy(move cur))
+                cur = std.bytes.Bytes.new()
+                if pending_comb != 0u8 {
+                    combs.push(pending_comb)
+                    pending_comb = 0u8
+                }
+            }
+            if !parts.is_empty() {
+                if b == '>' {
+                    pending_comb = '>'
+                } else if pending_comb == 0u8 {
+                    pending_comb = ' '
+                }
+            } else if b == '>' {
+                return .None
+            }
+            i += 1
+        } else {
+            cur.push_byte(b)
+            i += 1
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(std.bytes.Bytes.into_str_lossy(move cur))
+        if pending_comb != 0u8 {
+            combs.push(pending_comb)
+        }
+    }
+    if parts.is_empty() || combs.len() + 1 != parts.len() {
+        return .None
+    }
+
+    let compounds: Vec<SvgCompound> = []
+    for p in parts {
+        let c = parse_svg_compound(p)
+        if c.unsupported {
+            return .None
+        }
+        compounds.push(move c)
+    }
+
+    let pure_class = if compounds.len() == 1
+        && compounds[0].tag_lower.is_empty()
+        && compounds[0].id_val.is_empty()
+        && compounds[0].classes.len() == 1
+    {
+        compounds[0].classes[0].clone()
+    } else {
+        ""
+    }
+
+    .Some(CompiledSvgRule {
+        compounds: move compounds
+        combinators: move combs
+        declarations: declarations.clone()
+        pure_class
+    })
+}
+
+/// Parses CSS rules (`sel1, sel2 { prop: val; ... }`) from an SVG `<style>` block
+/// with strict anti-amplification caps.
+priv fn parse_svg_style_rules(css_raw: str, mut rules: Vec<CompiledSvgRule>) {
     let css = strip_css_comments(css_raw)
-    let rules: Vec<SvgCssRule> = []
     let n = css.len()
     let pos = 0u64
 
-    while pos < n {
-        // Find opening '{'
+    while pos < n && rules.len() < MAX_SVG_STYLE_RULES {
         let open_brace = n
         let k = pos
         while k < n {
@@ -61,7 +233,6 @@ priv fn parse_svg_style_rules(css_raw: str) -> Vec<SvgCssRule> {
         }
         let sel_group = css[pos..open_brace].trim()
 
-        // Find matching closing '}'
         let close_brace = n
         let depth = 1u64
         let j = open_brace + 1
@@ -85,22 +256,42 @@ priv fn parse_svg_style_rules(css_raw: str) -> Vec<SvgCssRule> {
         let body = css[(open_brace + 1)..close_brace].trim()
         pos = close_brace + 1
 
-        // Skip @-rules (e.g. @media, @keyframes)
-        if sel_group.is_empty() || body.is_empty() || sel_group.starts_with("@") {
+        // Skip @-rules (e.g. @media, @keyframes, @import) and oversized declaration blocks
+        if sel_group.is_empty() || body.is_empty() || sel_group.starts_with("@") || body.len() > MAX_SVG_DECL_BYTES {
             continue
         }
 
+        let sel_count = 0u64
         for part in sel_group.split(",") {
-            let s = part.trim()
-            if !s.is_empty() {
-                rules.push(SvgCssRule {
-                    selector: s
-                    declarations: body.clone()
-                })
+            if sel_count >= MAX_SVG_SELECTORS_PER_RULE || rules.len() >= MAX_SVG_STYLE_RULES {
+                break
+            }
+            sel_count += 1
+            if compile_svg_rule(part, body) is .Some(compiled) {
+                rules.push(move compiled)
             }
         }
     }
-    rules
+}
+
+priv fn build_svg_rule_set(move rules: Vec<CompiledSvgRule>) -> SvgRuleSet {
+    let by_class = Map.new<str, Vec<u64>>()
+    let generic_indices: Vec<u64> = []
+    for idx in 0..rules.len() {
+        if !rules[idx].pure_class.is_empty() {
+            let key = rules[idx].pure_class.clone()
+            let list: Vec<u64> = by_class.remove(key) ?? []
+            list.push(idx)
+            by_class.insert(key, move list)
+        } else {
+            generic_indices.push(idx)
+        }
+    }
+    SvgRuleSet {
+        rules: move rules
+        by_class: move by_class
+        generic_indices: move generic_indices
+    }
 }
 
 priv fn svg_has_class_token(class_attr: str, wanted: str) -> bool {
@@ -125,76 +316,57 @@ priv fn svg_has_class_token(class_attr: str, wanted: str) -> bool {
     false
 }
 
-priv struct SvgElemMatch {
-    tag_lower: str
-    id_val: str
-    class_val: str
-}
-
-/// Checks if a simple SVG selector (`tag`, `.cls`, `#id`, `tag.cls`, `.c1.c2`) matches an element.
-priv fn svg_selector_matches(sel: str, elem: SvgElemMatch) -> bool {
-    let s = sel.trim()
-    if s.is_empty() {
+priv fn svg_compound_matches(c: SvgCompound, elem: SvgElemFrame) -> bool {
+    if c.unsupported {
         return false
     }
-    // For descendant selectors like `svg .N`, match against the rightmost compound token
-    let effective = s.clone()
-    if s.contains(" ") || s.contains(">") {
-        let last_sep = 0u64
-        let has_sep = false
-        for idx in 0..s.len() {
-            let b = s.byte(idx)
-            if b == ' ' || b == '>' || b == '\t' {
-                last_sep = idx
-                has_sep = true
-            }
-        }
-        if has_sep && last_sep + 1 < s.len() {
-            effective = s[(last_sep + 1)..s.len()].trim()
-        }
+    if !c.tag_lower.is_empty() && c.tag_lower != "*" && c.tag_lower != elem.tag_lower {
+        return false
     }
-    if effective == "*" {
-        return true
+    if !c.id_val.is_empty() && elem.id_val != c.id_val {
+        return false
     }
-
-    let n = effective.len()
-    let i = 0u64
-    // Optional leading tag
-    let b0 = effective.byte(0)
-    if b0 != '.' && b0 != '#' {
-        while i < n && effective.byte(i) != '.' && effective.byte(i) != '#' && effective.byte(i) != ':' {
-            i += 1
-        }
-        let raw_tag = effective[0..i].clone()
-        let want_tag = std.text.ascii_lower_str(raw_tag)
-        if want_tag != "*" && want_tag != elem.tag_lower {
+    for cls in c.classes {
+        if !svg_has_class_token(elem.class_val, cls) {
             return false
         }
     }
+    true
+}
 
-    while i < n {
-        let ch = effective.byte(i)
-        if ch == '.' {
-            i += 1
-            let start = i
-            while i < n && effective.byte(i) != '.' && effective.byte(i) != '#' && effective.byte(i) != ':' {
-                i += 1
-            }
-            if !svg_has_class_token(elem.class_val, effective[start..i]) {
-                return false
-            }
-        } else if ch == '#' {
-            i += 1
-            let start = i
-            while i < n && effective.byte(i) != '.' && effective.byte(i) != '#' && effective.byte(i) != ':' {
-                i += 1
-            }
-            if elem.id_val != effective[start..i] {
+priv fn svg_rule_matches_stack(rule: CompiledSvgRule, stack: [SvgElemFrame], current: SvgElemFrame) -> bool {
+    let clen = rule.compounds.len()
+    if clen == 0 {
+        return false
+    }
+    let p_idx = clen - 1
+    if !svg_compound_matches(rule.compounds[p_idx], current) {
+        return false
+    }
+    let s_pos = stack.len()
+    while p_idx > 0 {
+        let comb = rule.combinators[p_idx - 1]
+        p_idx -= 1
+        if s_pos == 0 {
+            return false
+        }
+        if comb == '>' {
+            s_pos -= 1
+            if !svg_compound_matches(rule.compounds[p_idx], stack[s_pos]) {
                 return false
             }
         } else {
-            // Unsupported pseudo-class in SVG style rule
-            return false
+            let found = false
+            while s_pos > 0 {
+                s_pos -= 1
+                if svg_compound_matches(rule.compounds[p_idx], stack[s_pos]) {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return false
+            }
         }
     }
     true
@@ -221,13 +393,147 @@ priv fn is_numeric_svg_attr(aname_lower: str) -> bool {
         || aname_lower == "stroke-width"
 }
 
+priv fn is_dangerous_svg_tag(tag_lower: str) -> bool {
+    tag_lower == "script"
+        || tag_lower == "foreignobject"
+        || tag_lower == "iframe"
+        || tag_lower == "object"
+        || tag_lower == "embed"
+        || tag_lower == "animate"
+        || tag_lower == "set"
+        || tag_lower == "animatemotion"
+        || tag_lower == "animatetransform"
+}
+
+priv fn is_valid_xml_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    let b0 = name.byte(0)
+    let first_ok = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_'
+    if !first_ok {
+        return false
+    }
+    for i in 1..n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == ':' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes standard XML/HTML entities inside SVG attribute values so re-escaping never double-escapes.
+priv fn decode_xml_entities(raw: str) -> str {
+    if !raw.contains("&") {
+        return raw.clone()
+    }
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    let run_start = 0u64
+    while i < n {
+        if raw.byte(i) == '&' {
+            let semi = i + 1
+            while semi < n && semi - i <= 12 && raw.byte(semi) != ';' && raw.byte(semi) != '&' {
+                semi += 1
+            }
+            if semi < n && raw.byte(semi) == ';' {
+                let ent = raw[(i + 1)..semi]
+                let replacement: Option<str> = if ent == "amp" {
+                    .Some("&")
+                } else if ent == "lt" {
+                    .Some("<")
+                } else if ent == "gt" {
+                    .Some(">")
+                } else if ent == "quot" {
+                    .Some("\"")
+                } else if ent == "apos" {
+                    .Some("'")
+                } else if ent.starts_with("#x") || ent.starts_with("#X") {
+                    let hex_str = ent[2..ent.len()]
+                    let cp_opt: Option<u32> = parse_hex_u32(hex_str)
+                    match cp_opt {
+                        .Some(cp) => scalar_to_safe_str(cp)
+                        .None => .None
+                    }
+                } else if ent.starts_with("#") {
+                    let dec_str = ent[1..ent.len()]
+                    let cp_opt: Option<u32> = try {
+                        let v = std.num.parse_u64(dec_str)?
+                        if v <= 0x10FFFF { .Some(v.to_u32()) } else { .None }
+                    } catch {
+                        std.Malformed { .. } => .None
+                        std.Overflow { .. } => .None
+                    }
+                    match cp_opt {
+                        .Some(cp) => scalar_to_safe_str(cp)
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                if replacement is .Some(rep) {
+                    if i > run_start {
+                        out.push_str(raw[run_start..i])
+                    }
+                    out.push_str(rep)
+                    i = semi + 1
+                    run_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if run_start < n {
+        out.push_str(raw[run_start..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 6 {
+        return .None
+    }
+    let acc = 0u32
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+    }
+    if acc <= 0x10FFFFu32 { .Some(acc) } else { .None }
+}
+
+priv fn scalar_to_safe_str(cp: u32) -> Option<str> {
+    if cp == 0u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(4)
+    let _ = buf.push_scalar(cp)
+    .Some(std.bytes.Bytes.into_str_lossy(move buf))
+}
+
 /// Parses a plain positive pixel/number dimension (`"760"`, `"760px"`) for viewBox synthesis.
 priv fn parse_plain_dim(raw: str) -> Option<str> {
     let t = raw.trim()
     if t.is_empty() || t.ends_with("%") {
         return .None
     }
-    let s = if std.text.ascii_lower_str(t).ends_with("px") {
+    let s = if t.len() >= 2 && matches_ascii_at(t, t.len() - 2, "px") {
         t[0..(t.len() - 2)].trim()
     } else {
         t
@@ -240,19 +546,20 @@ priv fn parse_plain_dim(raw: str) -> Option<str> {
     } catch {
         std.Malformed { .. } => return .None
     }
-    if v <= 0.0 {
+    if !(v > 0.0) {
         return .None
     }
     .Some(s.clone())
 }
 
-/// Collects all `<style>...</style>` CSS rules from a raw `<svg>...</svg>` string
-/// and returns `(rules, svg_without_style_blocks)`.
-priv fn extract_svg_styles(svg: str) -> (Vec<SvgCssRule>, str) {
-    let rules: Vec<SvgCssRule> = []
+/// Collects all `<style>...</style>` CSS rules from a raw `<svg>...</svg>` string in O(N) time
+/// and returns `(rule_set, svg_without_style_blocks)`.
+priv fn extract_svg_styles(svg: str) -> (SvgRuleSet, str) {
+    let rules: Vec<CompiledSvgRule> = []
     let cleaned = std.bytes.Bytes.with_capacity(svg.len())
     let n = svg.len()
     let pos = 0u64
+    let run_start = 0u64
 
     while pos < n {
         if svg.byte(pos) == '<' && matches_ascii_at(svg, pos, "<style") {
@@ -263,49 +570,64 @@ priv fn extract_svg_styles(svg: str) -> (Vec<SvgCssRule>, str) {
                 while gt < n && svg.byte(gt) != '>' {
                     gt += 1
                 }
-                if gt < n {
-                    let body_start = gt + 1
-                    let tail_slice = svg[body_start..n].clone()
-                    let tail_lower = std.text.ascii_lower_str(tail_slice)
-                    let close_rel = try {
-                        tail_lower.find("</style>")?
-                    } catch {
-                        NotFound => tail_lower.len()
+                if gt >= n {
+                    // Unclosed <style tag: drop remainder cleanly in O(N)
+                    if pos > run_start {
+                        cleaned.push_str(svg[run_start..pos])
                     }
-                    let css_body = svg[body_start..(body_start + close_rel)].clone()
-                    // Strip optional CDATA wrapper
-                    let unwrapped = css_body
-                        .replace("<![CDATA[", "")
-                        .replace("]]>", "")
-                    let parsed = parse_svg_style_rules(unwrapped)
-                    for r in parsed {
-                        rules.push(SvgCssRule {
-                            selector: r.selector.clone()
-                            declarations: r.declarations.clone()
-                        })
-                    }
-                    if body_start + close_rel + 8 <= n {
-                        pos = body_start + close_rel + 8
-                    } else {
-                        pos = n
-                    }
-                    continue
+                    run_start = n
+                    break
                 }
+                if pos > run_start {
+                    cleaned.push_str(svg[run_start..pos])
+                }
+                let body_start = gt + 1
+                // O(N) in-place forward scan for `</style` followed by optional whitespace and `>`
+                let p = body_start
+                let close_start = n
+                let close_end = n
+                while p + 7 <= n {
+                    if svg.byte(p) == '<' && matches_ascii_at(svg, p, "</style") {
+                        let q = p + 7
+                        while q < n && (svg.byte(q) == ' ' || svg.byte(q) == '\t' || svg.byte(q) == '\n' || svg.byte(q) == '\r') {
+                            q += 1
+                        }
+                        if q < n && svg.byte(q) == '>' {
+                            close_start = p
+                            close_end = q + 1
+                            break
+                        }
+                    }
+                    p += 1
+                }
+                let css_body = svg[body_start..close_start].clone()
+                let unwrapped = if css_body.contains("<![CDATA[") {
+                    css_body.replace("<![CDATA[", "").replace("]]>", "")
+                } else {
+                    css_body.clone()
+                }
+                parse_svg_style_rules(unwrapped, mut rules)
+                pos = close_end
+                run_start = pos
+                continue
             }
         }
-        cleaned.push_byte(svg.byte(pos))
         pos += 1
     }
 
-    (rules, std.text.from_utf8_lossy(cleaned.view_of()))
+    if run_start < n {
+        cleaned.push_str(svg[run_start..n])
+    }
+    (build_svg_rule_set(move rules), std.bytes.Bytes.into_str_lossy(move cleaned))
 }
 
 priv struct ParsedSvgAttr {
     name: str
+    name_lower: str
     value: str
 }
 
-/// Parses attributes inside an SVG opening tag slice (between tag name and `>` or `/>`).
+/// Parses and validates attributes inside an SVG opening tag slice, decoding XML entities.
 priv fn parse_svg_tag_attrs(raw: str) -> Vec<ParsedSvgAttr> {
     let attrs: Vec<ParsedSvgAttr> = []
     let n = raw.len()
@@ -339,7 +661,8 @@ priv fn parse_svg_tag_attrs(raw: str) -> Vec<ParsedSvgAttr> {
                 while i < n && raw.byte(i) != q {
                     i += 1
                 }
-                aval = raw[vstart..i].clone()
+                let raw_val = raw[vstart..i].clone()
+                aval = decode_xml_entities(raw_val)
                 if i < n {
                     i += 1
                 }
@@ -348,32 +671,120 @@ priv fn parse_svg_tag_attrs(raw: str) -> Vec<ParsedSvgAttr> {
                 while i < n && raw.byte(i) != ' ' && raw.byte(i) != '\t' && raw.byte(i) != '\n' && raw.byte(i) != '\r' {
                     i += 1
                 }
-                aval = raw[vstart..i].clone()
+                let raw_val = raw[vstart..i].clone()
+                aval = decode_xml_entities(raw_val)
             }
         }
-        if !aname.is_empty() {
-            attrs.push(ParsedSvgAttr { name: aname, value: aval })
+        if is_valid_xml_name(aname) {
+            let name_lower = std.text.ascii_lower_str(aname)
+            // Strip all event handlers and unsafe href/xlink:href schemes
+            if name_lower.starts_with("on") {
+                continue
+            }
+            if name_lower == "href" || name_lower == "xlink:href" {
+                let tval = aval.trim()
+                if !tval.starts_with("#")
+                    && !matches_ascii_at(tval, 0, "data:image/png;base64,")
+                    && !matches_ascii_at(tval, 0, "data:image/jpeg;base64,")
+                {
+                    continue
+                }
+            }
+            attrs.push(ParsedSvgAttr { name: aname, name_lower, value: aval })
         }
     }
     attrs
 }
 
-/// Preprocesses any raw `<svg>...</svg>` string so `bloodpdf` renders it with full fidelity:
-/// 1. Extracts `<style>` rules and inlines matching `.class` / `tag` / `#id` declarations onto
-///    each element's `style="..."` attribute (preserving inline style precedence).
-/// 2. Normalizes leading-dot floats (`opacity=".274"` -> `opacity="0.274"`).
-/// 3. Synthesizes `viewBox="0 0 W H"` on the root `<svg>` when `width`/`height` exist without `viewBox`,
-///    so responsive CSS scaling (`max-width: 100%; height: auto`) preserves exact aspect ratio.
+priv fn collect_matching_svg_css(rule_set: SvgRuleSet, stack: [SvgElemFrame], elem: SvgElemFrame) -> str {
+    if rule_set.rules.is_empty() {
+        return ""
+    }
+    let matched_indices: Vec<u64> = []
+    // O(1) lookup for pure single-class rules
+    if !elem.class_val.is_empty() {
+        let n = elem.class_val.len()
+        let p = 0u64
+        while p < n {
+            while p < n && (elem.class_val.byte(p) == ' ' || elem.class_val.byte(p) == '\t' || elem.class_val.byte(p) == '\n' || elem.class_val.byte(p) == '\r') {
+                p += 1
+            }
+            let start = p
+            while p < n && elem.class_val.byte(p) != ' ' && elem.class_val.byte(p) != '\t' && elem.class_val.byte(p) != '\n' && elem.class_val.byte(p) != '\r' {
+                p += 1
+            }
+            if p > start {
+                let tok = elem.class_val[start..p]
+                if rule_set.by_class.get_view(tok) is .Some(idxs) {
+                    for ri in idxs {
+                        matched_indices.push(ri)
+                    }
+                }
+            }
+        }
+    }
+    for ri in rule_set.generic_indices {
+        if svg_rule_matches_stack(rule_set.rules[ri], stack, elem) {
+            matched_indices.push(ri)
+        }
+    }
+    if matched_indices.is_empty() {
+        return ""
+    }
+    // Preserve stylesheet order via simple insertion sort on matched_indices (typically 1..5 items)
+    let mlen = matched_indices.len()
+    for a in 1..mlen {
+        let key = matched_indices[a]
+        let b = a
+        while b > 0 && matched_indices[b - 1] > key {
+            matched_indices[b] = matched_indices[b - 1]
+            b -= 1
+        }
+        matched_indices[b] = key
+    }
+    let matched_buf = std.bytes.Bytes.new()
+    let prev_idx = 0xFFFF_FFFF_FFFF_FFFFu64
+    for ri in matched_indices {
+        if ri == prev_idx {
+            continue
+        }
+        prev_idx = ri
+        if !matched_buf.is_empty() {
+            matched_buf.push_byte(';')
+        }
+        matched_buf.push_str(rule_set.rules[ri].declarations)
+    }
+    std.bytes.Bytes.into_str_lossy(move matched_buf)
+}
+
+/// Preprocesses and sanitizes any raw `<svg>...</svg>` string so `bloodpdf` renders it cleanly and safely:
+/// 1. Extracts `<style>` rules in O(N) time and inlines matching light-mode declarations (with ancestor tracking).
+/// 2. Strips dangerous elements (`<script>`, `<foreignObject>`, `<iframe>`, etc.), `on*` handlers, invalid attr names, and external hrefs.
+/// 3. Decodes XML entities cleanly before re-escaping (no double-escaping) and normalizes leading-dot floats.
+/// 4. Synthesizes `viewBox="0 0 W H"` on the root `<svg>` when `width`/`height` exist without `viewBox`.
 pub fn preprocess_svg_markup(raw_svg: str) -> str {
-    let (rules, body) = extract_svg_styles(raw_svg)
-    let out = std.bytes.Bytes.with_capacity(body.len() + 512)
+    let (rule_set, body) = extract_svg_styles(raw_svg)
+    let max_out = if raw_svg.len() * 4 > MIN_SVG_OUTPUT_CAP { raw_svg.len() * 4 } else { MIN_SVG_OUTPUT_CAP }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
     let n = body.len()
     let pos = 0u64
+    let stack: Vec<SvgElemFrame> = []
+    let skip_depth = 0u64
+    let skip_tag = ""
 
     while pos < n {
+        if out.len() > max_out {
+            // Output amplification cap exceeded: return style-stripped fallback cleanly
+            return body
+        }
         if body.byte(pos) != '<' {
-            out.push_byte(body.byte(pos))
-            pos += 1
+            let text_start = pos
+            while pos < n && body.byte(pos) != '<' {
+                pos += 1
+            }
+            if skip_depth == 0 {
+                out.push_str(body[text_start..pos])
+            }
             continue
         }
         // Comments <!-- ... --> (UTF-8 safe via matches_ascii_at)
@@ -382,26 +793,46 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             while end_c + 3 <= n && !matches_ascii_at(body, end_c, "-->") {
                 end_c += 1
             }
-            if end_c + 3 <= n {
-                pos = end_c + 3
-            } else {
-                pos = n
-            }
+            pos = if end_c + 3 <= n { end_c + 3 } else { n }
             continue
         }
-        // Closing tag or PI / DOCTYPE: copy verbatim
-        if pos + 1 < n && (body.byte(pos + 1) == '/' || body.byte(pos + 1) == '?' || body.byte(pos + 1) == '!') {
+        // Processing instructions or DOCTYPE: strip safely
+        if pos + 1 < n && (body.byte(pos + 1) == '?' || body.byte(pos + 1) == '!') {
             let gt = pos + 1
             while gt < n && body.byte(gt) != '>' {
                 gt += 1
             }
-            if gt < n {
-                out.push_str(body[pos..(gt + 1)])
-                pos = gt + 1
-            } else {
-                out.push_str(body[pos..n])
-                pos = n
+            pos = if gt < n { gt + 1 } else { n }
+            continue
+        }
+        // Closing tag </tag>
+        if pos + 1 < n && body.byte(pos + 1) == '/' {
+            let gt = pos + 2
+            while gt < n && body.byte(gt) != '>' {
+                gt += 1
             }
+            let close_name = std.text.ascii_lower_str(body[(pos + 2)..gt].trim())
+            pos = if gt < n { gt + 1 } else { n }
+            if skip_depth > 0 {
+                if close_name == skip_tag {
+                    skip_depth -= 1
+                }
+                continue
+            }
+            if !is_valid_xml_name(close_name) || is_dangerous_svg_tag(close_name) {
+                continue
+            }
+            // Pop matching ancestor frame from stack
+            if !stack.is_empty() {
+                let top_idx = stack.len() - 1
+                if stack[top_idx].tag_lower == close_name {
+                    let popped: Option<SvgElemFrame> = try { .Some(stack.pop()?) } catch { NotFound => .None }
+                    let _ = popped
+                }
+            }
+            out.push_str("</")
+            out.push_str(close_name)
+            out.push_byte('>')
             continue
         }
 
@@ -420,7 +851,6 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             gt += 1
         }
         if gt >= n {
-            out.push_str(body[pos..n])
             break
         }
 
@@ -443,7 +873,25 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             t_end += 1
         }
         let tag_name = inner[0..t_end].clone()
+        if !is_valid_xml_name(tag_name) {
+            continue
+        }
         let tag_lower = std.text.ascii_lower_str(tag_name)
+
+        if skip_depth > 0 {
+            if !self_close && tag_lower == skip_tag {
+                skip_depth += 1
+            }
+            continue
+        }
+        if is_dangerous_svg_tag(tag_lower) {
+            if !self_close {
+                skip_depth = 1
+                skip_tag = tag_lower
+            }
+            continue
+        }
+
         let attrs_slice = if t_end < inner.len() { inner[t_end..inner.len()] } else { "" }
         let attrs = parse_svg_tag_attrs(attrs_slice)
 
@@ -454,40 +902,27 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
         let width_val = ""
         let height_val = ""
         for a in attrs {
-            let al = std.text.ascii_lower_str(a.name)
-            if al == "id" {
+            if a.name_lower == "id" {
                 id_val = a.value.clone()
-            } else if al == "class" {
+            } else if a.name_lower == "class" {
                 class_val = a.value.clone()
-            } else if al == "style" {
+            } else if a.name_lower == "style" {
                 existing_style = a.value.clone()
-            } else if al == "viewbox" {
+            } else if a.name_lower == "viewbox" {
                 has_viewbox = true
-            } else if al == "width" {
+            } else if a.name_lower == "width" {
                 width_val = a.value.clone()
-            } else if al == "height" {
+            } else if a.name_lower == "height" {
                 height_val = a.value.clone()
             }
         }
 
-        // Collect all matching <style> rule declarations in stylesheet order
-        let matched_buf = std.bytes.Bytes.new()
-        if !rules.is_empty() {
-            let elem_match = SvgElemMatch {
-                tag_lower: tag_lower.clone()
-                id_val: id_val.clone()
-                class_val: class_val.clone()
-            }
-            for r in rules {
-                if svg_selector_matches(r.selector, elem_match) {
-                    if !matched_buf.is_empty() {
-                        matched_buf.push_byte(';')
-                    }
-                    matched_buf.push_str(r.declarations)
-                }
-            }
+        let elem_frame = SvgElemFrame {
+            tag_lower: tag_lower.clone()
+            id_val: id_val.clone()
+            class_val: class_val.clone()
         }
-        let matched_css = std.text.from_utf8_lossy(matched_buf.view_of())
+        let matched_css = collect_matching_svg_css(rule_set, stack.view_of(), elem_frame)
 
         let merged_style = if !matched_css.is_empty() && !existing_style.is_empty() {
             "$matched_css;$existing_style"
@@ -497,35 +932,33 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             existing_style
         }
 
-        // Emit rewritten opening tag
+        // Emit sanitized & rewritten opening tag
         out.push_byte('<')
         out.push_str(tag_name)
         let wrote_style = false
         for a in attrs {
-            let al = std.text.ascii_lower_str(a.name)
-            if al == "style" {
+            if a.name_lower == "style" {
                 if !merged_style.is_empty() {
                     out.push_str(" style=\"")
-                    out.push_str(escape_html_attr(merged_style))
+                    push_escaped_html_attr(mut out, merged_style)
                     out.push_byte('"')
                     wrote_style = true
                 }
                 continue
             }
-            let val = if is_numeric_svg_attr(al) {
-                normalize_leading_dot(a.value)
-            } else {
-                a.value.clone()
-            }
             out.push_byte(' ')
             out.push_str(a.name)
             out.push_str("=\"")
-            out.push_str(escape_html_attr(val))
+            if is_numeric_svg_attr(a.name_lower) {
+                push_escaped_html_attr(mut out, normalize_leading_dot(a.value))
+            } else {
+                push_escaped_html_attr(mut out, a.value)
+            }
             out.push_byte('"')
         }
         if !wrote_style && !merged_style.is_empty() {
             out.push_str(" style=\"")
-            out.push_str(escape_html_attr(merged_style))
+            push_escaped_html_attr(mut out, merged_style)
             out.push_byte('"')
         }
         if tag_lower == "svg" && !has_viewbox {
@@ -539,8 +972,11 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             out.push_str("/>")
         } else {
             out.push_byte('>')
+            if stack.len() < 128 {
+                stack.push(SvgElemFrame { tag_lower, id_val, class_val })
+            }
         }
     }
 
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }

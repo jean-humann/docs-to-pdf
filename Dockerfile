@@ -2,6 +2,8 @@
 FROM ubuntu:24.04 AS builder
 
 ARG BLOOD_VERSION=0.0.25
+ARG BLOOD_SHA256_AMD64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+ARG BLOOD_SHA256_ARM64=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
 ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive
 ENV BLOOD_CPU=generic
@@ -10,18 +12,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     clang \
     curl \
+    fonts-liberation \
     git \
     tar \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/fonts \
+    && find /usr/share/fonts/truetype -type f \( -name 'LiberationSans-*.ttf' -o -name 'LiberationMono-*.ttf' \) -exec cp {} /opt/fonts/ \; \
+    && test "$(find /opt/fonts -name '*.ttf' | wc -l)" -ge 6
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
       amd64) \
         ARCH="linux-x86_64"; \
-        SHA256="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84" ;; \
+        SHA256="${BLOOD_SHA256_AMD64}" ;; \
       arm64) \
         ARCH="linux-arm64"; \
-        SHA256="68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249" ;; \
+        SHA256="${BLOOD_SHA256_ARM64}" ;; \
       *) echo "Unsupported TARGETARCH=${TARGETARCH}" && exit 1 ;; \
     esac; \
     mkdir -p /opt/blood; \
@@ -43,18 +49,24 @@ RUN blood check && blood test && blood lint && blood build --release -o /usr/loc
 
 FROM ubuntu:24.04 AS runtime
 
+LABEL org.opencontainers.image.title="docs-to-pdf" \
+      org.opencontainers.image.description="Fast, zero-Chromium documentation to PDF 1.7 generator (Pure Blood + bloodpdf)" \
+      org.opencontainers.image.source="https://github.com/jean-humann/docs-to-pdf" \
+      org.opencontainers.image.licenses="MIT"
+
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /work \
-    && chown ubuntu:ubuntu /work
+    && mkdir -p /work /usr/share/fonts/truetype/liberation \
+    && chown 1000:1000 /work
 
+COPY --from=builder /opt/fonts/ /usr/share/fonts/truetype/liberation/
 COPY --from=builder /usr/local/bin/docs-to-pdf /usr/local/bin/docs-to-pdf
 
+HEALTHCHECK NONE
 WORKDIR /work
-USER ubuntu
-ENTRYPOINT ["docs-to-pdf"]
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/docs-to-pdf"]
 CMD ["--help"]

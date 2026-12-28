@@ -3,8 +3,13 @@ namespace docs_to_pdf
 // ============================================================================
 // Documentation Site Crawler & Concurrent Asset Hydrator
 // Supports live HTTP(S) crawling (with parallel seed prefetch + single-wave
-// asset hydration) and zero-server --docsDir filesystem crawling.
+// asset hydration) and zero-server --docsDir filesystem crawling (O(1) DOM RAM).
 // ============================================================================
+
+priv const MAX_WAVE2_IMAGES: u64 = 2_000
+priv const MAX_WAVE2_CSS: u64 = 64
+priv const MAX_WAVE2_IFRAMES: u64 = 128
+priv const MAX_INLINED_ASSET_BYTES: u64 = 256 * 1024 * 1024
 
 pub struct CrawledPage {
     pub url: str
@@ -22,32 +27,80 @@ pub struct CrawlResult {
     pub warnings: Vec<str>
 }
 
-/// Checks whether a crawled page should be kept given exclusion & scope filters.
-pub fn is_page_kept(
-    page_url: str,
-    raw_url: str,
-    seed_path_prefix: str,
+priv fn canonical_visit_key(url: str) -> str {
+    let clean = strip_fragment(url)
+    let parsed = try {
+        std.url.parse(clean)?
+    } catch {
+        std.Malformed { .. } => return clean
+    }
+    let origin = parsed.origin()
+    let path = canonicalize_path(parsed.path)
+    if parsed.query is .Some(q) && !q.is_empty() {
+        return "$origin$path?$q"
+    }
+    "$origin$path"
+}
+
+pub struct PageScope {
+    pub page_url: str
+    pub raw_url: str
+    pub seed_url: str
+    pub seed_path_prefix: str
+}
+
+/// Checks whether a crawled page should be kept given exclusion & scope filters
+/// (enforcing origin parity on `--restrictPaths` when `seed_url` is provided).
+pub fn is_page_kept_for_seed(
+    scope: PageScope,
     tree: bloodpdf.DomTree,
     cfg: Config,
 ) -> bool {
-    let canon_page = canonicalize_path(url_pathname(page_url))
+    let page_url = scope.page_url
+    let raw_url = scope.raw_url
+    let seed_url = scope.seed_url
+    let seed_path_prefix = scope.seed_path_prefix
+    let pathname = url_pathname(page_url)
+    let canon_page = canonicalize_path(pathname)
     let canon_raw = canonicalize_path(url_pathname(raw_url))
+    let page_origin = url_origin(page_url)
+    let raw_origin = url_origin(raw_url)
+
     for ex in cfg.exclude_urls {
         let ex_clean = strip_fragment(ex)
         if ex == page_url || ex_clean == page_url || ex == raw_url || ex_clean == raw_url {
             return false
         }
+        if is_http_url(ex_clean) {
+            let ex_origin = url_origin(ex_clean)
+            let ex_canon = canonicalize_path(url_pathname(ex_clean))
+            if (ex_origin == page_origin && ex_canon == canon_page)
+                || (ex_origin == raw_origin && ex_canon == canon_raw)
+            {
+                return false
+            }
+        } else if ex_clean.starts_with("/") {
+            let ex_canon = canonicalize_path(ex_clean)
+            if ex_canon == canon_page || ex_canon == canon_raw {
+                return false
+            }
+        }
     }
     if !cfg.filter_keyword.is_empty() && !match_filter_keyword(tree, cfg.filter_keyword) {
         return false
     }
-    let pathname = url_pathname(page_url)
     for ex_path in cfg.exclude_paths {
         if !ex_path.is_empty() && (pathname.contains(ex_path) || canon_page.contains(ex_path)) {
             return false
         }
     }
     if cfg.restrict_paths && !seed_path_prefix.is_empty() {
+        if !seed_url.is_empty() {
+            let seed_origin = url_origin(seed_url)
+            if !seed_origin.is_empty() && page_origin != seed_origin {
+                return false
+            }
+        }
         let canon_seed = canonicalize_path(seed_path_prefix)
         if canon_seed != "/" {
             let exact = canon_page == canon_seed || canon_raw == canon_seed
@@ -69,10 +122,10 @@ priv struct RawCrawledEntry {
 
 /// Crawls documentation pages starting from `cfg.initial_doc_urls` over HTTP/HTTPS:
 /// - Prefetches all unique seed URLs concurrently in a single wave.
-/// - Follows `cfg.pagination_selector` with cycle detection.
-/// - Keeps parsed `DomTree`s in memory (zero redundant HTML reparsing).
-/// - Hydrates all images, optional site CSS, optional same-origin iframes, and
-///   optional remote cover image concurrently in one unified parallel batch.
+/// - Follows same-origin `cfg.pagination_selector` with canonicalized cycle detection & graceful 404 recovery.
+/// - Pre-compiles `exclude_selectors` once and fuses image+iframe discovery in one DFS pass.
+/// - Hydrates all images, optional site CSS, optional same-origin iframes, and optional cover image
+///   concurrently in one unified parallel batch (with safety caps), then frees raw HTTP bodies before serialization.
 pub fn crawl_http(cfg: Config) -> CrawlResult
     needs { http.Client, std.sys.Fs, std.sys.Stdio }
     fails { DtpError }
@@ -85,9 +138,11 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
             allowed_auth_origins.insert(orig)
         }
     }
+    let compiled_excludes = compile_selectors(cfg.exclude_selectors.view_of())
     let visited = Set.new<str>()
     let raw_entries: Vec<RawCrawledEntry> = []
     let all_image_urls: Vec<str> = []
+    let img_url_to_batch_idx = Map.new<str, u64>()
     let seen_images = Set.new<str>()
     let all_css_urls: Vec<str> = []
     let seen_css = Set.new<str>()
@@ -101,70 +156,135 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     let seen_seeds = Set.new<str>()
     for seed in cfg.initial_doc_urls {
         let clean = strip_fragment(seed)
-        if !seen_seeds.contains(clean) && unique_seeds.len() < cfg.max_pages {
-            seen_seeds.insert(clean.clone())
+        let key = canonical_visit_key(clean)
+        if !seen_seeds.contains(key) && unique_seeds.len() < cfg.max_pages {
+            seen_seeds.insert(key)
             unique_seeds.push(clean)
         }
     }
-    let prefetched_seeds = Map.new<str, Result<FetchedAsset, DtpError>>()
+    let seed_slots: Vec<Option<Result<FetchedAsset, DtpError>>> = []
+    let seed_idx_map = Map.new<str, u64>()
     if unique_seeds.len() > 1 {
         let batch_res = fetch_http_batch_results(unique_seeds.view_of(), cfg.timeout_ms, auth_header, allowed_auth_origins, 16)
-        for i in 0..batch_res.len() {
-            prefetched_seeds.insert(unique_seeds[i].clone(), batch_res[i].clone())
+        let idx = 0u64
+        for r in batch_res {
+            seed_idx_map.insert(unique_seeds[idx].clone(), idx)
+            seed_slots.push(.Some(r.clone()))
+            idx += 1
         }
     }
 
+    let hit_max_pages = false
     for seed in cfg.initial_doc_urls {
+        if hit_max_pages {
+            break
+        }
         let seed_path = url_pathname(seed)
+        let is_seed_step = true
         let current: Option<str> = .Some(strip_fragment(seed))
 
         while current is .Some(url) {
             if pages_visited >= cfg.max_pages {
                 warnings.push("reached --maxPages limit (${cfg.max_pages}); stopping crawl")
+                hit_max_pages = true
                 break
             }
-            if visited.contains(url) {
+            let visit_key = canonical_visit_key(url)
+            if visited.contains(visit_key) {
                 if cfg.debug {
-                    std.sys.Stdio.eprintln("  skip visited: $url")
+                    std.sys.Stdio.eprintln("  skip visited: ${redact_url(url)}")
                 }
                 break
             }
-            visited.insert(url.clone())
+            visited.insert(visit_key)
             pages_visited += 1
 
             if cfg.debug {
-                std.sys.Stdio.eprintln("  crawl [$pages_visited]: $url")
+                std.sys.Stdio.eprintln("  crawl [$pages_visited]: ${redact_url(url)}")
             }
 
-            let fetched = if prefetched_seeds.lookup(url) is .Some(pre_res) {
-                match pre_res {
-                    .Ok(asset) => asset
-                    .Err(err) => fail err
+            let fetched_res: Result<FetchedAsset, DtpError> = if seed_idx_map.lookup(url) is .Some(sidx) {
+                if sidx < seed_slots.len() {
+                    let slot = seed_slots[sidx].clone()
+                    seed_slots[sidx] = .None
+                    match slot {
+                        .Some(r) => r
+                        .None => try {
+                            .Ok(fetch_http(url, cfg.timeout_ms, auth_header, allowed_auth_origins)?)
+                        } catch {
+                            err => .Err(err)
+                        }
+                    }
+                } else {
+                    try {
+                        .Ok(fetch_http(url, cfg.timeout_ms, auth_header, allowed_auth_origins)?)
+                    } catch {
+                        err => .Err(err)
+                    }
                 }
             } else {
-                fetch_http(url, cfg.timeout_ms, auth_header, allowed_auth_origins)?
+                try {
+                    .Ok(fetch_http(url, cfg.timeout_ms, auth_header, allowed_auth_origins)?)
+                } catch {
+                    err => .Err(err)
+                }
             }
+
+            let fetched = match fetched_res {
+                .Ok(a) => a
+                .Err(err) => {
+                    // Fail hard only on an initial seed when no pages have been crawled yet;
+                    // warn and stop the chain gracefully on a broken mid-chain pagination link.
+                    if is_seed_step && raw_entries.is_empty() {
+                        fail err
+                    }
+                    warnings.push("stopping chain after fetch failure: ${DtpError.describe(err)}")
+                    break
+                }
+            }
+            is_seed_step = false
+
             let effective_url = strip_fragment(fetched.url)
-            visited.insert(effective_url.clone())
+            visited.insert(canonical_visit_key(effective_url))
             let html_text = std.text.from_utf8_lossy(fetched.body.view_of())
             let tree = bloodpdf.parse_html(html_text)
 
-            // Discover next page before filtering (same semantics as docs-to-pdf v1)
-            let next_opt = find_next_url(tree, cfg.pagination_selector, effective_url)
+            // Discover next page before filtering, enforcing same-origin & fetchable URLs
+            let raw_next = find_next_url(tree, cfg.pagination_selector, effective_url)
+            let next_opt: Option<str> = match raw_next {
+                .Some(nu) => {
+                    if is_fetchable_url(nu) && is_same_origin(nu, effective_url) {
+                        .Some(nu)
+                    } else {
+                        warnings.push("ignored cross-origin or non-HTTP pagination link: ${redact_url(nu)}")
+                        .None
+                    }
+                }
+                .None => .None
+            }
 
-            if is_page_kept(effective_url, url, seed_path, tree, cfg) {
+            if is_page_kept_for_seed(
+                PageScope {
+                    page_url: effective_url.clone()
+                    raw_url: url.clone()
+                    seed_url: seed.clone()
+                    seed_path_prefix: seed_path.clone()
+                },
+                tree,
+                cfg,
+            ) {
                 let title = extract_page_title(tree)
                 let content_root = match query_first(tree, tree.root, cfg.content_selector) {
                     .Some(id) => id
                     .None => {
-                        warnings.push("contentSelector '${cfg.content_selector}' did not match on '$effective_url'; falling back to <body>")
+                        warnings.push("contentSelector '${cfg.content_selector}' did not match on '${redact_url(effective_url)}'; falling back to <body>")
                         bloodpdf.dom_find_body(tree)
                     }
                 }
 
-                let imgs = collect_image_urls(tree, content_root, cfg.exclude_selectors.view_of(), effective_url)
-                for img_u in imgs {
-                    if is_fetchable_url(img_u) && !seen_images.contains(img_u) {
+                let assets = collect_page_assets(tree, content_root, compiled_excludes, effective_url, cfg.extract_iframes)
+                for img_u in assets.image_urls {
+                    if is_fetchable_url(img_u) && !seen_images.contains(img_u) && all_image_urls.len() < MAX_WAVE2_IMAGES {
                         seen_images.insert(img_u.clone())
                         all_image_urls.push(img_u.clone())
                     }
@@ -173,7 +293,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                 if cfg.include_site_css {
                     let css_urls = extract_stylesheet_urls(tree, effective_url)
                     for cu in css_urls {
-                        if is_fetchable_url(cu) && !seen_css.contains(cu) {
+                        if is_fetchable_url(cu) && !seen_css.contains(cu) && all_css_urls.len() < MAX_WAVE2_CSS {
                             seen_css.insert(cu.clone())
                             all_css_urls.push(cu.clone())
                         }
@@ -181,9 +301,8 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                 }
 
                 if cfg.extract_iframes {
-                    let iframes = collect_iframe_urls(tree, content_root, cfg.exclude_selectors.view_of(), effective_url)
-                    for iu in iframes {
-                        if !seen_iframes.contains(iu) {
+                    for iu in assets.iframe_urls {
+                        if !seen_iframes.contains(iu) && all_iframe_urls.len() < MAX_WAVE2_IFRAMES {
                             seen_iframes.insert(iu.clone())
                             all_iframe_urls.push(iu.clone())
                         }
@@ -202,10 +321,14 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
         }
     }
 
+    // Release Wave 1 prefetched seed buffers before Wave 2
+    seed_slots.clear()
+
     // Wave 2: Unified concurrent batch fetch for images, site CSS, same-origin iframes & remote cover image
     let batch_urls: Vec<str> = []
     let img_start = 0u64
     for u in all_image_urls {
+        img_url_to_batch_idx.insert(u.clone(), batch_urls.len())
         batch_urls.push(u.clone())
     }
     let img_end = batch_urls.len()
@@ -223,12 +346,19 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     let iframe_end = batch_urls.len()
 
     let cover_idx: Option<u64> = if !cfg.cover_image.is_empty()
-        && !cfg.cover_image.starts_with("data:")
+        && !matches_ascii_at(cfg.cover_image, 0, "data:")
         && is_http_url(cfg.cover_image)
     {
-        let idx = batch_urls.len()
-        batch_urls.push(cfg.cover_image.clone())
-        .Some(idx)
+        // Reuse existing image batch slot if cover image was already queued from a page
+        if img_url_to_batch_idx.lookup(cfg.cover_image) is .Some(existing_idx) {
+            .Some(existing_idx)
+        } else if is_fetchable_url(cfg.cover_image) {
+            let idx = batch_urls.len()
+            batch_urls.push(cfg.cover_image.clone())
+            .Some(idx)
+        } else {
+            .None
+        }
     } else {
         .None
     }
@@ -241,16 +371,30 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
 
     let inlined_assets = Map.new<str, str>()
     let assets_inlined = 0u64
+    let cumulative_asset_bytes = 0u64
     for i in img_start..img_end {
         if fetched_batch[i] is .Some(asset) {
+            if cumulative_asset_bytes >= MAX_INLINED_ASSET_BYTES {
+                warnings.push("reached cumulative inlined asset byte cap (256 MB); skipping remaining images")
+                break
+            }
             if encode_image_payload(asset.body.view_of(), asset.content_type, batch_urls[i]) is .Some(payload) {
+                cumulative_asset_bytes += payload.len()
                 inlined_assets.insert(batch_urls[i].clone(), payload)
                 assets_inlined += 1
+            } else {
+                warnings.push("image format unsupported (expected PNG/JPEG/SVG): ${redact_url(batch_urls[i])}")
             }
         }
     }
 
-    let site_css_buf = std.bytes.Bytes.new()
+    let site_css_est = 0u64
+    for i in css_start..css_end {
+        if fetched_batch[i] is .Some(asset) {
+            site_css_est += asset.body.len() + 1
+        }
+    }
+    let site_css_buf = std.bytes.Bytes.with_capacity(site_css_est)
     for i in css_start..css_end {
         if fetched_batch[i] is .Some(asset) {
             site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
@@ -261,25 +405,35 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     let inlined_iframes = Map.new<str, str>()
     for i in iframe_start..iframe_end {
         if fetched_batch[i] is .Some(asset) {
-            inlined_iframes.insert(batch_urls[i].clone(), std.text.from_utf8_lossy(asset.body.view_of()))
+            // Verify post-redirect origin is still same-origin as the requested iframe URL
+            if is_same_origin(batch_urls[i], asset.url) {
+                inlined_iframes.insert(batch_urls[i].clone(), std.text.from_utf8_lossy(asset.body.view_of()))
+            } else {
+                warnings.push("skipped cross-origin iframe redirect: ${redact_url(batch_urls[i])}")
+            }
         }
     }
 
     let cover_image_html = if cover_idx is .Some(ci) {
-        if fetched_batch[ci] is .Some(asset) {
+        if inlined_assets.lookup(cfg.cover_image) is .Some(cached_payload) {
+            render_cover_image_tag(cached_payload)
+        } else if fetched_batch[ci] is .Some(asset) {
             if encode_image_payload(asset.body.view_of(), asset.content_type, cfg.cover_image) is .Some(payload) {
                 render_cover_image_tag(payload)
             } else {
-                warnings.push("cover image format unsupported: ${cfg.cover_image}")
+                warnings.push("cover image format unsupported: ${redact_url(cfg.cover_image)}")
                 ""
             }
         } else {
-            warnings.push("cover image skipped: fetch failed for '${cfg.cover_image}'")
+            warnings.push("cover image skipped: fetch failed for '${redact_url(cfg.cover_image)}'")
             ""
         }
     } else {
-        load_cover_image_local(cfg, mut warnings)
+        load_cover_image_local(cfg, inlined_assets, mut warnings)
     }
+
+    // Free raw HTTP response bodies before DOM serialization
+    fetched_batch.clear()
 
     // Serialize extracted DOM subtrees directly from cached DomTrees (zero HTML reparse!)
     let pages: Vec<CrawledPage> = []
@@ -290,10 +444,10 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
             page_url: entry.url.clone()
             link_base_url: cfg.base_url.clone()
         }
-        let serialized = serialize_subtree(
+        let serialized = serialize_subtree_compiled(
             entry.tree,
             entry.content_root,
-            cfg.exclude_selectors.view_of(),
+            compiled_excludes,
             ser_opts,
             inlined_assets,
             inlined_iframes,
@@ -308,7 +462,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     let kept_count = pages.len()
     CrawlResult {
         pages: move pages
-        site_css: std.text.from_utf8_lossy(site_css_buf.view_of())
+        site_css: std.bytes.Bytes.into_str_lossy(move site_css_buf)
         cover_image_html
         pages_visited
         pages_kept: kept_count
@@ -317,159 +471,221 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     }
 }
 
-/// Crawls a local static build directory directly via `std.sys.Fs` (ZERO HTTP server, single parse per page!).
+/// Extracts the normalized path prefix from `--baseUrl` (e.g. `https://u.github.io/my-repo/` -> `/my-repo`).
+priv fn extract_base_path(base_url: str) -> str {
+    if base_url.is_empty() {
+        return ""
+    }
+    if is_http_url(base_url) {
+        return url_pathname(base_url)
+    }
+    base_url.clone()
+}
+
+/// Crawls a local static build directory directly via `std.sys.Fs` (ZERO HTTP server,
+/// O(1) DOM memory by stream-serializing each page immediately, negative-cached assets).
 pub fn crawl_local_dir(cfg: Config) -> CrawlResult
     needs { std.sys.Fs, std.sys.Stdio }
     fails { DtpError }
 {
     let synthetic_origin = "http://docs.local"
-    let seed_url = discover_local_seed_url(cfg.docs_dir, cfg.base_url, synthetic_origin)
-    let seed_path = url_pathname(seed_url)
+    let base_path = extract_base_path(cfg.base_url)
+    let seed_urls: Vec<str> = []
+    if !cfg.initial_doc_urls.is_empty() {
+        for rel_seed in cfg.initial_doc_urls {
+            let trimmed = rel_seed.trim()
+            if trimmed.starts_with("/") {
+                seed_urls.push("$synthetic_origin$trimmed")
+            } else {
+                seed_urls.push("$synthetic_origin/$trimmed")
+            }
+        }
+    } else {
+        seed_urls.push(discover_local_seed_url(cfg.docs_dir, cfg.base_url, synthetic_origin))
+    }
 
+    let compiled_excludes = compile_selectors(cfg.exclude_selectors.view_of())
     let visited = Set.new<str>()
-    let raw_entries: Vec<RawCrawledEntry> = []
+    let pages: Vec<CrawledPage> = []
     let inlined_assets = Map.new<str, str>()
+    let seen_images = Set.new<str>()
     let inlined_iframes = Map.new<str, str>()
+    let seen_iframes = Set.new<str>()
     let seen_css = Set.new<str>()
     let site_css_buf = std.bytes.Bytes.new()
     let warnings: Vec<str> = []
     let pages_visited = 0u64
     let assets_inlined = 0u64
-    let current: Option<str> = .Some(seed_url)
+    let cumulative_asset_bytes = 0u64
 
-    while current is .Some(url) {
-        if pages_visited >= cfg.max_pages {
-            warnings.push("reached --maxPages limit (${cfg.max_pages}); stopping crawl")
+    let hit_max_pages = false
+    for seed_url in seed_urls {
+        if hit_max_pages {
             break
         }
-        if visited.contains(url) {
-            break
-        }
-        visited.insert(url.clone())
-        pages_visited += 1
+        let seed_path = url_pathname(seed_url)
+        let is_seed_step = true
+        let current: Option<str> = .Some(strip_fragment(seed_url))
 
-        if cfg.debug {
-            std.sys.Stdio.eprintln("  local crawl [$pages_visited]: $url")
-        }
+        while current is .Some(url) {
+            if pages_visited >= cfg.max_pages {
+                warnings.push("reached --maxPages limit (${cfg.max_pages}); stopping crawl")
+                hit_max_pages = true
+                break
+            }
+            let visit_key = canonical_visit_key(url)
+            if visited.contains(visit_key) {
+                break
+            }
+            visited.insert(visit_key)
+            pages_visited += 1
 
-        let fetched = read_local_doc(cfg.docs_dir, url)?
-        let html_text = std.text.from_utf8_lossy(fetched.body.view_of())
-        let tree = bloodpdf.parse_html(html_text)
-        let raw_next = find_next_url(tree, cfg.pagination_selector, url)
-        let next_opt: Option<str> = match raw_next {
-            .Some(nu) => if is_same_origin(nu, synthetic_origin) { .Some(nu) } else { .None }
-            .None => .None
-        }
-
-        if is_page_kept(url, url, seed_path, tree, cfg) {
-            let title = extract_page_title(tree)
-            let content_root = match query_first(tree, tree.root, cfg.content_selector) {
-                .Some(id) => id
-                .None => {
-                    warnings.push("contentSelector '${cfg.content_selector}' did not match on '$url'; falling back to <body>")
-                    bloodpdf.dom_find_body(tree)
-                }
+            if cfg.debug {
+                std.sys.Stdio.eprintln("  local crawl [$pages_visited]: $url")
             }
 
-            let imgs = collect_image_urls(tree, content_root, cfg.exclude_selectors.view_of(), url)
-            for img_u in imgs {
-                if !inlined_assets.contains(img_u) && is_same_origin(img_u, synthetic_origin) {
-                    let asset_opt: Option<FetchedAsset> = try {
-                        .Some(read_local_doc(cfg.docs_dir, img_u)?)
-                    } catch {
-                        err => {
-                            warnings.push("local asset skipped: ${DtpError.describe(err)}")
-                            .None
-                        }
+            let fetched_res: Result<FetchedAsset, DtpError> = try {
+                .Ok(read_local_doc_with_base(cfg.docs_dir, url, base_path)?)
+            } catch {
+                err => .Err(err)
+            }
+            let fetched = match fetched_res {
+                .Ok(a) => a
+                .Err(err) => {
+                    if is_seed_step && pages.is_empty() {
+                        fail err
                     }
-                    if asset_opt is .Some(asset) {
-                        if encode_image_payload(asset.body.view_of(), asset.content_type, img_u) is .Some(payload) {
-                            inlined_assets.insert(img_u.clone(), payload)
-                            assets_inlined += 1
-                        }
-                    }
+                    warnings.push("stopping local chain after missing page: ${DtpError.describe(err)}")
+                    break
                 }
             }
+            is_seed_step = false
 
-            if cfg.include_site_css {
-                for cu in extract_stylesheet_urls(tree, url) {
-                    if is_same_origin(cu, synthetic_origin) && !seen_css.contains(cu) {
-                        seen_css.insert(cu.clone())
-                        let css_opt: Option<FetchedAsset> = try {
-                            .Some(read_local_doc(cfg.docs_dir, cu)?)
+            let html_text = std.text.from_utf8_lossy(fetched.body.view_of())
+            let tree = bloodpdf.parse_html(html_text)
+            let raw_next = find_next_url(tree, cfg.pagination_selector, url)
+            let next_opt: Option<str> = match raw_next {
+                .Some(nu) => if is_same_origin(nu, synthetic_origin) { .Some(nu) } else { .None }
+                .None => .None
+            }
+
+            if is_page_kept_for_seed(
+                PageScope {
+                    page_url: url.clone()
+                    raw_url: url.clone()
+                    seed_url: seed_url.clone()
+                    seed_path_prefix: seed_path.clone()
+                },
+                tree,
+                cfg,
+            ) {
+                let title = extract_page_title(tree)
+                let content_root = match query_first(tree, tree.root, cfg.content_selector) {
+                    .Some(id) => id
+                    .None => {
+                        warnings.push("contentSelector '${cfg.content_selector}' did not match on '$url'; falling back to <body>")
+                        bloodpdf.dom_find_body(tree)
+                    }
+                }
+
+                let assets = collect_page_assets(tree, content_root, compiled_excludes, url, cfg.extract_iframes)
+                for img_u in assets.image_urls {
+                    if !seen_images.contains(img_u) && is_same_origin(img_u, synthetic_origin) {
+                        seen_images.insert(img_u.clone())
+                        if cumulative_asset_bytes >= MAX_INLINED_ASSET_BYTES {
+                            continue
+                        }
+                        let asset_opt: Option<FetchedAsset> = try {
+                            .Some(read_local_doc_with_base(cfg.docs_dir, img_u, base_path)?)
                         } catch {
                             err => {
-                                let _ = DtpError.describe(err)
+                                warnings.push("local asset skipped: ${DtpError.describe(err)}")
                                 .None
                             }
                         }
-                        if css_opt is .Some(asset) {
-                            site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
-                            site_css_buf.push_byte('\n')
-                        }
-                    }
-                }
-            }
-
-            if cfg.extract_iframes {
-                for iu in collect_iframe_urls(tree, content_root, cfg.exclude_selectors.view_of(), url) {
-                    if !inlined_iframes.contains(iu) && is_same_origin(iu, synthetic_origin) {
-                        let iframe_opt: Option<FetchedAsset> = try {
-                            .Some(read_local_doc(cfg.docs_dir, iu)?)
-                        } catch {
-                            err => {
-                                warnings.push("local iframe skipped: ${DtpError.describe(err)}")
-                                .None
+                        if asset_opt is .Some(asset) {
+                            if encode_image_payload(asset.body.view_of(), asset.content_type, img_u) is .Some(payload) {
+                                cumulative_asset_bytes += payload.len()
+                                inlined_assets.insert(img_u.clone(), payload)
+                                assets_inlined += 1
+                            } else {
+                                warnings.push("local image format unsupported (expected PNG/JPEG/SVG): $img_u")
                             }
                         }
-                        if iframe_opt is .Some(asset) {
-                            inlined_iframes.insert(iu.clone(), std.text.from_utf8_lossy(asset.body.view_of()))
+                    }
+                }
+
+                if cfg.include_site_css {
+                    for cu in extract_stylesheet_urls(tree, url) {
+                        if is_same_origin(cu, synthetic_origin) && !seen_css.contains(cu) && seen_css.len() < MAX_WAVE2_CSS {
+                            seen_css.insert(cu.clone())
+                            let css_opt: Option<FetchedAsset> = try {
+                                .Some(read_local_doc_with_base(cfg.docs_dir, cu, base_path)?)
+                            } catch {
+                                err => {
+                                    let _ = DtpError.describe(err)
+                                    .None
+                                }
+                            }
+                            if css_opt is .Some(asset) {
+                                site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
+                                site_css_buf.push_byte('\n')
+                            }
                         }
                     }
                 }
+
+                if cfg.extract_iframes {
+                    for iu in assets.iframe_urls {
+                        if !seen_iframes.contains(iu) && is_same_origin(iu, synthetic_origin) && seen_iframes.len() < MAX_WAVE2_IFRAMES {
+                            seen_iframes.insert(iu.clone())
+                            let iframe_opt: Option<FetchedAsset> = try {
+                                .Some(read_local_doc_with_base(cfg.docs_dir, iu, base_path)?)
+                            } catch {
+                                err => {
+                                    warnings.push("local iframe skipped: ${DtpError.describe(err)}")
+                                    .None
+                                }
+                            }
+                            if iframe_opt is .Some(asset) {
+                                inlined_iframes.insert(iu.clone(), std.text.from_utf8_lossy(asset.body.view_of()))
+                            }
+                        }
+                    }
+                }
+
+                // Stream-serialize immediately and drop DomTree right away (O(1) DOM RAM!)
+                let ser_opts = SerializeOptions {
+                    open_details: cfg.open_detail
+                    extract_iframes: cfg.extract_iframes
+                    page_url: url.clone()
+                    link_base_url: cfg.base_url.clone()
+                }
+                let serialized = serialize_subtree_compiled(
+                    tree,
+                    content_root,
+                    compiled_excludes,
+                    ser_opts,
+                    inlined_assets,
+                    inlined_iframes,
+                )
+                pages.push(CrawledPage {
+                    url: url.clone()
+                    title
+                    content_html: serialized
+                })
             }
 
-            raw_entries.push(RawCrawledEntry {
-                url: url.clone()
-                title
-                tree: move tree
-                content_root
-            })
+            current = next_opt
         }
-
-        current = next_opt
     }
 
-    let cover_image_html = load_cover_image_local(cfg, mut warnings)
-
-    // Serialize directly from cached DomTrees (zero HTML reparse!)
-    let pages: Vec<CrawledPage> = []
-    for entry in raw_entries {
-        let ser_opts = SerializeOptions {
-            open_details: cfg.open_detail
-            extract_iframes: cfg.extract_iframes
-            page_url: entry.url.clone()
-            link_base_url: cfg.base_url.clone()
-        }
-        let serialized = serialize_subtree(
-            entry.tree,
-            entry.content_root,
-            cfg.exclude_selectors.view_of(),
-            ser_opts,
-            inlined_assets,
-            inlined_iframes,
-        )
-        pages.push(CrawledPage {
-            url: entry.url.clone()
-            title: entry.title.clone()
-            content_html: serialized
-        })
-    }
+    let cover_image_html = load_cover_image_local(cfg, inlined_assets, mut warnings)
 
     let kept_count = pages.len()
     CrawlResult {
         pages: move pages
-        site_css: std.text.from_utf8_lossy(site_css_buf.view_of())
+        site_css: std.bytes.Bytes.into_str_lossy(move site_css_buf)
         cover_image_html
         pages_visited
         pages_kept: kept_count
@@ -483,7 +699,7 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
 priv fn discover_local_seed_url(docs_dir: str, base_url: str, origin: str) -> str needs { std.sys.Fs } {
     let candidates: Vec<(str, str)> = []
     if !base_url.is_empty() {
-        let bp = if is_http_url(base_url) { url_pathname(base_url) } else { base_url.clone() }
+        let bp = extract_base_path(base_url)
         if sanitize_local_rel_path(bp) is .Ok(rel_bp) {
             if !rel_bp.is_empty() {
                 candidates.push(("$rel_bp/index.html", "$origin/$rel_bp"))
@@ -515,13 +731,12 @@ priv fn render_cover_image_tag(payload: str) -> str {
     "<div class=\"dtp-cover-logo\"><img src=\"$escaped\" alt=\"Cover\" /></div>"
 }
 
-priv fn load_cover_image_local(cfg: Config, mut warnings: Vec<str>) -> str needs { std.sys.Fs } {
+priv fn load_cover_image_local(cfg: Config, inlined_assets: Map<str, str>, mut warnings: Vec<str>) -> str needs { std.sys.Fs } {
     if cfg.cover_image.is_empty() {
         return ""
     }
-    if cfg.cover_image.starts_with("data:") {
-        let lower_data = std.text.ascii_lower_str(cfg.cover_image)
-        if lower_data.starts_with("data:image/svg+xml;base64,") {
+    if matches_ascii_at(cfg.cover_image, 0, "data:") {
+        if matches_ascii_at(cfg.cover_image, 0, "data:image/svg+xml;base64,") {
             let b64 = cfg.cover_image[26..cfg.cover_image.len()]
             let b64_bytes = std.bytes.of_str(b64)
             let decoded_opt: Option<Vec<u8>> = try {
@@ -534,23 +749,55 @@ priv fn load_cover_image_local(cfg: Config, mut warnings: Vec<str>) -> str needs
                     return render_cover_image_tag(preprocess_svg_markup(svg))
                 }
             }
+        } else if matches_ascii_at(cfg.cover_image, 0, "data:image/svg+xml") {
+            let comma_opt: Option<u64> = try { .Some(cfg.cover_image.find(",")?) } catch { NotFound => .None }
+            if comma_opt is .Some(cpos) {
+                let raw_svg = percent_decode_path(cfg.cover_image[(cpos + 1)..cfg.cover_image.len()])
+                if extract_svg_element(raw_svg) is .Some(svg) {
+                    return render_cover_image_tag(preprocess_svg_markup(svg))
+                }
+            }
         }
         return render_cover_image_tag(cfg.cover_image)
     }
 
-    let candidates: Vec<str> = []
+    // Reuse cached inlined local asset if already loaded during crawl
     if !cfg.docs_dir.is_empty() {
-        if sanitize_local_rel_path(cfg.cover_image) is .Ok(rel) {
-            if !rel.is_empty() {
-                candidates.push(std.path.join(cfg.docs_dir, rel))
-            }
+        let synthetic_key = if cfg.cover_image.starts_with("/") {
+            "http://docs.local${cfg.cover_image}"
+        } else {
+            "http://docs.local/${cfg.cover_image}"
+        }
+        if inlined_assets.lookup(synthetic_key) is .Some(cached_payload) {
+            return render_cover_image_tag(cached_payload)
         }
     }
-    candidates.push(cfg.cover_image.clone())
+
+    let candidates: Vec<str> = []
+    if !cfg.docs_dir.is_empty() {
+        match sanitize_local_rel_path(cfg.cover_image) {
+            .Ok(rel) => {
+                if !rel.is_empty() {
+                    candidates.push(std.path.join(cfg.docs_dir, rel))
+                }
+            }
+            .Err(_) => {
+                // Reject traversal / invalid paths instead of escaping --docsDir onto the host filesystem
+                warnings.push("cover image rejected (invalid or traversal path under --docsDir): ${cfg.cover_image}")
+                return ""
+            }
+        }
+        // Only fall back to host path if it doesn't contain traversal segments
+        if !cfg.cover_image.contains("..") {
+            candidates.push(cfg.cover_image.clone())
+        }
+    } else {
+        candidates.push(cfg.cover_image.clone())
+    }
 
     for path in candidates {
-        let raw_opt: Option<Vec<u8>> = try {
-            .Some(std.sys.Fs.read(path)?)
+        let raw_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(path, 32 * 1024 * 1024)?)
         } catch {
             std.sys.IoError { .. } => .None
         }
