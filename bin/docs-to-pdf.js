@@ -31,7 +31,7 @@ async function main() {
       process.off('SIGINT', forwardSignal);
       process.off('SIGTERM', forwardSignal);
       if (signal) {
-        const sigNum = (os.constants.signals && os.constants.signals[signal]) || 1;
+        const sigNum = os.constants.signals?.[signal] ?? 1;
         process.exitCode = 128 + sigNum;
       } else {
         process.exitCode = code ?? 1;
