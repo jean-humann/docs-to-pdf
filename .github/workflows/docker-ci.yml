@@ -45,7 +45,6 @@ jobs:
             -v "${{ github.workspace }}/out:/work" \
             docs-to-pdf:blood-test \
             --docsDir="/fixture" \
-            --initialDocURLs="https://example.local/docs/index.html" \
             --contentSelector="article" \
             --outputPDFFilename="/work/offline-smoke.pdf" \
             --json
