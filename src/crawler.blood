@@ -20,6 +20,8 @@ pub struct CrawledPage {
 pub struct CrawlResult {
     pub pages: Vec<CrawledPage>
     pub site_css: str
+    pub html_attrs: str
+    pub body_attrs: str
     pub cover_image_html: str
     pub pages_visited: u64
     pub pages_kept: u64
@@ -146,6 +148,12 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     let seen_images = Set.new<str>()
     let all_css_urls: Vec<str> = []
     let seen_css = Set.new<str>()
+    let inline_css_blocks: Vec<str> = []
+    let seen_inline_css = Set.new<str>()
+    let inline_css_bytes = 0u64
+    let theme_html_attrs = ""
+    let theme_body_attrs = ""
+    let captured_theme_attrs = false
     let all_iframe_urls: Vec<str> = []
     let seen_iframes = Set.new<str>()
     let warnings: Vec<str> = []
@@ -291,11 +299,27 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                 }
 
                 if cfg.include_site_css {
+                    if !captured_theme_attrs {
+                        let ta = extract_page_theme_attrs(tree)
+                        theme_html_attrs = ta.html_attrs
+                        theme_body_attrs = ta.body_attrs
+                        captured_theme_attrs = true
+                    }
                     let css_urls = extract_stylesheet_urls(tree, effective_url)
                     for cu in css_urls {
                         if is_fetchable_url(cu) && !seen_css.contains(cu) && all_css_urls.len() < MAX_WAVE2_CSS {
                             seen_css.insert(cu.clone())
                             all_css_urls.push(cu.clone())
+                        }
+                    }
+                    for raw_style in extract_inline_styles(tree) {
+                        if !seen_inline_css.contains(raw_style)
+                            && inline_css_blocks.len() < 128
+                            && inline_css_bytes + raw_style.len() <= 512 * 1024
+                        {
+                            seen_inline_css.insert(raw_style.clone())
+                            inline_css_bytes += raw_style.len() + 1
+                            inline_css_blocks.push(raw_style.clone())
                         }
                     }
                 }
@@ -388,7 +412,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
         }
     }
 
-    let site_css_est = 0u64
+    let site_css_est = inline_css_bytes
     for i in css_start..css_end {
         if fetched_batch[i] is .Some(asset) {
             site_css_est += asset.body.len() + 1
@@ -400,6 +424,10 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
             site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
             site_css_buf.push_byte('\n')
         }
+    }
+    for blk in inline_css_blocks {
+        site_css_buf.push_str(blk)
+        site_css_buf.push_byte('\n')
     }
 
     let inlined_iframes = Map.new<str, str>()
@@ -463,6 +491,8 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     CrawlResult {
         pages: move pages
         site_css: std.bytes.Bytes.into_str_lossy(move site_css_buf)
+        html_attrs: theme_html_attrs
+        body_attrs: theme_body_attrs
         cover_image_html
         pages_visited
         pages_kept: kept_count
@@ -512,6 +542,11 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
     let inlined_iframes = Map.new<str, str>()
     let seen_iframes = Set.new<str>()
     let seen_css = Set.new<str>()
+    let seen_inline_css = Set.new<str>()
+    let inline_css_bytes = 0u64
+    let theme_html_attrs = ""
+    let theme_body_attrs = ""
+    let captured_theme_attrs = false
     let site_css_buf = std.bytes.Bytes.new()
     let warnings: Vec<str> = []
     let pages_visited = 0u64
@@ -616,6 +651,12 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
                 }
 
                 if cfg.include_site_css {
+                    if !captured_theme_attrs {
+                        let ta = extract_page_theme_attrs(tree)
+                        theme_html_attrs = ta.html_attrs
+                        theme_body_attrs = ta.body_attrs
+                        captured_theme_attrs = true
+                    }
                     for cu in extract_stylesheet_urls(tree, url) {
                         if is_same_origin(cu, synthetic_origin) && !seen_css.contains(cu) && seen_css.len() < MAX_WAVE2_CSS {
                             seen_css.insert(cu.clone())
@@ -631,6 +672,17 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
                                 site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
                                 site_css_buf.push_byte('\n')
                             }
+                        }
+                    }
+                    for raw_style in extract_inline_styles(tree) {
+                        if !seen_inline_css.contains(raw_style)
+                            && seen_inline_css.len() < 128
+                            && inline_css_bytes + raw_style.len() <= 512 * 1024
+                        {
+                            seen_inline_css.insert(raw_style.clone())
+                            inline_css_bytes += raw_style.len() + 1
+                            site_css_buf.push_str(raw_style)
+                            site_css_buf.push_byte('\n')
                         }
                     }
                 }
@@ -686,6 +738,8 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
     CrawlResult {
         pages: move pages
         site_css: std.bytes.Bytes.into_str_lossy(move site_css_buf)
+        html_attrs: theme_html_attrs
+        body_attrs: theme_body_attrs
         cover_image_html
         pages_visited
         pages_kept: kept_count

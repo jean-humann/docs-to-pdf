@@ -44,6 +44,261 @@ priv struct SvgElemFrame {
     tag_lower: str
     id_val: str
     class_val: str
+    emitted_as_g: bool
+}
+
+priv fn fmt_svg_f64(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scaled = (av * 10000.0 + 0.5).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    if frac == 0u64 {
+        if neg && whole > 0u64 {
+            return "-$whole"
+        }
+        return "$whole"
+    }
+    let d3 = frac / 1000u64
+    let d2 = (frac / 100u64) % 10u64
+    let d1 = (frac / 10u64) % 10u64
+    let d0 = frac % 10u64
+    let sign = if neg { "-" } else { "" }
+    if d0 != 0u64 {
+        return "$sign$whole.$d3$d2$d1$d0"
+    }
+    if d1 != 0u64 {
+        return "$sign$whole.$d3$d2$d1"
+    }
+    if d2 != 0u64 {
+        return "$sign$whole.$d3$d2"
+    }
+    "$sign$whole.$d3"
+}
+
+priv fn parse_svg_len_f64(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    if s.ends_with("px") && s.len() > 2 {
+        s = s[0..(s.len() - 2)].trim()
+    }
+    if s.is_empty() {
+        return .None
+    }
+    let norm = normalize_leading_dot(s)
+    let v = try {
+        std.num.parse_f64(norm)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(v)
+}
+
+/// Parses an SVG `viewBox="minX minY width height"` into `(vx, vy, vw, vh)`.
+priv fn parse_svg_viewbox(raw: str) -> Option<(f64, f64, f64, f64)> {
+    let nums: Vec<f64> = []
+    let n = raw.len()
+    let i = 0u64
+    while i < n && nums.len() < 4 {
+        while i < n {
+            let b = raw.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        let start = i
+        while i < n {
+            let b = raw.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' {
+                break
+            }
+            i += 1
+        }
+        if i > start {
+            if parse_svg_len_f64(raw[start..i]) is .Some(v) {
+                nums.push(v)
+            } else {
+                return .None
+            }
+        }
+    }
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        return .Some((nums[0], nums[1], nums[2], nums[3]))
+    }
+    .None
+}
+
+/// Collapses animated horizontal `<svg>` sprite-sheets (such as `svg-term` terminal screencasts,
+/// where an animated `<g>` wraps `<svg width="N"><svg>frame0</svg><svg x="80">frame1</svg>...</svg>`)
+/// down to `<g>` containing the final frame at `(0, 0)`, preventing all animation frames from
+/// stacking on top of each other in static PDF output.
+priv fn collapse_animated_svg_sprite_strips(svg: str) -> str {
+    if !contains_ascii_ci(svg, "animation") || !contains_ascii_ci(svg, "<svg x=") {
+        return svg.clone()
+    }
+    let n = svg.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos = 0u64
+    let run_start = 0u64
+
+    while pos < n {
+        if svg.byte(pos) == '<' && matches_ascii_at(svg, pos, "<svg") {
+            let after = if pos + 4 < n { svg.byte(pos + 4) } else { '>' }
+            if after == ' ' || after == '\t' || after == '\n' || after == '\r' || after == '>' {
+                let gt = pos + 4
+                while gt < n && svg.byte(gt) != '>' {
+                    gt += 1
+                }
+                if gt < n && svg.byte(gt - 1) != '/' {
+                    let body_start = gt + 1
+                    // Find matching </svg> for this <svg>
+                    let scan = body_start
+                    let depth = 1u64
+                    let close_start = n
+                    let close_end = n
+                    let direct_svg_frames = 0u64
+                    let shifted_frames = 0u64
+                    let last_frame_inner_start = 0u64
+                    let last_frame_inner_end = 0u64
+                    let cur_frame_inner_start = 0u64
+
+                    while scan < n {
+                        if svg.byte(scan) == '<' {
+                            if matches_ascii_at(svg, scan, "</svg") {
+                                let q = scan + 5
+                                while q < n && svg.byte(q) != '>' {
+                                    q += 1
+                                }
+                                if depth == 2 && cur_frame_inner_start > 0 {
+                                    last_frame_inner_start = cur_frame_inner_start
+                                    last_frame_inner_end = scan
+                                    cur_frame_inner_start = 0
+                                }
+                                depth -= 1
+                                if depth == 0 {
+                                    close_start = scan
+                                    close_end = if q < n { q + 1 } else { n }
+                                    break
+                                }
+                                scan = if q < n { q + 1 } else { n }
+                                continue
+                            }
+                            if matches_ascii_at(svg, scan, "<svg") {
+                                let ch = if scan + 4 < n { svg.byte(scan + 4) } else { '>' }
+                                if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '>' {
+                                    let q = scan + 4
+                                    while q < n && svg.byte(q) != '>' {
+                                        q += 1
+                                    }
+                                    let sc = q > scan + 4 && svg.byte(q - 1) == '/'
+                                    if !sc {
+                                        if depth == 1 {
+                                            direct_svg_frames += 1
+                                            if contains_ascii_ci(svg[scan..q], "x=") {
+                                                shifted_frames += 1
+                                            }
+                                            cur_frame_inner_start = if q < n { q + 1 } else { n }
+                                        }
+                                        depth += 1
+                                    }
+                                    scan = if q < n { q + 1 } else { n }
+                                    continue
+                                }
+                            }
+                        }
+                        scan += 1
+                    }
+
+                    if close_start < n && direct_svg_frames >= 3 && shifted_frames >= 2 && last_frame_inner_end > last_frame_inner_start {
+                        if pos > run_start {
+                            out.push_str(svg[run_start..pos])
+                        }
+                        out.push_str("<g>")
+                        out.push_str(svg[last_frame_inner_start..last_frame_inner_end])
+                        out.push_str("</g>")
+                        pos = close_end
+                        run_start = pos
+                        continue
+                    }
+                }
+            }
+        }
+        pos += 1
+    }
+
+    if run_start == 0 {
+        return svg.clone()
+    }
+    if run_start < n {
+        out.push_str(svg[run_start..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv struct NestedSvgViewport {
+    x: str
+    y: str
+    width: str
+    height: str
+    viewbox: str
+    existing_transform: str
+}
+
+/// Builds a `<g transform="...">` string for a nested `<svg x y width height viewBox>` so
+/// engines that ignore nested `<svg>` viewport transforms scale and position it faithfully.
+priv fn build_nested_svg_transform(vp: NestedSvgViewport) -> str {
+    let tx = parse_svg_len_f64(vp.x) ?? 0.0
+    let ty = parse_svg_len_f64(vp.y) ?? 0.0
+    let out = std.bytes.Bytes.new()
+    if tx != 0.0 || ty != 0.0 {
+        out.push_str("translate(")
+        out.push_str(fmt_svg_f64(tx))
+        out.push_byte(',')
+        out.push_str(fmt_svg_f64(ty))
+        out.push_byte(')')
+    }
+    if !vp.viewbox.is_empty() {
+        if parse_svg_viewbox(vp.viewbox) is .Some((vx, vy, vw, vh)) {
+            let w_opt = parse_svg_len_f64(vp.width)
+            let h_opt = parse_svg_len_f64(vp.height)
+            let sx = match w_opt {
+                .Some(w) => if w > 0.0 { w / vw } else { 1.0 }
+                .None => 1.0
+            }
+            let sy = match h_opt {
+                .Some(h) => if h > 0.0 { h / vh } else { 1.0 }
+                .None => 1.0
+            }
+            if sx != 1.0 || sy != 1.0 {
+                if !out.is_empty() {
+                    out.push_byte(' ')
+                }
+                out.push_str("scale(")
+                out.push_str(fmt_svg_f64(sx))
+                out.push_byte(',')
+                out.push_str(fmt_svg_f64(sy))
+                out.push_byte(')')
+            }
+            if vx != 0.0 || vy != 0.0 {
+                if !out.is_empty() {
+                    out.push_byte(' ')
+                }
+                out.push_str("translate(")
+                out.push_str(fmt_svg_f64(0.0 - vx))
+                out.push_byte(',')
+                out.push_str(fmt_svg_f64(0.0 - vy))
+                out.push_byte(')')
+            }
+        }
+    }
+    if !vp.existing_transform.trim().is_empty() {
+        if !out.is_empty() {
+            out.push_byte(' ')
+        }
+        out.push_str(vp.existing_transform.trim())
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Strips `/* ... */` CSS comments from a `<style>` body.
@@ -763,12 +1018,14 @@ priv fn collect_matching_svg_css(rule_set: SvgRuleSet, stack: [SvgElemFrame], el
 /// 3. Decodes XML entities cleanly before re-escaping (no double-escaping) and normalizes leading-dot floats.
 /// 4. Synthesizes `viewBox="0 0 W H"` on the root `<svg>` when `width`/`height` exist without `viewBox`.
 pub fn preprocess_svg_markup(raw_svg: str) -> str {
-    let (rule_set, body) = extract_svg_styles(raw_svg)
+    let (rule_set, stripped_body) = extract_svg_styles(raw_svg)
+    let body = collapse_animated_svg_sprite_strips(stripped_body)
     let max_out = if raw_svg.len() * 4 > MIN_SVG_OUTPUT_CAP { raw_svg.len() * 4 } else { MIN_SVG_OUTPUT_CAP }
     let out = std.bytes.Bytes.with_capacity(body.len() + 256)
     let n = body.len()
     let pos = 0u64
     let stack: Vec<SvgElemFrame> = []
+    let svg_depth = 0u64
     let skip_depth = 0u64
     let skip_tag = ""
 
@@ -823,15 +1080,22 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
                 continue
             }
             // Pop matching ancestor frame from stack
+            let emit_close = close_name.clone()
             if !stack.is_empty() {
                 let top_idx = stack.len() - 1
                 if stack[top_idx].tag_lower == close_name {
+                    if stack[top_idx].emitted_as_g {
+                        emit_close = "g"
+                    }
                     let popped: Option<SvgElemFrame> = try { .Some(stack.pop()?) } catch { NotFound => .None }
                     let _ = popped
                 }
             }
+            if close_name == "svg" && svg_depth > 0 {
+                svg_depth -= 1
+            }
             out.push_str("</")
-            out.push_str(close_name)
+            out.push_str(emit_close)
             out.push_byte('>')
             continue
         }
@@ -899,8 +1163,12 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
         let class_val = ""
         let existing_style = ""
         let has_viewbox = false
+        let viewbox_val = ""
         let width_val = ""
         let height_val = ""
+        let x_val = ""
+        let y_val = ""
+        let existing_transform = ""
         for a in attrs {
             if a.name_lower == "id" {
                 id_val = a.value.clone()
@@ -910,17 +1178,26 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
                 existing_style = a.value.clone()
             } else if a.name_lower == "viewbox" {
                 has_viewbox = true
+                viewbox_val = a.value.clone()
             } else if a.name_lower == "width" {
                 width_val = a.value.clone()
             } else if a.name_lower == "height" {
                 height_val = a.value.clone()
+            } else if a.name_lower == "x" {
+                x_val = a.value.clone()
+            } else if a.name_lower == "y" {
+                y_val = a.value.clone()
+            } else if a.name_lower == "transform" {
+                existing_transform = a.value.clone()
             }
         }
 
+        let is_nested_svg = tag_lower == "svg" && svg_depth > 0
         let elem_frame = SvgElemFrame {
             tag_lower: tag_lower.clone()
             id_val: id_val.clone()
             class_val: class_val.clone()
+            emitted_as_g: is_nested_svg
         }
         let matched_css = collect_matching_svg_css(rule_set, stack.view_of(), elem_frame)
 
@@ -932,11 +1209,50 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             existing_style
         }
 
-        // Emit sanitized & rewritten opening tag
+        // Emit sanitized & rewritten opening tag (rewriting nested <svg> to transformed <g>)
         out.push_byte('<')
-        out.push_str(tag_name)
+        if is_nested_svg {
+            out.push_byte('g')
+        } else {
+            out.push_str(tag_name)
+        }
         let wrote_style = false
+        let wrote_transform = false
+        let nested_tf = if is_nested_svg {
+            build_nested_svg_transform(NestedSvgViewport {
+                x: x_val.clone()
+                y: y_val.clone()
+                width: width_val.clone()
+                height: height_val.clone()
+                viewbox: viewbox_val.clone()
+                existing_transform: existing_transform.clone()
+            })
+        } else {
+            ""
+        }
         for a in attrs {
+            if is_nested_svg {
+                if a.name_lower == "x"
+                    || a.name_lower == "y"
+                    || a.name_lower == "width"
+                    || a.name_lower == "height"
+                    || a.name_lower == "viewbox"
+                    || a.name_lower == "xmlns"
+                    || a.name_lower == "xmlns:xlink"
+                    || a.name_lower == "preserveaspectratio"
+                {
+                    continue
+                }
+                if a.name_lower == "transform" {
+                    if !nested_tf.is_empty() {
+                        out.push_str(" transform=\"")
+                        push_escaped_html_attr(mut out, nested_tf)
+                        out.push_byte('"')
+                        wrote_transform = true
+                    }
+                    continue
+                }
+            }
             if a.name_lower == "style" {
                 if !merged_style.is_empty() {
                     out.push_str(" style=\"")
@@ -956,12 +1272,17 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             }
             out.push_byte('"')
         }
+        if is_nested_svg && !wrote_transform && !nested_tf.is_empty() {
+            out.push_str(" transform=\"")
+            push_escaped_html_attr(mut out, nested_tf)
+            out.push_byte('"')
+        }
         if !wrote_style && !merged_style.is_empty() {
             out.push_str(" style=\"")
             push_escaped_html_attr(mut out, merged_style)
             out.push_byte('"')
         }
-        if tag_lower == "svg" && !has_viewbox {
+        if tag_lower == "svg" && !is_nested_svg && !has_viewbox {
             if parse_plain_dim(width_val) is .Some(w_num) {
                 if parse_plain_dim(height_val) is .Some(h_num) {
                     out.push_str(" viewBox=\"0 0 $w_num $h_num\"")
@@ -972,8 +1293,11 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             out.push_str("/>")
         } else {
             out.push_byte('>')
+            if tag_lower == "svg" {
+                svg_depth += 1
+            }
             if stack.len() < 128 {
-                stack.push(SvgElemFrame { tag_lower, id_val, class_val })
+                stack.push(SvgElemFrame { tag_lower, id_val, class_val, emitted_as_g: is_nested_svg })
             }
         }
     }

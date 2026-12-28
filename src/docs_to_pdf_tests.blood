@@ -482,6 +482,8 @@ test "Parity & safety: same-page #fragment rewrite, UTF-8 CSS/SVG/templates, boo
     let crawl = CrawlResult {
         pages: [CrawledPage { url: "https://docs.example.com/docs/intro", title: "Intro", content_html: page_html }]
         site_css: ""
+        html_attrs: ""
+        body_attrs: ""
         cover_image_html: ""
         pages_visited: 1
         pages_kept: 1
@@ -631,6 +633,8 @@ test "Parity: --noInternalLinks keeps same-page #fragments, percent-encoded frag
             CrawledPage { url: "https://docs.example.com/docs/other", title: "Other", content_html: "<h1>Other</h1>" },
         ]
         site_css: ""
+        html_attrs: ""
+        body_attrs: ""
         cover_image_html: ""
         pages_visited: 2
         pages_kept: 2
@@ -804,4 +808,85 @@ test "Parity: nested <details data-collapsed> expansion, Docusaurus v1/v2/v3 pre
     let v1_tree = bloodpdf.parse_html(v1_html)
     assert find_next_url(v1_tree, c1.pagination_selector, "https://example.com/docs/v1")
         == .Some("https://example.com/docs/v1-next")
+}
+
+test "Fidelity: inline <style>, media=print skip, theme attrs, mask-image strip & nested animated SVG" {
+    // 1. Stylesheet & inline <style> extraction skips media=print and preserves component styles
+    let page_html = """
+    <!DOCTYPE html>
+    <html lang="en" dir="ltr" class="light dark" data-theme="dark">
+    <head>
+      <link rel="stylesheet" href="/print.css" media="print">
+      <link rel="stylesheet" href="/screen.css">
+      <style media="print">.card{background:none}</style>
+      <style>@layer starlight.components{.tabs{display:block}}</style>
+    </head>
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo">
+      <main><h1>Doc</h1></main>
+    </body>
+    </html>
+    """
+    let tree = bloodpdf.parse_html(page_html)
+    let links = extract_stylesheet_urls(tree, "https://docs.example.com/start")
+    assert links.len() == 1
+    assert links[0] == "https://docs.example.com/screen.css"
+
+    let inline_styles = extract_inline_styles(tree)
+    assert inline_styles.len() == 1
+    assert inline_styles[0].contains("starlight.components")
+
+    let theme = extract_page_theme_attrs(tree)
+    assert theme.html_attrs.contains("class=\"light\"")
+    assert !theme.html_attrs.contains("dark")
+    assert theme.html_attrs.contains("data-theme=\"light\"")
+    assert theme.body_attrs.contains("data-md-color-scheme=\"default\"")
+    assert theme.body_attrs.contains("data-md-color-primary=\"indigo\"")
+
+    // 2. CSS-masked :before/:after icon rules are stripped while normal ::before rules remain
+    let raw_css = ".md-typeset .admonition-title:before{background-color:#00b8d4;mask-image:var(--icon)}.btn::before{content:\">\"}"
+    let cbuf = std.bytes.Bytes.new()
+    push_sanitized_site_css(mut cbuf, raw_css)
+    let clean_css = std.text.from_utf8_lossy(cbuf.view_of())
+    assert !clean_css.contains("mask-image")
+    assert !clean_css.contains("00b8d4")
+    assert clean_css.contains(".btn::before{content:\">\"}")
+
+    // 3. Nested <svg viewBox> converts to scaled <g transform> and animated sprite-strips collapse to final frame
+    let anim_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"825\" height=\"595.25\"><rect width=\"825\" height=\"595.25\"/><svg x=\"12.5\" y=\"40\" width=\"800\" height=\"542.75\" viewBox=\"0 0 80 54.275\"><g style=\"animation-name:m\"><svg width=\"240\"><svg><text>f0</text></svg><svg x=\"80\"><text>f1</text></svg><svg x=\"160\"><text>final-frame</text></svg></svg></g></svg></svg>"
+    let prepped = preprocess_svg_markup(anim_svg)
+    assert prepped.contains("transform=\"translate(12.5,40) scale(10,10)\"")
+    assert prepped.contains("final-frame")
+    assert !prepped.contains("f0")
+    assert !prepped.contains("f1")
+
+    // 4. End-to-end PDF render with site CSS, theme attrs, nested <details>, cards & TOC SVG stays compact
+    let stress_body = """
+    <article class="md-typeset">
+      <h1>Guide <span class="twemoji"><svg viewBox="0 0 24 24"><path d="M12 2L2 22h20z"/></svg></span></h1>
+      <div class="docCardListItem_abc"><a class="card card--full-height">Card A</a></div>
+      <div class="docCardListItem_abc"><a class="card card--full-height">Card B</a></div>
+      <starlight-tabs><ul role="tablist"><li><a role="tab">npm</a></li><li><a role="tab">pnpm</a></li></ul><div role="tabpanel"><pre><code>npm test</code></pre></div></starlight-tabs>
+      <details open="open"><summary><span class="sr-only">Directory</span>src/</summary><details open="open"><summary>docs/</summary><p>index.md</p></details></details>
+    </article>
+    """
+    let stress_crawl = CrawlResult {
+        pages: [CrawledPage { url: "https://docs.example.com/guide", title: "Guide", content_html: stress_body }]
+        site_css: ".card--full-height{height:100%}.admonition-title:before{background-color:#448aff;mask-image:var(--x)}"
+        html_attrs: theme.html_attrs
+        body_attrs: theme.body_attrs
+        cover_image_html: ""
+        pages_visited: 1
+        pages_kept: 1
+        assets_inlined: 0
+        warnings: []
+    }
+    let cfg = Config.default()
+    cfg.include_site_css = true
+    let doc = assemble_document(stress_crawl, cfg)
+    assert doc.html.contains("data-md-color-primary=\"indigo\"")
+    assert doc.html.contains("class=\"light\"")
+    assert !doc.html.contains("mask-image")
+    let rendered = render_pdf(doc, cfg, [])
+    assert rendered.pdf_bytes.len() > 2_000
+    assert rendered.page_count >= 2 && rendered.page_count <= 4
 }

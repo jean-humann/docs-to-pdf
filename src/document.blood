@@ -1180,10 +1180,99 @@ priv fn push_sanitized_decl_block(mut out: std.bytes.Bytes, css: str, start: u64
     }
 }
 
+/// Returns true if a CSS declaration block `css[start..end]` uses `mask-image` or
+/// `-webkit-mask-image` (used by icon-mask frameworks like MkDocs Material / Sphinx Furo),
+/// which would otherwise paint solid unmasked colored squares in engines without CSS masking.
+priv fn decl_block_has_mask_image(css: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = css.byte(i)
+        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < end && !(css.byte(i) == '*' && css.byte(i + 1) == '/') {
+                i += 1
+            }
+            i = if i + 1 < end { i + 2 } else { end }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            while i < end {
+                let c = css.byte(i)
+                if c == '\\' && i + 1 < end {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if c == q {
+                    break
+                }
+            }
+            continue
+        }
+        let at_prop_start = i == start || {
+            let prev = css.byte(i - 1)
+            prev == '{' || prev == ';' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r'
+        }
+        if at_prop_start {
+            if matches_ascii_at(css, i, "mask-image:") || matches_ascii_at(css, i, "-webkit-mask-image:") {
+                return true
+            }
+            if matches_ascii_at(css, i, "mask-image ") || matches_ascii_at(css, i, "-webkit-mask-image ") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Returns true if a CSS selector slice `css[start..end]` targets `:before`, `::before`,
+/// `:after`, or `::after` pseudo-elements outside strings/comments.
+priv fn selector_targets_pseudo_content(css: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = css.byte(i)
+        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < end && !(css.byte(i) == '*' && css.byte(i + 1) == '/') {
+                i += 1
+            }
+            i = if i + 1 < end { i + 2 } else { end }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            while i < end {
+                let c = css.byte(i)
+                if c == '\\' && i + 1 < end {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if c == q {
+                    break
+                }
+            }
+            continue
+        }
+        if b == ':' {
+            let p = if i + 1 < end && css.byte(i + 1) == ':' { i + 2 } else { i + 1 }
+            if matches_ascii_at(css, p, "before") || matches_ascii_at(css, p, "after") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
 /// Single-pass streaming site-CSS sanitizer: strips non-print/browser-UI pseudo-element selectors
-/// (`::-webkit-*`, `::-moz-*`, `::-ms-*`, `::marker`, `::backdrop`, `::placeholder`, etc.) and
-/// external `@import ...;` rules, separates minified `)var(` tokens in declarations, and
-/// neutralizes `</style` directly into `out`.
+/// (`::-webkit-*`, `::-moz-*`, `::-ms-*`, `::marker`, `::backdrop`, `::placeholder`, etc.),
+/// unrenderable CSS `mask-image` icon pseudo-elements, and external `@import ...;` rules;
+/// separates minified `)var(` tokens in declarations; and neutralizes `</style` directly into `out`.
 pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
     let n = css.len()
     let i = 0u64
@@ -1250,7 +1339,9 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
             }
 
             if !has_nested && j < n && css.byte(j) == '}' {
-                if emit_filtered_selector_list(mut out, css, seg_start, i) {
+                let is_masked_pseudo = decl_block_has_mask_image(css, i, j + 1)
+                    && selector_targets_pseudo_content(css, seg_start, i)
+                if !is_masked_pseudo && emit_filtered_selector_list(mut out, css, seg_start, i) {
                     push_sanitized_decl_block(mut out, css, i, j + 1)
                 }
                 i = j + 1
@@ -1351,7 +1442,13 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
 
     let est_total = est_pages_bytes + crawl.site_css.len() + cover_html.len() + toc_html.len() + 20_000
     let html_buf = std.bytes.Bytes.with_capacity(est_total)
-    html_buf.push_str("<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"light\">\n<head>\n<meta charset=\"utf-8\">\n<title>")
+    html_buf.push_str("<!DOCTYPE html>\n<html")
+    if !crawl.site_css.is_empty() && !crawl.html_attrs.is_empty() {
+        html_buf.push_str(crawl.html_attrs)
+    } else {
+        html_buf.push_str(" lang=\"en\" data-theme=\"light\"")
+    }
+    html_buf.push_str(">\n<head>\n<meta charset=\"utf-8\">\n<title>")
     push_escaped_html_text(mut html_buf, doc_title)
     html_buf.push_str("</title>\n")
     if !crawl.site_css.is_empty() {
@@ -1371,7 +1468,11 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
         html_buf.push_str("\n/* User --cssStyle */\n")
         push_escaped_style_slice(mut html_buf, cfg.css_style, 0, cfg.css_style.len())
     }
-    html_buf.push_str("\n</style>\n</head>\n<body>\n")
+    html_buf.push_str("\n</style>\n</head>\n<body")
+    if !crawl.site_css.is_empty() && !crawl.body_attrs.is_empty() {
+        html_buf.push_str(crawl.body_attrs)
+    }
+    html_buf.push_str(">\n")
     if !cover_html.is_empty() {
         html_buf.push_str(cover_html)
     }
@@ -1560,6 +1661,11 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     /* Ensure opened <details> & JS-collapsible bodies remain fully expanded in static PDF */
     details > summary {
       display: block !important;
+    }
+    details > summary::before,
+    details > summary::after {
+      display: none !important;
+      content: none !important;
     }
     details[open] > *,
     details[open] [class*="collapsibleContent"] {

@@ -869,11 +869,171 @@ priv fn is_light_compatible_stylesheet_link(node: bloodpdf.DomNode) -> bool {
         if contains_ascii_ci(media, "prefers-color-scheme") && contains_ascii_ci(media, "dark") {
             return false
         }
-        if eq_ascii_ci(media.trim(), "speech") || eq_ascii_ci(media.trim(), "aural") {
+        let m = media.trim()
+        if eq_ascii_ci(m, "print") || eq_ascii_ci(m, "speech") || eq_ascii_ci(m, "aural") {
             return false
         }
     }
     true
+}
+
+priv fn is_light_compatible_inline_style(node: bloodpdf.DomNode) -> bool {
+    if bloodpdf.DomNode.has_attr(node, "disabled") {
+        return false
+    }
+    if bloodpdf.DomNode.get_attr(node, "media") is .Some(media) {
+        if contains_ascii_ci(media, "prefers-color-scheme") && contains_ascii_ci(media, "dark") {
+            return false
+        }
+        let m = media.trim()
+        if eq_ascii_ci(m, "print") || eq_ascii_ci(m, "speech") || eq_ascii_ci(m, "aural") {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts active light-compatible inline `<style>` blocks from `<head>` (such as Astro
+/// component styles, VitePress/Next.js scoped styles, or local static-build styles).
+pub fn extract_inline_styles(tree: bloodpdf.DomTree) -> Vec<str> {
+    let styles: Vec<str> = []
+    let start_id = find_head_node(tree) ?? tree.root
+    let stack: Vec<u32> = [start_id]
+    while !stack.is_empty() {
+        let id = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element && eq_ascii_ci(tree.nodes[idx].tag, "style") {
+            if is_light_compatible_inline_style(tree.nodes[idx]) {
+                let css = bloodpdf.dom_text_content(tree, id).trim()
+                if !css.is_empty() {
+                    styles.push(css)
+                }
+            }
+            continue
+        }
+        let k = tree.nodes[idx].children.len()
+        while k > 0 {
+            k -= 1
+            stack.push(tree.nodes[idx].children[k])
+        }
+    }
+    styles
+}
+
+pub struct PageThemeAttrs {
+    pub html_attrs: str
+    pub body_attrs: str
+}
+
+priv fn is_safe_theme_attr_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_dark_theme_class_token(tok: str) -> bool {
+    eq_ascii_ci(tok, "dark")
+        || eq_ascii_ci(tok, "theme-dark")
+        || eq_ascii_ci(tok, "dark-mode")
+        || eq_ascii_ci(tok, "coal")
+        || eq_ascii_ci(tok, "navy")
+        || eq_ascii_ci(tok, "ayu")
+}
+
+priv fn filter_light_classes(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for tok in std.text.split_whitespace(raw) {
+        if !is_dark_theme_class_token(tok) {
+            if !out.is_empty() {
+                out.push_byte(' ')
+            }
+            out.push_str(tok)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn serialize_safe_root_attrs(node: bloodpdf.DomNode, is_html_tag: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let has_lang = false
+    let has_data_theme = false
+    for attr in node.attrs {
+        if !is_safe_theme_attr_name(attr.name) {
+            continue
+        }
+        let keep = eq_ascii_ci(attr.name, "dir")
+            || eq_ascii_ci(attr.name, "class")
+            || (is_html_tag && eq_ascii_ci(attr.name, "lang"))
+            || matches_ascii_at(attr.name, 0, "data-")
+        if !keep {
+            continue
+        }
+        if eq_ascii_ci(attr.name, "lang") {
+            has_lang = true
+        }
+        let val = if eq_ascii_ci(attr.name, "class") {
+            let filtered = filter_light_classes(attr.value)
+            if filtered.is_empty() {
+                continue
+            }
+            filtered
+        } else if eq_ascii_ci(attr.name, "data-theme") {
+            has_data_theme = true
+            "light"
+        } else if eq_ascii_ci(attr.name, "data-md-color-scheme") && eq_ascii_ci(attr.value.trim(), "slate") {
+            "default"
+        } else {
+            attr.value.clone()
+        }
+        out.push_byte(' ')
+        out.push_str(attr.name)
+        out.push_str("=\"")
+        push_escaped_html_attr(mut out, val)
+        out.push_byte('"')
+    }
+    if is_html_tag {
+        if !has_lang {
+            out.push_str(" lang=\"en\"")
+        }
+        if !has_data_theme {
+            out.push_str(" data-theme=\"light\"")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Extracts light-mode-safe `<html>` and `<body>` attributes (`lang`, `dir`, `class`, `data-*`)
+/// so framework theme selectors (`html.light`, `body[data-md-color-scheme="default"]`, `[dir="ltr"]`)
+/// match faithfully when `--includeSiteCss` is enabled.
+pub fn extract_page_theme_attrs(tree: bloodpdf.DomTree) -> PageThemeAttrs {
+    let html_attrs = ""
+    let body_attrs = ""
+    if query_first(tree, tree.root, "html") is .Some(hid) {
+        let idx = hid.to_u64()
+        if idx < tree.nodes.len() {
+            html_attrs = serialize_safe_root_attrs(tree.nodes[idx], true)
+        }
+    }
+    let bid = bloodpdf.dom_find_body(tree)
+    let bidx = bid.to_u64()
+    if bidx < tree.nodes.len() && eq_ascii_ci(tree.nodes[bidx].tag, "body") {
+        body_attrs = serialize_safe_root_attrs(tree.nodes[bidx], false)
+    }
+    PageThemeAttrs { html_attrs, body_attrs }
 }
 
 /// Extracts active light-compatible `<link rel="stylesheet" href="...">` URLs from `<head>`,
