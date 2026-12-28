@@ -1,4 +1,4 @@
-name: Blood CI
+name: CI
 permissions:
   contents: read
 
@@ -12,29 +12,32 @@ on:
       - '**'
 
 jobs:
-  check-test-build:
-    name: Check, Test, Lint & Build (Pure Blood)
+  blood-and-npm:
+    name: Blood Core + npm Wrapper CI
     runs-on: ubuntu-latest
     env:
       BLOOD_VERSION: '0.0.25'
+      BLOOD_CPU: 'generic'
 
     steps:
       - uses: actions/checkout@v6
 
       - name: Install Blood toolchain
         run: |
-          mkdir -p "$HOME/.blood/bin"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C "$HOME/.blood/bin"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
 
-      - name: Verify toolchain
-        run: blood --version
+      - name: Verify Blood toolchain & fetch dependencies
+        run: |
+          blood --version
+          blood pkg fetch
 
       - name: Type, ownership & capability check
         run: blood check
 
-      - name: Run offline unit & E2E tests
+      - name: Run offline Blood unit & E2E tests
         run: blood test
 
       - name: Lint (zero findings enforced)
@@ -46,3 +49,14 @@ jobs:
           ls -lh docs-to-pdf
           ./docs-to-pdf --vers
           ./docs-to-pdf --help
+
+      - name: Setup Node.js (for npm wrapper verification)
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Run npm wrapper tests (strict CommonJS + SHA-256 + API E2E)
+        run: npm test
+
+      - name: Verify npm package contents
+        run: npm pack --dry-run

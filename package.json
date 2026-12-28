@@ -1,0 +1,54 @@
+{
+  "name": "docs-to-pdf",
+  "version": "2.0.0",
+  "description": "Fast, zero-Chromium documentation to PDF 1.7 generator (Pure Blood + bloodpdf)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jean-humann/docs-to-pdf.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jean-humann/docs-to-pdf/issues"
+  },
+  "homepage": "https://github.com/jean-humann/docs-to-pdf",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "bin": {
+    "docs-to-pdf": "bin/docs-to-pdf.js"
+  },
+  "files": [
+    "bin/docs-to-pdf.js",
+    "lib/",
+    "scripts/postinstall.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "postinstall": "node ./scripts/postinstall.js",
+    "test": "node --test tests/npm/*.test.js",
+    "build:blood": "blood build --release -o docs-to-pdf",
+    "test:blood": "blood check && blood test && blood lint"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "keywords": [
+    "pdf",
+    "docusaurus",
+    "vitepress",
+    "mkdocs",
+    "documentation",
+    "docs-to-pdf",
+    "blood",
+    "bloodpdf"
+  ],
+  "author": "Jean Humann <jean.humann@gmail.com> (https://github.com/jean-humann)",
+  "license": "MIT"
+}

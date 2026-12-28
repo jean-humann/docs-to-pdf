@@ -1,6 +1,6 @@
 namespace docs_to_pdf
 
-pub const VERSION: str = "2.0.0"
+pub const VERSION: str = "2.0.0" // x-release-please-version
 
 /// Typed error for docs-to-pdf operations.
 pub enum DtpError {

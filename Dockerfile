@@ -1,32 +1,42 @@
 # Multi-stage Dockerfile for Pure-Blood docs-to-pdf v2 (zero Node.js, zero Chromium)
-FROM debian:bookworm-slim AS builder
+FROM ubuntu:24.04 AS builder
 
 ARG BLOOD_VERSION=0.0.25
 ARG TARGETARCH
+ENV DEBIAN_FRONTEND=noninteractive
+ENV BLOOD_CPU=generic
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    clang \
     curl \
+    git \
     tar \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
-      amd64) ARCH="x86_64-unknown-linux-gnu" ;; \
-      arm64) ARCH="aarch64-unknown-linux-gnu" ;; \
+      amd64) ARCH="linux-x86_64" ;; \
+      arm64) ARCH="linux-arm64" ;; \
       *) echo "Unsupported TARGETARCH=${TARGETARCH}" && exit 1 ;; \
     esac; \
+    mkdir -p /opt/blood; \
     curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${ARCH}.tar.gz" \
-      | tar -xz -C /usr/local/bin; \
-    blood --version
+      | tar -xz -C /opt/blood; \
+    /opt/blood/blood --version
+
+ENV PATH="/opt/blood:${PATH}"
 
 WORKDIR /src
 COPY package.blood package.lock ./
+RUN blood pkg fetch
 COPY src ./src
 
 RUN blood check && blood test && blood lint && blood build --release -o /usr/local/bin/docs-to-pdf
 
-FROM debian:bookworm-slim AS runtime
+FROM ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

@@ -4,6 +4,11 @@
 *.pdf
 *.tmp
 
+# npm wrapper runtime binary downloads & pack artifacts
+/bin/native/
+node_modules/
+*.tgz
+
 # OS & Editor
 .DS_Store
 .vscode/

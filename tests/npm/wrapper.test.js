@@ -1,0 +1,177 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+
+const {
+  generateDocusaurusPDF,
+  buildCoreArgs,
+  buildDocusaurusArgs,
+  getBinaryPath,
+} = require('../../lib/index');
+const {
+  downloadBinary,
+  getArtifactName,
+  parseSha256Sums,
+} = require('../../lib/binary');
+
+const ROOT = path.resolve(__dirname, '..', '..');
+const CLI_PATH = path.join(ROOT, 'bin', 'docs-to-pdf.js');
+const LOCAL_BINARY = path.join(ROOT, 'docs-to-pdf');
+
+test('strict CommonJS CLI loads with --no-experimental-require-module (guards #562)', () => {
+  if (!fs.existsSync(LOCAL_BINARY)) {
+    return;
+  }
+  const helpOut = execFileSync(
+    process.execPath,
+    ['--no-experimental-require-module', CLI_PATH, '--help'],
+    { encoding: 'utf8' },
+  );
+  assert.match(helpOut, /docs-to-pdf v/);
+  assert.match(helpOut, /--initialDocURLs/);
+  assert.match(helpOut, /--extractIframes/);
+
+  const versOut = execFileSync(
+    process.execPath,
+    ['--no-experimental-require-module', CLI_PATH, '--vers'],
+    { encoding: 'utf8' },
+  );
+  assert.match(versOut, /docs-to-pdf \d+\.\d+\.\d+/);
+});
+
+test('buildCoreArgs & buildDocusaurusArgs map all v1/v2 options accurately', () => {
+  const args = buildDocusaurusArgs({
+    version: 3,
+    docsDir: './build',
+    outputPDFFilename: 'out.pdf',
+    paperFormat: 'Letter',
+    pdfMargin: { top: '10mm', right: '15mm', bottom: '20mm', left: '15mm' },
+    excludeSelectors: ['.nav', '.footer'],
+    coverTitle: 'My Docs',
+    excludeCoverPageHeaderFooter: true,
+    openDetail: false,
+    extractIframes: true,
+    includeSiteCss: true,
+    httpAuthUser: 'alice',
+    httpAuthPassword: 'secret',
+  });
+
+  assert.equal(args[0], 'docusaurus');
+  assert.ok(args.includes('--version'));
+  assert.ok(args.includes('3'));
+  assert.ok(args.includes('--docsDir'));
+  assert.ok(args.includes('./build'));
+  assert.ok(args.includes('--pdfMargin'));
+  assert.ok(args.includes('10mm,15mm,20mm,15mm'));
+  assert.ok(args.includes('--excludeSelectors'));
+  assert.ok(args.includes('.nav,.footer'));
+  assert.ok(args.includes('--excludeCoverPageHeaderFooter'));
+  assert.ok(args.includes('--noOpenDetail'));
+  assert.ok(args.includes('--extractIframes'));
+  assert.ok(args.includes('--includeSiteCss'));
+  assert.ok(args.includes('--httpAuthUser'));
+  assert.ok(args.includes('--httpAuthPassword'));
+
+  assert.throws(
+    () => buildCoreArgs({ pdfFormat: 'A4' }),
+    /--pdfFormat is deprecated/,
+  );
+});
+
+test('parseSha256Sums parses standard sha256sum output', () => {
+  const digest = 'a'.repeat(64);
+  const map = parseSha256Sums(`${digest}  docs-to-pdf-linux-x86_64\n# comment\n${'b'.repeat(64)} *bin/docs-to-pdf-macos-arm64\n`);
+  assert.equal(map.get('docs-to-pdf-linux-x86_64'), digest);
+  assert.equal(map.get('docs-to-pdf-macos-arm64'), 'b'.repeat(64));
+});
+
+test('downloadBinary verifies SHA-256 checksum and rejects tampered payloads', async () => {
+  const fakePayload = Buffer.from('#!/bin/sh\necho ok\n', 'utf8');
+  const validHash = crypto.createHash('sha256').update(fakePayload).digest('hex');
+  const artifact = getArtifactName('linux', 'x64');
+  assert.equal(artifact, 'docs-to-pdf-linux-x86_64');
+
+  let serveBadHash = false;
+  const server = http.createServer((req, res) => {
+    if (req.url === `/${artifact}`) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end(fakePayload);
+      return;
+    }
+    if (req.url === '/SHA256SUMS.txt') {
+      const h = serveBadHash ? '0'.repeat(64) : validHash;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(`${h}  ${artifact}\n`);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dtp-npm-test-'));
+  const prevBase = process.env.DOCS_TO_PDF_DOWNLOAD_BASE_URL;
+  process.env.DOCS_TO_PDF_DOWNLOAD_BASE_URL = `http://127.0.0.1:${port}`;
+
+  try {
+    const binPath = await downloadBinary({
+      platform: 'linux',
+      arch: 'x64',
+      targetDir: tmpDir,
+    });
+    assert.ok(fs.existsSync(binPath));
+    assert.deepEqual(fs.readFileSync(binPath), fakePayload);
+
+    serveBadHash = true;
+    await assert.rejects(
+      () => downloadBinary({ platform: 'linux', arch: 'x64', targetDir: tmpDir }),
+      /SHA-256 mismatch/,
+    );
+  } finally {
+    if (prevBase === undefined) {
+      delete process.env.DOCS_TO_PDF_DOWNLOAD_BASE_URL;
+    } else {
+      process.env.DOCS_TO_PDF_DOWNLOAD_BASE_URL = prevBase;
+    }
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('programmatic generateDocusaurusPDF renders a real PDF 1.7 from --docsDir', async () => {
+  if (!getBinaryPath()) {
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dtp-e2e-npm-'));
+  try {
+    const docsIntro = path.join(tmpDir, 'site', 'docs', 'intro');
+    fs.mkdirSync(docsIntro, { recursive: true });
+    fs.writeFileSync(
+      path.join(docsIntro, 'index.html'),
+      '<!DOCTYPE html><html><head><title>NPM Continuity</title></head><body><article><h1>NPM Wrapper Works</h1><p>Powered by Pure Blood + bloodpdf.</p></article></body></html>',
+    );
+    const outPdf = path.join(tmpDir, 'out.pdf');
+
+    await generateDocusaurusPDF({
+      version: 3,
+      docsDir: path.join(tmpDir, 'site'),
+      coverTitle: 'NPM Wrapper Test',
+      outputPDFFilename: outPdf,
+      json: true,
+    });
+
+    const bytes = fs.readFileSync(outPdf);
+    assert.ok(bytes.length > 1000);
+    assert.equal(bytes.subarray(0, 8).toString('ascii'), '%PDF-1.7');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

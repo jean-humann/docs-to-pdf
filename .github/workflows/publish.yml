@@ -6,45 +6,119 @@ on:
   workflow_dispatch:
 
 jobs:
-  publish-release-binaries:
-    name: Build & Upload Release Binary (${{ matrix.target }})
+  build-binaries:
+    name: Build Release Binary (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write
+      contents: read
     env:
       BLOOD_VERSION: '0.0.25'
+      BLOOD_CPU: 'generic'
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: linux-x86_64
             artifact: docs-to-pdf-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            artifact: docs-to-pdf-linux-arm64
           - os: macos-14
-            target: aarch64-apple-darwin
+            target: macos-arm64
             artifact: docs-to-pdf-macos-arm64
     steps:
       - uses: actions/checkout@v6
 
       - name: Install Blood toolchain
         run: |
-          mkdir -p "$HOME/.blood/bin"
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.target }}.tar.gz" \
-            | tar -xz -C "$HOME/.blood/bin"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+            | tar -xz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
 
-      - name: Build release binary
+      - name: Fetch dependencies, check, test, lint & build release binary
         run: |
+          blood pkg fetch
           blood check && blood test && blood lint
           blood build --release -o "${{ matrix.artifact }}"
+          chmod +x "${{ matrix.artifact }}"
+          "./${{ matrix.artifact }}" --vers
 
-      - name: Upload artifact
+      - name: Upload binary artifact
         uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
 
+  publish-release-assets:
+    name: Upload Binaries & SHA256SUMS to GitHub Release
+    needs: build-binaries
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built binaries
+        uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          chmod +x docs-to-pdf-*
+          sha256sum docs-to-pdf-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach binaries and checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            dist/docs-to-pdf-* \
+            dist/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+  publish-npm:
+    name: Publish npm wrapper package (OIDC Trusted Publishing)
+    needs: [build-binaries, publish-release-assets]
+    if: always() && needs.build-binaries.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.publish-release-assets.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org/
+
+      - name: Download linux-x86_64 binary for pre-publish smoke test
+        uses: actions/download-artifact@v5
+        with:
+          name: docs-to-pdf-linux-x86_64
+          path: .
+
+      - name: Smoke-test npm wrapper
+        run: |
+          mv docs-to-pdf-linux-x86_64 docs-to-pdf
+          chmod +x docs-to-pdf
+          npm test
+          rm -f docs-to-pdf
+
+      - name: Upgrade npm for OIDC trusted publishing
+        run: npm install -g npm@latest
+
+      - name: Publish docs-to-pdf npm package
+        run: npm publish --provenance --access public
+
   publish-docker:
     name: Publish Docker image to GHCR
+    needs: build-binaries
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:

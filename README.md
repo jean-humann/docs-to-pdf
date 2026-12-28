@@ -1,6 +1,6 @@
 # docs-to-pdf v2 — Pure Blood Edition
 
-A **100% pure-Blood** documentation-to-PDF 1.7 CLI generator powered by **[bloodpdf](https://github.com/ilyasakin/bloodpdf)** (`caps: []`, zero `unsafe`, deterministic PDF 1.7).
+A **100% pure-Blood** documentation-to-PDF 1.7 CLI generator powered by **[bloodpdf](https://github.com/ilyasakin/bloodpdf)** (`caps: []`, zero `unsafe`, deterministic PDF 1.7) — shipped both as **standalone native binaries** and as a **zero-dependency npm package** (`docs-to-pdf`) for seamless continuity with v1.
 
 Replaces the entire Node.js + TypeScript + Puppeteer + Headless Chromium + `pdf-lib` + Express stack (~1.74 GB runtime) with a **single 3.7 MB native binary** that crawls any documentation site (Docusaurus, VitePress, MkDocs Material, Starlight, Sphinx, plain HTML — or reads local static builds directly from disk) and renders publication-grade PDFs in **milliseconds**.
 
@@ -8,10 +8,12 @@ See **[AVANT_APRES.md](AVANT_APRES.md)** for the full measured Before vs After b
 
 ## Highlights
 
-- **Single 3.7 MB static binary** — zero Node.js, zero Chromium, zero `node_modules`.
+- **Single 3.7 MB static binary + 8.8 KB zero-dependency npm wrapper** — zero Chromium, zero Puppeteer, zero `node_modules` bloat.
 - **Up to 310× faster locally, 21× faster on live HTTPS** — **63 ms** end-to-end on a 5-page local `--docsDir` build (**106 ms** with `--includeSiteCss`) vs **19.6 s** with Puppeteer + Chrome; **1.01 s** on live `docusaurus.io` with `--includeSiteCss` (parallel Wave 1 seed prefetch + unified Wave 2 asset batch) vs **20.9 s**.
 - **Up to 46× less memory & 194× less CPU** — ~55–73 MB peak RSS vs 1.7–2.5 GB for Headless Chrome.
-- **Full v1 CLI & layout parity**:
+- **Full v1 CLI, npm & programmatic API continuity**:
+  - Drop-in `npx docs-to-pdf ...` and `npm install -g docs-to-pdf` (downloads & SHA-256-verifies the matching native binary from GitHub Releases automatically; supports `DOCS_TO_PDF_BINARY` override and `DOCS_TO_PDF_DOWNLOAD_BASE_URL` for private mirrors).
+  - Programmatic Node.js / TypeScript API (`generatePDF`, `generateDocusaurusPDF`) preserved with zero runtime dependencies.
   - **All standard paper formats** — `A0`, `A1`, `A2`, `A3`, `A4`, `A5`, `A6`, `Letter`, `Legal`, `Tabloid`, `Ledger`.
   - **Full CSS `--pdfMargin` shorthand** — 1, 2, 3, or 4 values (`mm`, `cm`, `in`, `pt`, `px`).
   - **Real `--extractIframes`** — inlines `srcdoc` and same-origin `<iframe src>` content safely in both HTTP and `--docsDir` modes (cross-origin iframes stay blocked).
@@ -23,26 +25,50 @@ See **[AVANT_APRES.md](AVANT_APRES.md)** for the full measured Before vs After b
 - **Zero-server `--docsDir`** — reads local static builds directly from disk via `std.sys.Fs` (no Express server, no port probing), resolving relative `--coverImage`, `--baseUrl` prefix, local CSS, and local iframes cleanly with 0 warnings.
 - **Capability-enforced security** — `bloodpdf` declares `caps: []` (mathematically SSRF-impossible rendering core), and Blood's `http.Client.Reactor` stays fail-closed (`allow_http: false, allow_private_ips: false`) for public HTTPS sites.
 
-## Requirements
+## Installation
 
-- [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25` (macOS arm64, Linux x86-64, or Linux arm64)
-
-## Build & Test
+### 1. npm / npx (seamless v1 continuity — 0 dependencies)
 
 ```sh
-blood test                         # 18 offline unit + end-to-end tests (http.Client.Stub + MemFs)
-blood check && blood lint          # Type, ownership, capability & 0-lint verification
-blood build --release -o docs-to-pdf
+# Run directly with npx
+npx docs-to-pdf docusaurus --version=3 \
+  --initialDocURLs="https://docusaurus.io/docs" \
+  --includeSiteCss
+
+# Or install globally
+npm install -g docs-to-pdf
 ```
 
-### Docker (multi-stage Pure-Blood image)
+The npm package (`8.8 KB`, zero dependencies) automatically downloads and verifies (`SHA256SUMS.txt`) the matching prebuilt native binary (`linux-x86_64`, `linux-arm64`, `macos-arm64`) from GitHub Releases.
+
+Environment variables for custom setups:
+- `DOCS_TO_PDF_BINARY=/path/to/docs-to-pdf` — use a custom/preinstalled binary directly
+- `DOCS_TO_PDF_DOWNLOAD_BASE_URL=https://mirror.internal/docs-to-pdf/v2.0.0` — use a private artifact mirror
+- `DOCS_TO_PDF_SKIP_DOWNLOAD=1` — skip the `postinstall` binary download
+
+### 2. Standalone native binary (zero Node.js)
+
+Download `docs-to-pdf-{linux-x86_64,linux-arm64,macos-arm64}` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/jean-humann/docs-to-pdf/releases).
+
+### 3. Docker (~111 MB image, zero Chromium)
 
 ```sh
-docker build -t docs-to-pdf:blood .
-docker run --rm -v "$PWD:/work" -w /work docs-to-pdf:blood docusaurus --version=3 \
+docker run --rm -v "$PWD:/work" -w /work ghcr.io/jean-humann/docs-to-pdf:latest \
+  docusaurus --version=3 \
   --initialDocURLs="https://docusaurus.io/docs" \
   --includeSiteCss \
   -o /work/docusaurus.pdf
+```
+
+### 4. Build from source
+
+Requires [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25` (and Node.js `>= 18` only if running the npm wrapper tests):
+
+```sh
+blood pkg fetch
+blood check && blood test && blood lint   # 18 offline Blood tests, 0 lint findings
+blood build --release -o docs-to-pdf
+npm test                                  # 5 npm wrapper & programmatic API tests
 ```
 
 ## Usage
@@ -50,7 +76,7 @@ docker run --rm -v "$PWD:/work" -w /work docs-to-pdf:blood docusaurus --version=
 ### Docusaurus v1 / v2 / v3 (live HTTPS, with full site theme)
 
 ```sh
-./docs-to-pdf docusaurus --version=3 \
+docs-to-pdf docusaurus --version=3 \
   --initialDocURLs="https://docusaurus.io/docs" \
   --includeSiteCss \
   --coverTitle="Docusaurus Documentation" \
@@ -63,7 +89,7 @@ docker run --rm -v "$PWD:/work" -w /work docs-to-pdf:blood docusaurus --version=
 ### Local static build (direct filesystem read, zero HTTP server)
 
 ```sh
-./docs-to-pdf docusaurus --version=3 \
+docs-to-pdf docusaurus --version=3 \
   --docsDir=./build \
   --includeSiteCss \
   --coverTitle="My Docs" \
@@ -75,7 +101,7 @@ docker run --rm -v "$PWD:/work" -w /work docs-to-pdf:blood docusaurus --version=
 ### Generic documentation site (`core` — VitePress, MkDocs, Starlight, Sphinx, etc.)
 
 ```sh
-./docs-to-pdf \
+docs-to-pdf \
   --initialDocURLs="https://example.com/docs/intro" \
   --contentSelector="article" \
   --paginationSelector="a.next-page" \
@@ -90,23 +116,42 @@ docker run --rm -v "$PWD:/work" -w /work docs-to-pdf:blood docusaurus --version=
   -o docs.pdf
 ```
 
+### Programmatic Node.js / TypeScript API
+
+```js
+const { generateDocusaurusPDF, generatePDF } = require('docs-to-pdf');
+
+await generateDocusaurusPDF({
+  version: 3,
+  docsDir: './build',
+  includeSiteCss: true,
+  coverTitle: 'My Documentation',
+  outputPDFFilename: 'docs.pdf',
+});
+```
+
 ## Architecture
 
 ```
+bin/docs-to-pdf.js         Strict CommonJS CLI launcher (zero deps, forwards to native binary)
+lib/binary.js              Platform resolver, SHA-256 verified release downloader & local cache
+lib/index.js (+ .d.ts)     Programmatic Node.js / TypeScript API (generatePDF, generateDocusaurusPDF)
+scripts/postinstall.js     Automatic prebuilt binary fetch on npm install
 src/
-├── main.blood         CLI entrypoint, capability boundary, timing & JSON telemetry
-├── cli.blood          Argument parser (v1-compatible flags + Blood-native options)
-├── config.blood       Strongly-typed Config, PaperFormat (A0–A6, Letter, Legal, Tabloid, Ledger), 1–4 value Margins, Docusaurus presets
-├── url.blood          WHATWG URL resolution, same-origin checks, canonical page keys (#336), fail-closed policy
-├── svg_prep.blood     Pure-Blood SVG <style> CSS inliner, opacity normalizer & viewBox synthesizer
-├── emoji.blood        Pure-Blood inline vector <svg> emoji renderer & UTF-8 text escaper
-├── dom.blood          HTML5 DOM extraction, O(1) CSS3 selector matcher, iframe inliner, generic line numbering & dark-mode filter
-├── fetch.blood        HTTP/HTTPS client (pkg/http + concurrent execute_all) & direct --docsDir FS
-├── crawler.blood      Single-parse cached DOM crawler, parallel Wave 1 seeds + unified Wave 2 asset/CSS/iframe/cover batch
-├── document.blood     Pure Cover + TOC + fast-path internal link rewriter + comment-safe site-CSS sanitizer & CSS3 @page print
-├── fonts.blood        Custom --font loader + system TrueType UTF-8 discovery
-├── render.blood       Pure bridge to bloodpdf.render_html_to_pdf (caps: [])
+├── main.blood             CLI entrypoint, capability boundary, timing & JSON telemetry
+├── cli.blood              Argument parser (v1-compatible flags + Blood-native options)
+├── config.blood           Strongly-typed Config, PaperFormat (A0–A6, Letter, Legal, Tabloid, Ledger), 1–4 value Margins, Docusaurus presets
+├── url.blood              WHATWG URL resolution, same-origin checks, canonical page keys (#336), fail-closed policy
+├── svg_prep.blood         Pure-Blood SVG <style> CSS inliner, opacity normalizer & viewBox synthesizer
+├── emoji.blood            Pure-Blood inline vector <svg> emoji renderer & UTF-8 text escaper
+├── dom.blood              HTML5 DOM extraction, O(1) CSS3 selector matcher, iframe inliner, generic line numbering & dark-mode filter
+├── fetch.blood            HTTP/HTTPS client (pkg/http + concurrent execute_all) & direct --docsDir FS
+├── crawler.blood          Single-parse cached DOM crawler, parallel Wave 1 seeds + unified Wave 2 asset/CSS/iframe/cover batch
+├── document.blood         Pure Cover + TOC + fast-path internal link rewriter + comment-safe site-CSS sanitizer & CSS3 @page print
+├── fonts.blood            Custom --font loader + system TrueType UTF-8 discovery
+├── render.blood           Pure bridge to bloodpdf.render_html_to_pdf (caps: [])
 └── docs_to_pdf_tests.blood  18 offline unit & end-to-end PDF 1.7 verification tests
+tests/npm/wrapper.test.js  5 npm CLI, CommonJS, SHA-256 & API E2E tests
 ```
 
 ## License
