@@ -1,0 +1,934 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Pure Document Assembler (caps: [])
+// Builds Cover, Table of Contents, deterministic heading IDs, cross-page
+// internal PDF jump links (#336), native CSS3 @page / @page :first headers &
+// footers, and a clean publication-grade print stylesheet for bloodpdf.
+// ============================================================================
+
+pub struct TocEntry {
+    pub level: u8
+    pub id: str
+    pub text: str
+}
+
+pub struct PageAnchorEntry {
+    pub page_top_id: str
+    pub headings: Map<str, str>
+}
+
+pub struct AssembledDocument {
+    pub html: str
+    pub title: str
+    pub toc_entries: Vec<TocEntry>
+    pub internal_links_rewritten: u64
+}
+
+priv fn heading_level_from_tag(tag_lower: str) -> u8 {
+    if tag_lower == "h1" { return 1u8 }
+    if tag_lower == "h2" { return 2u8 }
+    if tag_lower == "h3" { return 3u8 }
+    if tag_lower == "h4" { return 4u8 }
+    if tag_lower == "h5" { return 5u8 }
+    if tag_lower == "h6" { return 6u8 }
+    0u8
+}
+
+/// Processes a single page's HTML through `bloodpdf.parse_html`, assigns deterministic
+/// page-namespaced heading IDs (`{page_slug}--{slug}-{idx}`), records TOC entries (h1..h3),
+/// and maps original heading IDs -> rewritten IDs for internal PDF link resolution.
+priv fn index_and_rewrite_page_headings(
+    page_html: str,
+    page_slug: str,
+    mut heading_counter: u64,
+    mut toc: Vec<TocEntry>,
+) -> (str, Map<str, str>) {
+    let tree = bloodpdf.parse_html(page_html)
+    let body_id = bloodpdf.dom_find_body(tree)
+    let heading_map = Map.new<str, str>()
+    let id_overrides = Map.new<u32, str>()
+
+    // Walk DOM in document order to find h1..h6
+    let stack: Vec<u32> = [body_id]
+    while !stack.is_empty() {
+        let id = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
+            let tag_lower = std.text.ascii_lower_str(tree.nodes[idx].tag)
+            let lvl = heading_level_from_tag(tag_lower)
+            if lvl >= 1u8 && lvl <= 6u8 {
+                let text = collapse_whitespace(sanitize_pdf_text(bloodpdf.dom_text_content(tree, id)))
+                if !text.is_empty() {
+                    let orig_id = bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") ?? ""
+                    let base_slug = if !orig_id.is_empty() {
+                        slugify(orig_id, 40)
+                    } else {
+                        slugify(text, 40)
+                    }
+                    let safe_slug = if base_slug.is_empty() { "section" } else { base_slug }
+                    let new_id = "${page_slug}--${safe_slug}-${heading_counter}"
+                    heading_counter += 1
+
+                    id_overrides.insert(id, new_id.clone())
+                    if !orig_id.is_empty() && !heading_map.contains(orig_id) {
+                        heading_map.insert(orig_id.clone(), new_id.clone())
+                    }
+                    let text_slug = slugify(text, 40)
+                    if !text_slug.is_empty() && !heading_map.contains(text_slug) {
+                        heading_map.insert(text_slug, new_id.clone())
+                    }
+
+                    if lvl <= 3u8 {
+                        toc.push(TocEntry {
+                            level: lvl
+                            id: new_id
+                            text
+                        })
+                    }
+                }
+            }
+        }
+        let k = tree.nodes[idx].children.len()
+        while k > 0 {
+            k -= 1
+            stack.push(tree.nodes[idx].children[k])
+        }
+    }
+
+    let empty_hrefs = Map.new<u32, str>()
+    let out = std.bytes.Bytes.new()
+    for child_id in tree.nodes[body_id.to_u64()].children {
+        reserialize_with_overrides(tree, child_id, id_overrides, empty_hrefs, mut out, 0)
+    }
+    (std.text.from_utf8_lossy(out.view_of()), heading_map)
+}
+
+/// Rewrites `<a href>` links pointing to pages inside this PDF export into bare `#anchor`
+/// internal PDF jump links (#336), counting how many links were rewritten.
+pub fn rewrite_internal_links_html(
+    page_html: str,
+    page_url: str,
+    anchor_map: Map<str, PageAnchorEntry>,
+) -> (str, u64) {
+    let tree = bloodpdf.parse_html(page_html)
+    let body_id = bloodpdf.dom_find_body(tree)
+    let rewritten = 0u64
+    let href_overrides = Map.new<u32, str>()
+
+    let stack: Vec<u32> = [body_id]
+    while !stack.is_empty() {
+        let id = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element
+            && std.text.ascii_lower_str(tree.nodes[idx].tag) == "a"
+        {
+            if bloodpdf.DomNode.get_attr(tree.nodes[idx], "href") is .Some(href) {
+                if normalize_page_key(href, page_url) is .Some(page_key) {
+                    if anchor_map.get_view(page_key) is .Some(entry) {
+                        let frag = extract_fragment(href)
+                        let target = if !frag.is_empty() {
+                            entry.headings.lookup(frag) ?? entry.page_top_id.clone()
+                        } else {
+                            entry.page_top_id.clone()
+                        }
+                        href_overrides.insert(id, "#$target")
+                        rewritten += 1
+                    }
+                }
+            }
+        }
+        let k = tree.nodes[idx].children.len()
+        while k > 0 {
+            k -= 1
+            stack.push(tree.nodes[idx].children[k])
+        }
+    }
+
+    if rewritten == 0 {
+        return (page_html.clone(), 0)
+    }
+
+    let empty_ids = Map.new<u32, str>()
+    let out = std.bytes.Bytes.new()
+    for child_id in tree.nodes[body_id.to_u64()].children {
+        reserialize_with_overrides(tree, child_id, empty_ids, href_overrides, mut out, 0)
+    }
+    (std.text.from_utf8_lossy(out.view_of()), rewritten)
+}
+
+priv fn is_void_html_tag(tag_lower: str) -> bool {
+    tag_lower == "area"
+        || tag_lower == "base"
+        || tag_lower == "br"
+        || tag_lower == "col"
+        || tag_lower == "embed"
+        || tag_lower == "hr"
+        || tag_lower == "img"
+        || tag_lower == "input"
+        || tag_lower == "link"
+        || tag_lower == "meta"
+        || tag_lower == "param"
+        || tag_lower == "source"
+        || tag_lower == "track"
+        || tag_lower == "wbr"
+}
+
+priv fn reserialize_with_overrides(
+    tree: bloodpdf.DomTree,
+    node_id: u32,
+    id_overrides: Map<u32, str>,
+    href_overrides: Map<u32, str>,
+    mut out: std.bytes.Bytes,
+    depth: u64,
+) {
+    if depth > 128 {
+        return
+    }
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    let kind = tree.nodes[idx].kind
+    if kind == bloodpdf.NodeKind.Comment {
+        return
+    }
+    if kind == bloodpdf.NodeKind.Text {
+        out.push_str(escape_html_text(tree.nodes[idx].text))
+        return
+    }
+    if kind == bloodpdf.NodeKind.Document {
+        for child_id in tree.nodes[idx].children {
+            reserialize_with_overrides(tree, child_id, id_overrides, href_overrides, mut out, depth + 1)
+        }
+        return
+    }
+
+    let tag = tree.nodes[idx].tag
+    let tag_lower = std.text.ascii_lower_str(tag)
+    let override_id = id_overrides.lookup(node_id)
+    let override_href = href_overrides.lookup(node_id)
+
+    out.push_byte('<')
+    out.push_str(tag)
+    let wrote_id = false
+    for attr in tree.nodes[idx].attrs {
+        let aname = std.text.ascii_lower_str(attr.name)
+        let val = attr.value.clone()
+        if aname == "id" {
+            if override_id is .Some(new_id) {
+                val = new_id.clone()
+                wrote_id = true
+            }
+        }
+        if aname == "href" {
+            if override_href is .Some(new_href) {
+                val = new_href.clone()
+            }
+        }
+        out.push_byte(' ')
+        out.push_str(attr.name)
+        out.push_str("=\"")
+        out.push_str(escape_html_attr(val))
+        out.push_byte('"')
+    }
+    if !wrote_id {
+        if override_id is .Some(new_id) {
+            out.push_str(" id=\"")
+            out.push_str(escape_html_attr(new_id))
+            out.push_byte('"')
+        }
+    }
+    out.push_byte('>')
+
+    if !tree.nodes[idx].is_svg && is_void_html_tag(tag_lower) {
+        return
+    }
+
+    for child_id in tree.nodes[idx].children {
+        reserialize_with_overrides(tree, child_id, id_overrides, href_overrides, mut out, depth + 1)
+    }
+
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_byte('>')
+}
+
+/// Collapses runs of ASCII whitespace into single spaces and trims ends.
+pub fn collapse_whitespace(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_space = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if ws {
+            if !in_space {
+                out.push_byte(' ')
+                in_space = true
+            }
+        } else {
+            out.push_byte(b)
+            in_space = false
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim()
+}
+
+/// Converts a user header/footer template (plain text, `{page}`/`{pages}`/`{title}`,
+/// or legacy Puppeteer `<span class="pageNumber">`/`totalPages`/`title`) into a CSS3
+/// `content:` expression for `@page` margin boxes.
+pub fn template_to_css_content(raw_template: str, doc_title: str) -> str {
+    let trimmed = raw_template.trim()
+    if trimmed.is_empty() {
+        return "none"
+    }
+    // Strip simple HTML tags while keeping Puppeteer placeholder spans
+    let normalized = trimmed
+        .replace("<span class=\"pageNumber\"></span>", "{page}")
+        .replace("<span class='pageNumber'></span>", "{page}")
+        .replace("<span class=\"totalPages\"></span>", "{pages}")
+        .replace("<span class='totalPages'></span>", "{pages}")
+        .replace("<span class=\"title\"></span>", "{title}")
+        .replace("<span class='title'></span>", "{title}")
+    let plain = collapse_whitespace(strip_html_tags(normalized))
+    if plain.is_empty() {
+        return "none"
+    }
+    let with_title = plain.replace("{title}", doc_title)
+
+    // Split around {page} and {pages} tokens into CSS content parts (UTF-8 safe: only slice at ASCII '{')
+    let parts: Vec<str> = []
+    let pos = 0u64
+    let buf = std.bytes.Bytes.new()
+    while pos < with_title.len() {
+        let b = with_title.byte(pos)
+        if b == '{' && pos + 6 <= with_title.len() && with_title[pos..(pos + 6)] == "{page}" {
+            if !buf.is_empty() {
+                parts.push(css_quote(std.text.from_utf8_lossy(buf.view_of())))
+                buf.clear()
+            }
+            parts.push("counter(page)")
+            pos += 6
+        } else if b == '{' && pos + 7 <= with_title.len() && with_title[pos..(pos + 7)] == "{pages}" {
+            if !buf.is_empty() {
+                parts.push(css_quote(std.text.from_utf8_lossy(buf.view_of())))
+                buf.clear()
+            }
+            parts.push("counter(pages)")
+            pos += 7
+        } else {
+            buf.push_byte(b)
+            pos += 1
+        }
+    }
+    if !buf.is_empty() {
+        parts.push(css_quote(std.text.from_utf8_lossy(buf.view_of())))
+    }
+    if parts.is_empty() {
+        return "none"
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn strip_html_tags(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_tag = false
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == '<' {
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn css_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds the complete, self-contained HTML5 + CSS3 Paged Media document ready for `bloodpdf`.
+pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
+    let doc_title = if !cfg.cover_title.is_empty() {
+        cfg.cover_title.clone()
+    } else if !crawl.pages.is_empty() && !crawl.pages[0].title.is_empty() {
+        crawl.pages[0].title.clone()
+    } else {
+        "Documentation"
+    }
+
+    // Pass 1: assign deterministic page-namespaced heading IDs & collect TOC + anchor map
+    let toc: Vec<TocEntry> = []
+    let anchor_map = Map.new<str, PageAnchorEntry>()
+    let indexed_chunks: Vec<(str, str, str)> = [] // (url, page_top_id, html)
+    let heading_counter = 0u64
+
+    for i in 0..crawl.pages.len() {
+        let page = crawl.pages[i]
+        let page_key = normalize_page_key(page.url, page.url) ?? canonicalize_path(url_pathname(page.url))
+        let page_slug = build_page_slug(page_key)
+        let page_top_id = "page-${page_slug}-${i}"
+
+        let (rewritten_html, heading_map) = index_and_rewrite_page_headings(
+            page.content_html,
+            page_slug,
+            mut heading_counter,
+            mut toc,
+        )
+
+        if !anchor_map.contains(page_key) {
+            anchor_map.insert(page_key, PageAnchorEntry {
+                page_top_id: page_top_id.clone()
+                headings: move heading_map
+            })
+        }
+        indexed_chunks.push((page.url.clone(), page_top_id, rewritten_html))
+    }
+
+    // Pass 2: rewrite cross-page hyperlinks to internal PDF `#anchor` jumps (#336)
+    let content_buf = std.bytes.Bytes.new()
+    let total_rewritten = 0u64
+    for i in 0..indexed_chunks.len() {
+        let (page_url, page_top_id, html_chunk) = indexed_chunks[i]
+        let final_chunk = if cfg.no_internal_links {
+            html_chunk.clone()
+        } else {
+            let (rw, count) = rewrite_internal_links_html(html_chunk, page_url, anchor_map)
+            total_rewritten += count
+            rw
+        }
+        content_buf.push_str("<section class=\"dtp-doc-page\" id=\"")
+        content_buf.push_str(escape_html_attr(page_top_id))
+        content_buf.push_str("\">\n")
+        content_buf.push_str(final_chunk)
+        content_buf.push_str("\n</section>\n")
+    }
+
+    // Build Cover HTML
+    let cover_html = if cfg.disable_cover {
+        ""
+    } else {
+        build_cover_html(doc_title, cfg.cover_sub, crawl.cover_image_html, crawl.pages.len())
+    }
+
+    // Build Table of Contents HTML
+    let toc_html = if cfg.disable_toc || toc.is_empty() {
+        ""
+    } else {
+        build_toc_html(cfg.toc_title, toc.view_of())
+    }
+
+    // Build CSS3 @page rules (native headers/footers & @page :first cover exclusion!)
+    let page_css = build_page_css(cfg, doc_title)
+
+    let html_buf = std.bytes.Bytes.new()
+    html_buf.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>")
+    html_buf.push_str(escape_html_text(doc_title))
+    html_buf.push_str("</title>\n<style>\n")
+    if !crawl.site_css.is_empty() {
+        html_buf.push_str(crawl.site_css)
+        html_buf.push_str("\n")
+    }
+    html_buf.push_str(default_print_css())
+    html_buf.push_str("\n")
+    html_buf.push_str(page_css)
+    if !cfg.css_style.is_empty() {
+        html_buf.push_str("\n/* User --cssStyle */\n")
+        html_buf.push_str(cfg.css_style)
+    }
+    html_buf.push_str("\n</style>\n</head>\n<body>\n")
+    if !cover_html.is_empty() {
+        html_buf.push_str(cover_html)
+    }
+    if !toc_html.is_empty() {
+        html_buf.push_str(toc_html)
+    }
+    html_buf.push_str("<main class=\"dtp-content\">\n")
+    html_buf.push_bytes(content_buf.view_of())
+    html_buf.push_str("</main>\n</body>\n</html>\n")
+
+    AssembledDocument {
+        html: std.text.from_utf8_lossy(html_buf.view_of())
+        title: doc_title
+        toc_entries: move toc
+        internal_links_rewritten: total_rewritten
+    }
+}
+
+priv fn build_cover_html(title: str, subtitle: str, cover_image_html: str, page_count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<div class=\"dtp-cover\">\n")
+    out.push_str("  <div class=\"dtp-cover-accent\"></div>\n")
+    if !cover_image_html.is_empty() {
+        out.push_str("  ")
+        out.push_str(cover_image_html)
+        out.push_str("\n")
+    }
+    out.push_str("  <div class=\"dtp-cover-title\">")
+    out.push_str(escape_html_text(title))
+    out.push_str("</div>\n")
+    if !subtitle.is_empty() {
+        // Allow intentional <br/> / <br> line breaks in --coverSub (matches docs-to-pdf v1)
+        let sub_escaped = escape_html_text(subtitle)
+            .replace("&lt;br/&gt;", "<br/>")
+            .replace("&lt;br /&gt;", "<br/>")
+            .replace("&lt;br&gt;", "<br/>")
+        out.push_str("  <div class=\"dtp-cover-sub\">")
+        out.push_str(sub_escaped)
+        out.push_str("</div>\n")
+    }
+    out.push_str("  <div class=\"dtp-cover-meta\">")
+    out.push_u64(page_count)
+    if page_count == 1 {
+        out.push_str(" documentation page")
+    } else {
+        out.push_str(" documentation pages")
+    }
+    out.push_str(" &middot; Generated with docs-to-pdf (Blood + bloodpdf)</div>\n")
+    out.push_str("</div>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn build_toc_html(toc_title: str, entries: [TocEntry]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<nav class=\"dtp-toc\">\n")
+    out.push_str("  <div class=\"dtp-toc-title\">")
+    out.push_str(escape_html_text(toc_title))
+    out.push_str("</div>\n")
+    out.push_str("  <ul class=\"dtp-toc-list\">\n")
+    for e in entries {
+        out.push_str("    <li class=\"dtp-toc-item dtp-toc-l")
+        out.push_u64(e.level.to_u64())
+        out.push_str("\"><a href=\"#")
+        out.push_str(escape_html_attr(e.id))
+        out.push_str("\">")
+        out.push_str(escape_html_text(e.text))
+        out.push_str("</a></li>\n")
+    }
+    out.push_str("  </ul>\n</nav>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn build_page_css(cfg: Config, doc_title: str) -> str {
+    let header_content = if !cfg.header_template.is_empty() {
+        template_to_css_content(cfg.header_template, doc_title)
+    } else {
+        css_quote(doc_title)
+    }
+    let footer_content = if !cfg.footer_template.is_empty() {
+        template_to_css_content(cfg.footer_template, doc_title)
+    } else {
+        "\"Page \" counter(page) \" / \" counter(pages)"
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("@page {\n")
+    out.push_str("  @top-center {\n")
+    out.push_str("    content: ")
+    out.push_str(header_content)
+    out.push_str(";\n")
+    out.push_str("    font-family: \"DocsSans\", Helvetica, Arial, sans-serif;\n")
+    out.push_str("    font-size: 8pt;\n")
+    out.push_str("    color: #64748b;\n")
+    out.push_str("  }\n")
+    out.push_str("  @bottom-center {\n")
+    out.push_str("    content: ")
+    out.push_str(footer_content)
+    out.push_str(";\n")
+    out.push_str("    font-family: \"DocsSans\", Helvetica, Arial, sans-serif;\n")
+    out.push_str("    font-size: 8pt;\n")
+    out.push_str("    color: #64748b;\n")
+    out.push_str("  }\n")
+    out.push_str("}\n")
+
+    // Native CSS3 @page :first replaces Puppeteer's double-render + pdf-lib page swap!
+    if !cfg.disable_cover && (cfg.exclude_cover_page_header_footer || cfg.header_template.is_empty()) {
+        out.push_str("@page :first {\n")
+        out.push_str("  @top-center { content: none; }\n")
+        out.push_str("  @bottom-center { content: none; }\n")
+        out.push_str("}\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Clean, publication-grade print stylesheet tailored for bloodpdf's CSS3 Paged Media engine.
+pub fn default_print_css() -> str {
+    """
+    * { box-sizing: border-box; }
+    body {
+      font-family: "DocsSans", Helvetica, Arial, sans-serif;
+      font-size: 10pt;
+      line-height: 1.55;
+      color: #1e293b;
+      margin: 0;
+      padding: 0;
+    }
+
+    /* Cover Page */
+    .dtp-cover {
+      page-break-after: always;
+      break-after: page;
+      padding-top: 90pt;
+      padding-left: 12pt;
+      padding-right: 12pt;
+    }
+    .dtp-cover-accent {
+      width: 56pt;
+      height: 5pt;
+      background-color: #2563eb;
+      border-radius: 3pt;
+      margin-bottom: 24pt;
+    }
+    .dtp-cover-logo {
+      margin-bottom: 22pt;
+    }
+    .dtp-cover-logo img,
+    .dtp-cover-svg svg {
+      max-width: 140pt;
+      max-height: 90pt;
+      height: auto;
+    }
+    .dtp-cover-title {
+      font-size: 28pt;
+      font-weight: 700;
+      line-height: 1.18;
+      color: #0f172a;
+      margin-bottom: 14pt;
+    }
+    .dtp-cover-sub {
+      font-size: 13pt;
+      line-height: 1.5;
+      color: #475569;
+      margin-bottom: 32pt;
+    }
+    .dtp-cover-meta {
+      margin-top: 48pt;
+      padding-top: 14pt;
+      border-top: 1pt solid #e2e8f0;
+      font-size: 9pt;
+      color: #64748b;
+    }
+
+    /* Table of Contents */
+    .dtp-toc {
+      page-break-after: always;
+      break-after: page;
+    }
+    .dtp-toc-title {
+      font-size: 17pt;
+      font-weight: 700;
+      color: #0f172a;
+      padding-bottom: 6pt;
+      margin-bottom: 10pt;
+      border-bottom: 1.5pt solid #e2e8f0;
+    }
+    .dtp-toc-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .dtp-toc-item {
+      margin: 1.8pt 0;
+      line-height: 1.32;
+    }
+    .dtp-toc-item a {
+      color: #1e293b;
+      text-decoration: none;
+    }
+    .dtp-toc-l1 {
+      font-weight: 700;
+      font-size: 9.8pt;
+      margin-top: 6pt;
+      color: #0f172a;
+    }
+    .dtp-toc-l2 {
+      padding-left: 14pt;
+      font-size: 8.9pt;
+      color: #334155;
+    }
+    .dtp-toc-l3 {
+      padding-left: 28pt;
+      font-size: 8.3pt;
+      color: #64748b;
+    }
+
+    /* Document Sections */
+    .dtp-doc-page {
+      margin-bottom: 24pt;
+    }
+    .dtp-doc-page + .dtp-doc-page {
+      page-break-before: always;
+      break-before: page;
+    }
+
+    /* Typography */
+    h1, h2, h3, h4, h5, h6 {
+      color: #0f172a;
+      font-weight: 700;
+      line-height: 1.25;
+      page-break-after: avoid;
+      break-after: avoid;
+      margin-top: 18pt;
+      margin-bottom: 7pt;
+    }
+    h1 {
+      font-size: 20pt;
+      margin-top: 0;
+      padding-bottom: 6pt;
+      border-bottom: 1pt solid #e2e8f0;
+    }
+    h2 { font-size: 14.5pt; }
+    h3 { font-size: 12pt; }
+    h4 { font-size: 10.5pt; }
+    p {
+      margin-top: 0;
+      margin-bottom: 8.5pt;
+      orphans: 3;
+      widows: 3;
+    }
+    a {
+      color: #2563eb;
+      text-decoration: none;
+    }
+    ul, ol {
+      margin-top: 0;
+      margin-bottom: 9pt;
+      padding-left: 18pt;
+    }
+    li {
+      margin-bottom: 3pt;
+    }
+    hr {
+      border: none;
+      border-top: 1pt solid #e2e8f0;
+      margin: 14pt 0;
+    }
+
+    /* Code */
+    code {
+      font-family: "DocsMono", Courier, monospace;
+      font-size: 8.6pt;
+      background-color: #f1f5f9;
+      color: #0f172a;
+      padding: 1pt 3.5pt;
+      border-radius: 2.5pt;
+    }
+    pre {
+      font-family: "DocsMono", Courier, monospace;
+      font-size: 8.2pt;
+      line-height: 1.45;
+      background-color: #f8fafc;
+      border: 0.75pt solid #cbd5e1;
+      border-left: 3pt solid #3b82f6;
+      border-radius: 4pt;
+      padding: 9pt 11pt;
+      margin: 10pt 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    pre code {
+      background-color: transparent;
+      padding: 0;
+      border-radius: 0;
+      font-size: 8.2pt;
+    }
+
+    /* Blockquotes & Docusaurus Admonitions */
+    blockquote,
+    .admonition,
+    .theme-admonition,
+    [class*="admonition_"] {
+      margin: 10pt 0;
+      padding: 9pt 12pt;
+      background-color: #f8fafc;
+      border: 0.75pt solid #e2e8f0;
+      border-left: 3.5pt solid #2563eb;
+      border-radius: 4pt;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .alert--success,
+    .theme-admonition-tip {
+      background-color: #f0fdf4;
+      border-color: #bbf7d0;
+      border-left-color: #16a34a;
+    }
+    .alert--warning,
+    .theme-admonition-caution {
+      background-color: #fffbeb;
+      border-color: #fde68a;
+      border-left-color: #d97706;
+    }
+    .alert--danger,
+    .theme-admonition-danger {
+      background-color: #fef2f2;
+      border-color: #fecaca;
+      border-left-color: #dc2626;
+    }
+    .alert--secondary,
+    .theme-admonition-note {
+      background-color: #f8fafc;
+      border-color: #cbd5e1;
+      border-left-color: #64748b;
+    }
+    [class*="admonitionHeading"] {
+      display: flex;
+      align-items: center;
+      gap: 5pt;
+      font-weight: 700;
+      font-size: 8.5pt;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #0f172a;
+      margin-bottom: 5pt;
+    }
+    [class*="admonitionIcon"] {
+      display: inline-block;
+      width: 12pt;
+      height: 12pt;
+    }
+    [class*="admonitionIcon"] svg {
+      width: 12pt;
+      height: 12pt;
+      display: block;
+    }
+    [class*="iconExternalLink"],
+    a svg {
+      width: 8.5pt;
+      height: 8.5pt;
+      display: inline-block;
+      vertical-align: middle;
+      margin-left: 2pt;
+    }
+    .theme-doc-version-badge,
+    .badge {
+      display: inline-block;
+      font-size: 7.8pt;
+      font-weight: 600;
+      color: #334155;
+      background-color: #f1f5f9;
+      border: 0.5pt solid #cbd5e1;
+      border-radius: 99pt;
+      padding: 1.5pt 7pt;
+      margin-bottom: 6pt;
+    }
+    ul.tabs {
+      display: flex;
+      list-style: none;
+      padding: 0;
+      margin: 8pt 0 4pt 0;
+      gap: 6pt;
+      border-bottom: 1pt solid #e2e8f0;
+    }
+    ul.tabs li {
+      padding: 3pt 8pt;
+      font-size: 8.5pt;
+      font-weight: 600;
+      color: #64748b;
+      margin-bottom: 0;
+    }
+    ul.tabs li.tabs__item--active {
+      color: #2563eb;
+      border-bottom: 2pt solid #2563eb;
+    }
+    button {
+      font-family: "DocsSans", Helvetica, Arial, sans-serif;
+      font-size: 8.5pt;
+      padding: 3pt 8pt;
+      border: 0.75pt solid #cbd5e1;
+      border-radius: 3pt;
+      background-color: #f8fafc;
+      color: #334155;
+    }
+    kbd {
+      font-family: "DocsMono", Courier, monospace;
+      font-size: 8pt;
+      padding: 1pt 4pt;
+      border: 0.6pt solid #cbd5e1;
+      border-radius: 3pt;
+      background-color: #f8fafc;
+    }
+    blockquote p:last-child,
+    .admonition p:last-child,
+    .theme-admonition p:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 11pt 0;
+      font-size: 9pt;
+    }
+    thead {
+      display: table-header-group;
+    }
+    th {
+      background-color: #f1f5f9;
+      color: #0f172a;
+      font-weight: 700;
+      text-align: left;
+      padding: 6pt 8pt;
+      border: 0.6pt solid #cbd5e1;
+    }
+    td {
+      padding: 5.5pt 8pt;
+      border: 0.6pt solid #e2e8f0;
+      vertical-align: top;
+    }
+    tr {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+
+    /* Media */
+    img {
+      max-width: 100%;
+      height: auto;
+      display: block;
+      margin: 8pt 0;
+    }
+    .dtp-inline-svg svg {
+      max-width: 100%;
+      height: auto;
+    }
+    details {
+      margin: 8pt 0;
+      padding: 8pt 10pt;
+      border: 0.75pt solid #e2e8f0;
+      border-radius: 4pt;
+      background-color: #f8fafc;
+    }
+    summary {
+      font-weight: 700;
+      color: #0f172a;
+      margin-bottom: 4pt;
+    }
+    """
+}

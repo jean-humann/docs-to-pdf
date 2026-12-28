@@ -1,6 +1,0 @@
-[tools]
-node = "22"
-yarn = "1.22.22"
-
-[env]
-NODE_NO_WARNINGS = "1"

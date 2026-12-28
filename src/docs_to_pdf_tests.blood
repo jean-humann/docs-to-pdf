@@ -1,0 +1,237 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Comprehensive Unit & Offline End-to-End Tests
+// Zero network, zero Chromium — uses http.Client.Stub + std.sys.MemFs + bloodpdf
+// ============================================================================
+
+test "CLI parsing: docusaurus v2 & v3 presets and overrides" {
+    let cfg = parse_cli_args([
+        "docusaurus",
+        "--version=3",
+        "--initialDocURLs=https://example.com/docs/intro",
+        "--coverTitle=My Docs",
+        "--pdfMargin=20mm,15mm,20mm,15mm",
+        "--paperFormat=Letter",
+        "--excludeCoverPageHeaderFooter",
+    ]).ok()
+    assert cfg is .Some(_)
+    let .Some(c) = cfg else { return }
+    assert c.subcommand == "docusaurus"
+    assert c.docusaurus_version == 3
+    assert c.content_selector == "article"
+    assert c.pagination_selector == "a.pagination-nav__link.pagination-nav__link--next"
+    assert c.paper_format == PaperFormat.Letter
+    assert c.cover_title == "My Docs"
+    assert c.exclude_cover_page_header_footer
+    assert c.margins.top > 56.0 && c.margins.top < 57.5
+}
+
+test "CLI parsing: rejects deprecated --pdfFormat and conflicting --docsDir + --initialDocURLs" {
+    assert parse_cli_args(["--initialDocURLs=https://a.com", "--pdfFormat=A4"]).is_err()
+    assert parse_cli_args(["docusaurus", "--docsDir=/tmp/build", "--initialDocURLs=https://a.com"]).is_err()
+    assert parse_cli_args(["docusaurus", "--version=99", "--initialDocURLs=https://a.com"]).is_err()
+}
+
+test "URL canonicalization, slugify, and same-site page keys (#336)" {
+    assert slugify("Hello, World! (v2.0)", 40) == "hello-world-v2-0"
+    assert build_page_slug("/docs/intro") == "docs-intro"
+    assert build_page_slug("/") == "root"
+
+    assert normalize_page_key("/docs/guide/index.html", "https://docs.example.com/docs/intro") == .Some("/docs/guide")
+    assert normalize_page_key("./api.html#methods", "https://docs.example.com/docs/intro") == .Some("/docs/api")
+    assert normalize_page_key("https://other.example.com/docs/api", "https://docs.example.com/docs/intro") == .None
+    assert normalize_page_key("#local-heading", "https://docs.example.com/docs/intro") == .None
+    assert normalize_page_key("mailto:hi@example.com", "https://docs.example.com/docs/intro") == .None
+}
+
+test "Transport policy stays fail-closed for public HTTPS and unlocks http/localhost only when needed" {
+    let (h1, p1) = transport_policy_for_urls(["https://docusaurus.io/docs"])
+    assert !h1 && !p1
+
+    let (h2, p2) = transport_policy_for_urls(["http://127.0.0.1:3000/docs"])
+    assert h2 && p2
+}
+
+test "Basic Auth header encoding" {
+    let hdr = make_basic_auth_header("alice", "secret")
+    assert hdr == "Basic YWxpY2U6c2VjcmV0"
+    assert make_basic_auth_header("", "") == ""
+}
+
+test "Template to CSS3 @page content expression" {
+    let footer = template_to_css_content(
+        "<div>Page <span class=\"pageNumber\"></span> of <span class=\"totalPages\"></span></div>",
+        "My Guide",
+    )
+    assert footer == "\"Page \" counter(page) \" of \" counter(pages)"
+
+    let header = template_to_css_content("{title} — {page}/{pages}", "Blood Docs")
+    assert header == "\"Blood Docs — \" counter(page) \"/\" counter(pages)"
+}
+
+test "DOM extraction, exclude selectors, details expansion, and next-page discovery" {
+    let html = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>Intro | Docs</title>
+      <meta name="keywords" content="guide, blood, pdf">
+    </head>
+    <body>
+      <nav class="navbar">Top Nav</nav>
+      <article>
+        <div class="breadcrumbs">Home / Intro</div>
+        <h1 id="welcome">Welcome</h1>
+        <p>Read the <a href="/docs/next#setup">next guide</a>.</p>
+        <details><summary>More info</summary><p>Hidden detail</p></details>
+        <a class="theme-edit-this-page" href="/edit">Edit</a>
+      </article>
+      <a class="pagination-nav__link pagination-nav__link--next" href="/docs/next">Next</a>
+    </body>
+    </html>
+    """
+    let tree = bloodpdf.parse_html(html)
+    assert extract_page_title(tree) == "Intro | Docs"
+    assert match_filter_keyword(tree, "blood")
+    assert !match_filter_keyword(tree, "unrelated")
+    assert find_next_url(tree, "a.pagination-nav__link.pagination-nav__link--next", "https://docs.example.com/docs/intro")
+        == .Some("https://docs.example.com/docs/next")
+
+    let .Some(art_id) = query_first(tree, tree.root, "article") else {
+        assert false
+        return
+    }
+    let out = serialize_subtree(
+        tree,
+        art_id,
+        [".breadcrumbs", ".theme-edit-this-page"],
+        true,
+        "https://docs.example.com/docs/intro",
+        "",
+        Map.new<str, str>(),
+    )
+    assert out.contains("Welcome")
+    assert !out.contains("Home / Intro")
+    assert !out.contains("Edit")
+    assert out.contains("open=\"open\"")
+    assert out.contains("https://docs.example.com/docs/next#setup")
+}
+
+test "End-to-end offline HTTP crawl + internal PDF link rewriting + bloodpdf PDF 1.7 generation" {
+    let page1 = """
+    <!DOCTYPE html>
+    <html><head><title>Getting Started</title></head>
+    <body>
+      <article>
+        <nav class="breadcrumbs">Docs &gt; Start</nav>
+        <h1 id="intro">Getting Started</h1>
+        <p>Welcome to pure-Blood docs-to-pdf with UTF-8: café, résumé, 100€.</p>
+        <h2 id="install">Installation</h2>
+        <p>Continue to <a href="/docs/config#options">Configuration Options</a> or <a href="https://blood-lang.org">Blood</a>.</p>
+        <img src="/img/badge.svg" alt="Badge">
+        <pre><code>blood build --release</code></pre>
+      </article>
+      <a class="pagination-nav__link pagination-nav__link--next" href="/docs/config">Next</a>
+    </body></html>
+    """
+    let page2 = """
+    <!DOCTYPE html>
+    <html><head><title>Configuration</title></head>
+    <body>
+      <article>
+        <h1 id="config">Configuration</h1>
+        <h2 id="options">CLI Options</h2>
+        <table>
+          <thead><tr><th>Flag</th><th>Default</th></tr></thead>
+          <tbody>
+            <tr><td><code>--paperFormat</code></td><td>A4</td></tr>
+            <tr><td><code>--disableCover</code></td><td>false</td></tr>
+          </tbody>
+        </table>
+        <p>Back to <a href="/docs/intro">Getting Started</a>.</p>
+      </article>
+      <!-- Circular pagination back to page 1 must terminate cleanly -->
+      <a class="pagination-nav__link pagination-nav__link--next" href="/docs/intro">Loop</a>
+    </body></html>
+    """
+    let badge_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"20\" viewBox=\"0 0 60 20\"><rect width=\"60\" height=\"20\" rx=\"4\" fill=\"#2563eb\"/></svg>"
+
+    provide { std.sys.MemFs, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/docs/intro", 200u16, page1)
+        http.ClientStubCtrl.on_get("/docs/config", 200u16, page2)
+        http.ClientStubCtrl.on_get("/img/badge.svg", 200u16, badge_svg)
+
+        let cfg = Config.default()
+        cfg.initial_doc_urls = ["https://docs.example.com/docs/intro"]
+        cfg.content_selector = "article"
+        cfg.pagination_selector = "a.pagination-nav__link.pagination-nav__link--next"
+        cfg.exclude_selectors = [".breadcrumbs"]
+        cfg.cover_title = "Blood Docs Guide"
+        cfg.cover_sub = "Pure Blood Edition"
+        cfg.exclude_cover_page_header_footer = true
+
+        let crawl = crawl_http(cfg)?
+        assert crawl.pages_visited == 2
+        assert crawl.pages_kept == 2
+        assert crawl.assets_inlined == 1
+        assert crawl.pages[0].content_html.contains("<svg")
+        assert !crawl.pages[0].content_html.contains("Docs &gt; Start")
+
+        let doc = assemble_document(crawl, cfg)
+        assert doc.toc_entries.len() == 4
+        assert doc.internal_links_rewritten == 2
+        assert doc.html.contains("href=\"#docs-config--options-")
+        assert doc.html.contains("href=\"#page-docs-intro-0\"")
+        assert doc.html.contains("href=\"https://blood-lang.org/")
+        assert doc.html.contains("@page :first")
+
+        let pdf = render_pdf(doc, cfg, [])
+        assert pdf.page_count >= 3u32
+        assert pdf.pdf_bytes.len() > 1000
+        let pdf_str = std.text.from_utf8_lossy(pdf.pdf_bytes.view_of())
+        assert pdf_str.starts_with("%PDF-1.7")
+        assert pdf_str.contains("/Outlines")
+        assert pdf_str.contains("https://blood-lang.org")
+    }
+}
+
+test "Unicode text sanitizer maps checkmarks/arrows and keeps French/UTF-8 while dropping tofu emojis" {
+    let cleaned = sanitize_pdf_text("⚡ Fast Track ⏱️ ✅ Résumé 100€ ❌ ➡️ 🦖")
+    assert cleaned.contains("Fast Track")
+    assert cleaned.contains("[+]")
+    assert cleaned.contains("Résumé 100€")
+    assert cleaned.contains("[-]")
+    assert cleaned.contains("->")
+    assert !cleaned.contains("🦖")
+    assert !cleaned.contains("⚡")
+    assert !cleaned.contains("⏱")
+}
+
+test "Local --docsDir crawl works directly from MemFs with zero HTTP server" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/site/docs/intro")?
+        std.sys.Fs.make_dir_all("/site/docs/page2")?
+        std.sys.write_text(
+            "/site/docs/intro/index.html",
+            "<html><head><title>Local 1</title></head><body><article><h1>Local Page 1</h1><p>Direct FS read.</p></article><a class=\"next\" href=\"/docs/page2\">Next</a></body></html>",
+        )?
+        std.sys.write_text(
+            "/site/docs/page2/index.html",
+            "<html><head><title>Local 2</title></head><body><article><h1>Local Page 2</h1><p>No Express server needed.</p></article></body></html>",
+        )?
+
+        let cfg = Config.default()
+        cfg.docs_dir = "/site"
+        cfg.content_selector = "article"
+        cfg.pagination_selector = "a.next"
+        cfg.disable_cover = true
+
+        let crawl = crawl_local_dir(cfg)?
+        assert crawl.pages_kept == 2
+        let doc = assemble_document(crawl, cfg)
+        let pdf = render_pdf(doc, cfg, [])
+        assert pdf.page_count >= 2u32
+        assert std.text.from_utf8_lossy(pdf.pdf_bytes.view_of()).starts_with("%PDF-1.7")
+    }
+}

@@ -1,0 +1,217 @@
+namespace docs_to_pdf
+
+/// Lowercase ASCII slug: keep [a-z0-9], collapse runs of other characters to '-',
+/// trim leading/trailing dashes, and cap at `max_len` bytes.
+pub fn slugify(value: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = true
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        let is_alnum = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')
+        if is_alnum {
+            if out.len() < max_len {
+                out.push_byte(lower)
+                prev_dash = false
+            }
+        } else if !prev_dash && out.len() < max_len {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let raw = std.text.from_utf8_lossy(out.view_of())
+    trim_trailing_dashes(raw)
+}
+
+priv fn trim_trailing_dashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '-' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Resolves a potentially relative `href` against `base_url`.
+pub fn resolve_url(base_url: str, href: str) -> Option<str> {
+    let trimmed = href.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let resolved = try {
+        std.url.resolve(base_url, trimmed)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(resolved.href())
+}
+
+/// Strips any `#fragment` from a URL string.
+pub fn strip_fragment(url: str) -> str {
+    let idx = try {
+        url.find("#")?
+    } catch {
+        NotFound => return url.clone()
+    }
+    url[0..idx].clone()
+}
+
+/// Extracts the fragment (without `#`), or `""` if none.
+pub fn extract_fragment(href: str) -> str {
+    let idx = try {
+        href.find("#")?
+    } catch {
+        NotFound => return ""
+    }
+    href[(idx + 1)..href.len()].clone()
+}
+
+/// Returns the pathname component of a URL (or `""` on parse error).
+pub fn url_pathname(url: str) -> str {
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => return ""
+    }
+    parsed.path.clone()
+}
+
+/// Canonical page key for same-site HTTP(S) documentation links (issue #336).
+/// Returns `None` for bare `#fragments`, cross-origin URLs, or non-http(s) schemes.
+pub fn normalize_page_key(href: str, base_url: str) -> Option<str> {
+    let trimmed = href.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let base = try {
+        std.url.parse(base_url)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let target = try {
+        std.url.Url.resolve(base, trimmed)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if target.scheme != "http" && target.scheme != "https" {
+        return .None
+    }
+    if target.origin() != base.origin() {
+        return .None
+    }
+    .Some(canonicalize_path(target.path))
+}
+
+/// Canonicalizes a documentation path: lowercased, strips `.html`, `/index`, trailing `/`.
+pub fn canonicalize_path(raw_path: str) -> str {
+    let p = std.text.ascii_lower_str(raw_path)
+    if p.ends_with(".html") {
+        p = p[0..(p.len() - 5)].clone()
+    }
+    if p.ends_with("/index") {
+        p = p[0..(p.len() - 6)].clone()
+    }
+    while p.len() > 1 && p.ends_with("/") {
+        p = p[0..(p.len() - 1)].clone()
+    }
+    if p.is_empty() {
+        return "/"
+    }
+    p
+}
+
+/// Safe element-id prefix from a canonical page key (`/docs/intro` -> `docs-intro`, `/` -> `root`).
+pub fn build_page_slug(page_key: str) -> str {
+    let s = slugify(page_key, 40)
+    if s.is_empty() {
+        return "root"
+    }
+    s
+}
+
+/// Returns `(needs_allow_http, needs_allow_private_ips)` for a list of seed URLs
+/// so the HTTP reactor stays fail-closed for public HTTPS sites.
+pub fn transport_policy_for_urls(urls: [str]) -> (bool, bool) {
+    let allow_http = false
+    let allow_private = false
+    for u in urls {
+        let parsed = try {
+            std.url.parse(u)?
+        } catch {
+            std.Malformed { .. } => continue
+        }
+        if parsed.scheme == "http" {
+            allow_http = true
+        }
+        let h = std.text.ascii_lower_str(parsed.host)
+        if h == "localhost"
+            || h == "127.0.0.1"
+            || h == "[::1]"
+            || h.starts_with("127.")
+            || h.starts_with("10.")
+            || h.starts_with("192.168.")
+            || h.ends_with(".local")
+        {
+            allow_private = true
+        }
+    }
+    (allow_http, allow_private)
+}
+
+/// Whether an asset URL should be fetched (filters out data:, mailto:, javascript:, pdfs, fragments).
+pub fn is_fetchable_url(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url.trim())
+    if lower.is_empty()
+        || lower.starts_with("#")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("javascript:")
+        || lower.ends_with(".pdf")
+    {
+        return false
+    }
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Returns true if a string looks like an HTTP(S) URL rather than a local file path.
+pub fn is_http_url(s: str) -> bool {
+    let lower = std.text.ascii_lower_str(s.trim())
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Infers a MIME type from a URL or file path extension.
+pub fn mime_from_path(path_or_url: str) -> str {
+    let clean = strip_fragment(path_or_url)
+    let q_idx = try {
+        clean.find("?")?
+    } catch {
+        NotFound => clean.len()
+    }
+    let prefix = clean[0..q_idx].clone()
+    let lower = std.text.ascii_lower_str(prefix)
+    if lower.ends_with(".png") {
+        return "image/png"
+    }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        return "image/jpeg"
+    }
+    if lower.ends_with(".svg") {
+        return "image/svg+xml"
+    }
+    if lower.ends_with(".gif") {
+        return "image/gif"
+    }
+    if lower.ends_with(".webp") {
+        return "image/webp"
+    }
+    if lower.ends_with(".css") {
+        return "text/css"
+    }
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        return "text/html"
+    }
+    if lower.ends_with(".ttf") {
+        return "font/ttf"
+    }
+    "application/octet-stream"
+}

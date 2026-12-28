@@ -1,0 +1,303 @@
+namespace docs_to_pdf
+
+pub const VERSION: str = "2.0.0"
+
+/// Typed error for docs-to-pdf operations.
+pub enum DtpError {
+    InvalidArgs { message: str }
+    FetchFailed { url: str, message: str }
+    IoFailed { path: str, message: str }
+    EmptyDocument { message: str }
+    RenderFailed { message: str }
+}
+
+pub fn DtpError.describe(err: DtpError) -> str {
+    match err {
+        .InvalidArgs { message } => "invalid arguments: $message"
+        .FetchFailed { url, message } => "fetch failed for '$url': $message"
+        .IoFailed { path, message } => "I/O error for '$path': $message"
+        .EmptyDocument { message } => "no content to render: $message"
+        .RenderFailed { message } => "PDF render failed: $message"
+    }
+}
+
+/// Supported paper formats (dimensions in PDF points; 1 in = 72 pt, 1 mm = 2.834645669 pt).
+@derive(Copy, Eq, Show)
+pub enum PaperFormat {
+    A3
+    A4
+    A5
+    Letter
+    Legal
+    Tabloid
+}
+
+pub fn PaperFormat.dimensions_pt(fmt: PaperFormat) -> (f64, f64) {
+    match fmt {
+        .A3 => (841.89, 1190.55)
+        .A4 => (bloodpdf.PAGE_A4_WIDTH, bloodpdf.PAGE_A4_HEIGHT)
+        .A5 => (419.53, 595.28)
+        .Letter => (bloodpdf.PAGE_LETTER_WIDTH, bloodpdf.PAGE_LETTER_HEIGHT)
+        .Legal => (bloodpdf.PAGE_LEGAL_WIDTH, bloodpdf.PAGE_LEGAL_HEIGHT)
+        .Tabloid => (792.0, 1224.0)
+    }
+}
+
+pub fn PaperFormat.parse(raw: str) -> Result<PaperFormat, str> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "a3" => .Ok(.A3)
+        "a4" => .Ok(.A4)
+        "a5" => .Ok(.A5)
+        "letter" => .Ok(.Letter)
+        "legal" => .Ok(.Legal)
+        "tabloid" => .Ok(.Tabloid)
+        _ => .Err("unsupported paper format '$raw' (expected A3, A4, A5, Letter, Legal, Tabloid)")
+    }
+}
+
+/// Page margins in PDF points.
+@derive(Copy)
+pub struct Margins {
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+    pub left: f64
+}
+
+pub fn Margins.default() -> Margins {
+    // 18mm (~51pt) vertical for clean running headers/footers, 15mm (~42.5pt) horizontal
+    Margins { top: 51.02, right: 42.52, bottom: 51.02, left: 42.52 }
+}
+
+/// Parses a single CSS length into PDF points (1px = 0.75pt, 1mm = 2.834645669pt, 1cm = 28.34645669pt, 1in = 72pt).
+/// Bare numbers follow Puppeteer's convention (pixels -> 0.75pt).
+pub fn parse_length_pt(raw: str) -> Result<f64, str> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() {
+        return .Err("empty length value")
+    }
+    if s.ends_with("mm") {
+        let num_str = s[0..(s.len() - 2)].trim()
+        let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid mm value '$raw'") }
+        return .Ok(v * 2.834645669)
+    }
+    if s.ends_with("cm") {
+        let num_str = s[0..(s.len() - 2)].trim()
+        let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid cm value '$raw'") }
+        return .Ok(v * 28.34645669)
+    }
+    if s.ends_with("in") {
+        let num_str = s[0..(s.len() - 2)].trim()
+        let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid in value '$raw'") }
+        return .Ok(v * 72.0)
+    }
+    if s.ends_with("pt") {
+        let num_str = s[0..(s.len() - 2)].trim()
+        let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid pt value '$raw'") }
+        return .Ok(v)
+    }
+    if s.ends_with("px") {
+        let num_str = s[0..(s.len() - 2)].trim()
+        let v = try { std.num.parse_f64(num_str)? } catch { std.Malformed { .. } => return .Err("invalid px value '$raw'") }
+        return .Ok(v * 0.75)
+    }
+    let v = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return .Err("invalid margin value '$raw'") }
+    .Ok(v * 0.75)
+}
+
+/// Parses `--pdfMargin` ("top,right,bottom,left" or 1/2-value shorthand).
+pub fn Margins.parse(raw: str) -> Result<Margins, str> {
+    let parts = raw.split(",")
+    if parts.len() == 1 {
+        let v = parse_length_pt(parts[0])?
+        return .Ok(Margins { top: v, right: v, bottom: v, left: v })
+    }
+    if parts.len() == 2 {
+        let v = parse_length_pt(parts[0])?
+        let h = parse_length_pt(parts[1])?
+        return .Ok(Margins { top: v, right: h, bottom: v, left: h })
+    }
+    if parts.len() == 4 {
+        let top = parse_length_pt(parts[0])?
+        let right = parse_length_pt(parts[1])?
+        let bottom = parse_length_pt(parts[2])?
+        let left = parse_length_pt(parts[3])?
+        return .Ok(Margins { top, right, bottom, left })
+    }
+    .Err("invalid --pdfMargin '$raw' (expected 1, 2, or 4 comma-separated values)")
+}
+
+pub struct FontSpec {
+    pub family: str
+    pub weight: u16
+    pub style: bloodpdf.FontStyle
+    pub path: str
+}
+
+/// Full configuration for a docs-to-pdf run.
+pub struct Config {
+    pub subcommand: str
+    pub docusaurus_version: u64
+    pub docs_dir: str
+    pub initial_doc_urls: Vec<str>
+    pub exclude_urls: Vec<str>
+    pub content_selector: str
+    pub pagination_selector: str
+    pub exclude_selectors: Vec<str>
+    pub css_style: str
+    pub output_pdf_filename: str
+    pub paper_format: PaperFormat
+    pub landscape: bool
+    pub margins: Margins
+    pub cover_title: str
+    pub cover_image: str
+    pub cover_sub: str
+    pub toc_title: str
+    pub disable_cover: bool
+    pub disable_toc: bool
+    pub header_template: str
+    pub footer_template: str
+    pub exclude_cover_page_header_footer: bool
+    pub filter_keyword: str
+    pub base_url: str
+    pub exclude_paths: Vec<str>
+    pub restrict_paths: bool
+    pub open_detail: bool
+    pub no_internal_links: bool
+    pub include_site_css: bool
+    pub http_auth_user: str
+    pub http_auth_password: str
+    pub font_specs: Vec<FontSpec>
+    pub max_pages: u64
+    pub timeout_ms: u64
+    pub json_output: bool
+    pub debug: bool
+    pub dump_html_path: str
+    pub show_help: bool
+    pub show_version: bool
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        subcommand: "core"
+        docusaurus_version: 2
+        docs_dir: ""
+        initial_doc_urls: []
+        exclude_urls: []
+        content_selector: "article"
+        pagination_selector: ""
+        exclude_selectors: []
+        css_style: ""
+        output_pdf_filename: "docs-to-pdf.pdf"
+        paper_format: .A4
+        landscape: false
+        margins: Margins.default()
+        cover_title: ""
+        cover_image: ""
+        cover_sub: ""
+        toc_title: "Table of contents"
+        disable_cover: false
+        disable_toc: false
+        header_template: ""
+        footer_template: ""
+        exclude_cover_page_header_footer: false
+        filter_keyword: ""
+        base_url: ""
+        exclude_paths: []
+        restrict_paths: false
+        open_detail: true
+        no_internal_links: false
+        include_site_css: false
+        http_auth_user: ""
+        http_auth_password: ""
+        font_specs: []
+        max_pages: 500
+        timeout_ms: 30_000
+        json_output: false
+        debug: false
+        dump_html_path: ""
+        show_help: false
+        show_version: false
+    }
+}
+
+@derive(Copy)
+pub struct SelectorOverrides {
+    pub content: bool
+    pub pagination: bool
+    pub exclude: bool
+}
+
+/// Applies Docusaurus v1 / v2 / v3 defaults without clobbering explicit user overrides.
+pub fn apply_docusaurus_preset(mut cfg: Config, overrides: SelectorOverrides) -> Result<(), str> {
+    if cfg.docusaurus_version == 1 {
+        if !overrides.content {
+            cfg.content_selector = "article"
+        }
+        if !overrides.pagination {
+            cfg.pagination_selector = ".docs-prevnext > a.docs-next"
+        }
+        if !overrides.exclude {
+            cfg.exclude_selectors = [
+                ".fixedHeaderContainer",
+                "footer.nav-footer",
+                "#docsNav",
+                "nav.onPageNav",
+                "a.edit-page-link",
+                "div.docs-prevnext",
+            ]
+        }
+        if cfg.css_style.is_empty() {
+            cfg.css_style = ".navPusher { padding-top: 0; }"
+        }
+        return .Ok(())
+    }
+    if cfg.docusaurus_version == 2 {
+        if !overrides.content {
+            cfg.content_selector = "article"
+        }
+        if !overrides.pagination {
+            cfg.pagination_selector = "a.pagination-nav__link.pagination-nav__link--next"
+        }
+        if !overrides.exclude {
+            cfg.exclude_selectors = [
+                ".margin-vert--xl a",
+                "[class^='tocCollapsible']",
+                ".breadcrumbs",
+                ".theme-edit-this-page",
+                ".pagination-nav",
+                "footer.theme-doc-footer",
+                ".hash-link",
+                "button.clean-btn",
+            ]
+        }
+        return .Ok(())
+    }
+    if cfg.docusaurus_version == 3 {
+        if !overrides.content {
+            cfg.content_selector = "article"
+        }
+        if !overrides.pagination {
+            cfg.pagination_selector = "a.pagination-nav__link.pagination-nav__link--next"
+        }
+        if !overrides.exclude {
+            cfg.exclude_selectors = [
+                ".margin-vert--xl a",
+                "[class^='tocCollapsible']",
+                ".breadcrumbs",
+                ".theme-edit-this-page",
+                ".pagination-nav",
+                "footer.theme-doc-footer",
+                ".hash-link",
+                "button.clean-btn",
+                ".theme-doc-toc-mobile",
+                ".theme-doc-toc-desktop",
+                "[class*='buttonGroup']",
+                "[class*='copyButton']",
+            ]
+        }
+        return .Ok(())
+    }
+    .Err("unsupported Docusaurus version ${cfg.docusaurus_version} (expected 1, 2, or 3)")
+}

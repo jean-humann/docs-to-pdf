@@ -1,0 +1,117 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Font Loader: User --font TTFs + Auto-Discovered System UTF-8 TrueType Fonts
+// Enables full UTF-8 typography (accents, €, —, ✓) via bloodpdf's TTF subsetter.
+// ============================================================================
+
+priv fn try_load_font(family: str, weight: u16, style: bloodpdf.FontStyle, path: str) -> Option<bloodpdf.FontInput>
+    needs { std.sys.Fs }
+{
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if data.is_empty() {
+        return .None
+    }
+    .Some(bloodpdf.FontInput {
+        family: family.clone()
+        weight
+        style
+        data: move data
+    })
+}
+
+/// Loads user-specified `--font` TTFs and supplements them with system UTF-8 TrueType
+/// fonts ("DocsSans" & "DocsMono") when available on macOS or Linux.
+pub fn load_fonts(specs: [FontSpec]) -> Vec<bloodpdf.FontInput>
+    needs { std.sys.Fs }
+    fails { DtpError }
+{
+    let fonts: Vec<bloodpdf.FontInput> = []
+    let has_docs_sans = false
+    let has_docs_mono = false
+
+    for spec in specs {
+        let data = try {
+            std.sys.Fs.read(spec.path)?
+        } catch {
+            std.sys.IoError { path, .. } => fail DtpError.IoFailed {
+                path
+                message: "failed to read font file"
+            }
+        }
+        if data.is_empty() {
+            fail DtpError.IoFailed {
+                path: spec.path.clone()
+                message: "font file is empty"
+            }
+        }
+        if spec.family == "DocsSans" {
+            has_docs_sans = true
+        }
+        if spec.family == "DocsMono" {
+            has_docs_mono = true
+        }
+        fonts.push(bloodpdf.FontInput {
+            family: spec.family.clone()
+            weight: spec.weight
+            style: spec.style
+            data: move data
+        })
+    }
+
+    if !has_docs_sans {
+        let sans_candidates = [
+            // macOS Supplemental TrueType (full UTF-8 Latin/French/symbols)
+            ("/System/Library/Fonts/Supplemental/Arial.ttf", 400u16, bloodpdf.FontStyle.Normal),
+            ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
+            ("/System/Library/Fonts/Supplemental/Arial Italic.ttf", 400u16, bloodpdf.FontStyle.Italic),
+            ("/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf", 700u16, bloodpdf.FontStyle.Italic),
+            // Linux DejaVu / Liberation fallbacks
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 400u16, bloodpdf.FontStyle.Normal),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
+            ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 400u16, bloodpdf.FontStyle.Normal),
+            ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
+        ]
+        let loaded_regular = false
+        for item in sans_candidates {
+            let (path, weight, style) = item
+            if loaded_regular && path.starts_with("/usr/share") {
+                continue
+            }
+            if try_load_font("DocsSans", weight, style, path) is .Some(f) {
+                if weight == 400u16 && style == bloodpdf.FontStyle.Normal {
+                    loaded_regular = true
+                }
+                fonts.push(move f)
+            }
+        }
+    }
+
+    if !has_docs_mono {
+        let mono_candidates = [
+            ("/System/Library/Fonts/Supplemental/Courier New.ttf", 400u16, bloodpdf.FontStyle.Normal),
+            ("/System/Library/Fonts/Supplemental/Courier New Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16, bloodpdf.FontStyle.Normal),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", 700u16, bloodpdf.FontStyle.Normal),
+        ]
+        let loaded_mono = false
+        for item in mono_candidates {
+            let (path, weight, style) = item
+            if loaded_mono && path.starts_with("/usr/share") {
+                continue
+            }
+            if try_load_font("DocsMono", weight, style, path) is .Some(f) {
+                if weight == 400u16 {
+                    loaded_mono = true
+                }
+                fonts.push(move f)
+            }
+        }
+    }
+
+    fonts
+}

@@ -1,0 +1,250 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Source Fetcher: HTTP/HTTPS (pkg/http) & Local --docsDir (direct std.sys.Fs)
+// ============================================================================
+
+pub struct FetchedAsset {
+    pub url: str
+    pub status: u16
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+/// Builds an HTTP Basic Auth header value ("Basic <base64(user:pass)>"), or "" if empty.
+pub fn make_basic_auth_header(user: str, password: str) -> str {
+    if user.is_empty() && password.is_empty() {
+        return ""
+    }
+    let creds = "$user:$password"
+    let raw = std.bytes.of_str(creds)
+    let encoded = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    "Basic $encoded"
+}
+
+priv fn build_get_request(url: str, timeout_ms: u64, auth_header: str) -> http.ClientRequest fails { DtpError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: if timeout_ms < 10_000 { timeout_ms } else { 10_000 }
+            headers_ms: timeout_ms
+            total_ms: timeout_ms
+            idle_ms: timeout_ms
+        })
+        .with_max_response_bytes(32 * 1024 * 1024)
+    let req2 = try {
+        req.with_header("User-Agent", "docs-to-pdf/$VERSION (Pure Blood)")?
+    } catch {
+        err => fail DtpError.FetchFailed { url: url.clone(), message: "invalid User-Agent header: $err" }
+    }
+    if !auth_header.is_empty() {
+        let req3 = try {
+            req2.with_header("Authorization", auth_header)?
+        } catch {
+            err => fail DtpError.FetchFailed { url: url.clone(), message: "invalid Authorization header: $err" }
+        }
+        return req3
+    }
+    req2
+}
+
+/// Fetches a single URL via Blood's pure-Blood `http.Client`.
+pub fn fetch_http(url: str, timeout_ms: u64, auth_header: str) -> FetchedAsset
+    needs { http.Client }
+    fails { DtpError }
+{
+    let req = build_get_request(url, timeout_ms, auth_header)?
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail DtpError.FetchFailed {
+            url: url.clone()
+            message: http.ClientError.describe(err)
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail DtpError.FetchFailed {
+            url: url.clone()
+            message: "HTTP status ${resp.status}"
+        }
+    }
+    let ct = resp.headers.get("content-type") ?? mime_from_path(url)
+    let final_url = if resp.url.is_empty() { url.clone() } else { resp.url.clone() }
+    FetchedAsset {
+        url: final_url
+        status: resp.status
+        content_type: ct
+        body: move resp.body
+    }
+}
+
+/// Fetches multiple URLs concurrently using `http.Client.execute_all`.
+/// Failed or non-2xx requests yield `.None` in their corresponding slot.
+pub fn fetch_http_batch(
+    urls: [str],
+    timeout_ms: u64,
+    auth_header: str,
+    max_in_flight: u64,
+) -> Vec<Option<FetchedAsset>>
+    needs { http.Client }
+{
+    let out: Vec<Option<FetchedAsset>> = []
+    if urls.is_empty() {
+        return out
+    }
+    let reqs: Vec<http.ClientRequest> = []
+    for u in urls {
+        let req = try {
+            build_get_request(u, timeout_ms, auth_header)?
+        } catch {
+            err => {
+                let _ = DtpError.describe(err)
+                http.ClientRequest.get(u)
+            }
+        }
+        reqs.push(move req)
+    }
+    let results = http.Client.execute_all(reqs.view_of(), max_in_flight)
+    for i in 0..results.len() {
+        let url = urls[i]
+        match results[i] {
+            .Ok(resp) => {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    let ct = resp.headers.get("content-type") ?? mime_from_path(url)
+                    let final_url = if resp.url.is_empty() { url.clone() } else { resp.url.clone() }
+                    out.push(.Some(FetchedAsset {
+                        url: final_url
+                        status: resp.status
+                        content_type: ct
+                        body: resp.body.clone()
+                    }))
+                } else {
+                    out.push(.None)
+                }
+            }
+            .Err(_) => out.push(.None)
+        }
+    }
+    out
+}
+
+/// Resolves a synthetic `http://docs.local/...` URL against a local `--docsDir` directory
+/// and reads the file directly from disk (no Express server, no ports!).
+pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
+    needs { std.sys.Fs }
+    fails { DtpError }
+{
+    let pathname = url_pathname(synthetic_url)
+    let rel = if pathname.starts_with("/") {
+        pathname[1..pathname.len()].clone()
+    } else {
+        pathname
+    }
+    // Strip query string if any slipped through
+    let q_idx = try { rel.find("?")? } catch { NotFound => rel.len() }
+    rel = rel[0..q_idx].clone()
+
+    // Prevent path traversal outside docs_dir
+    if rel.contains("..") {
+        fail DtpError.IoFailed {
+            path: rel
+            message: "path traversal is not permitted in --docsDir"
+        }
+    }
+
+    let candidates: Vec<str> = []
+    if rel.is_empty() {
+        candidates.push(std.path.join(docs_dir, "index.html"))
+    } else {
+        let exact = std.path.join(docs_dir, rel)
+        candidates.push(exact.clone())
+        if !rel.ends_with("/") {
+            candidates.push(std.path.join(exact, "index.html"))
+            candidates.push("$exact.html")
+        } else {
+            candidates.push(std.path.join(exact, "index.html"))
+        }
+    }
+
+    for candidate in candidates {
+        let bytes = try {
+            std.sys.Fs.read(candidate)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        return FetchedAsset {
+            url: synthetic_url.clone()
+            status: 200u16
+            content_type: mime_from_path(candidate)
+            body: move bytes
+        }
+    }
+
+    fail DtpError.IoFailed {
+        path: std.path.join(docs_dir, rel)
+        message: "file not found in --docsDir"
+    }
+}
+
+/// Converts raw image bytes (PNG, JPEG, or SVG) into either a `data:` URI or raw inline `<svg>`.
+/// Returns `.None` for unsupported formats (e.g. WebP/ICO) so broken images aren't injected.
+pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> Option<str> {
+    if body.len == 0 {
+        return .None
+    }
+    let ct_lower = std.text.ascii_lower_str(content_type)
+    let url_mime = mime_from_path(source_url)
+
+    // Detect PNG magic bytes (\x89PNG)
+    let is_png = (body.len >= 4 && body[0] == 0x89u8 && body[1] == 0x50u8 && body[2] == 0x4Eu8 && body[3] == 0x47u8)
+        || ct_lower.contains("image/png")
+    if is_png {
+        let b64 = std.enc.base64_str(body, std.enc.Base64.Standard)
+        return .Some("data:image/png;base64,$b64")
+    }
+
+    // Detect JPEG magic bytes (\xFF\xD8\xFF)
+    let is_jpeg = (body.len >= 3 && body[0] == 0xFFu8 && body[1] == 0xD8u8 && body[2] == 0xFFu8)
+        || ct_lower.contains("image/jpeg")
+        || ct_lower.contains("image/jpg")
+    if is_jpeg {
+        let b64 = std.enc.base64_str(body, std.enc.Base64.Standard)
+        return .Some("data:image/jpeg;base64,$b64")
+    }
+
+    // Detect SVG (inline directly for crisp native vector rendering in bloodpdf!)
+    let is_svg = ct_lower.contains("image/svg") || url_mime == "image/svg+xml"
+    if is_svg {
+        let text = std.text.from_utf8_lossy(body)
+        if extract_svg_element(text) is .Some(svg) {
+            return .Some(svg)
+        }
+    }
+
+    // Fallback check for SVG even when served as text/plain or octet-stream
+    let sample_len = if body.len < 512 { body.len } else { 512 }
+    let sample = std.text.from_utf8_lossy(body[0..sample_len])
+    if sample.contains("<svg") {
+        let text = std.text.from_utf8_lossy(body)
+        if extract_svg_element(text) is .Some(svg) {
+            return .Some(svg)
+        }
+    }
+
+    .None
+}
+
+/// Extracts `<svg ...>...</svg>` cleanly, stripping XML declarations and DOCTYPE headers.
+pub fn extract_svg_element(raw: str) -> Option<str> {
+    let start = try {
+        raw.find("<svg")?
+    } catch {
+        NotFound => return .None
+    }
+    let tail = raw[start..raw.len()]
+    let end_rel = try {
+        tail.find("</svg>")?
+    } catch {
+        NotFound => return .None
+    }
+    .Some(tail[0..(end_rel + 6)].clone())
+}

@@ -1,0 +1,810 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// HTML5 DOM Querying, Pruning, Asset Discovery & Serialization
+// Built directly on bloodpdf's pure-Blood HTML5 DOM & CSS3 selector engine.
+// ============================================================================
+
+priv fn is_void_tag(tag_lower: str) -> bool {
+    tag_lower == "area"
+        || tag_lower == "base"
+        || tag_lower == "br"
+        || tag_lower == "col"
+        || tag_lower == "embed"
+        || tag_lower == "hr"
+        || tag_lower == "img"
+        || tag_lower == "input"
+        || tag_lower == "link"
+        || tag_lower == "meta"
+        || tag_lower == "param"
+        || tag_lower == "source"
+        || tag_lower == "track"
+        || tag_lower == "wbr"
+}
+
+priv fn is_dropped_tag(tag_lower: str) -> bool {
+    tag_lower == "script"
+        || tag_lower == "noscript"
+        || tag_lower == "template"
+        || tag_lower == "iframe"
+        || tag_lower == "style"
+}
+
+/// Normalizes Unicode text for crisp TrueType PDF rendering:
+/// maps common documentation check/arrow emojis to crisp TrueType glyphs (✓, ✗, →)
+/// and strips unrenderable color-emoji planes (U+1F000+) & variation selectors so zero tofu boxes (□) appear.
+pub fn sanitize_pdf_text(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for cp in input.chars() {
+        if cp == 0xFE0Eu32 || cp == 0xFE0Fu32 || cp == 0x200Du32 {
+            continue
+        }
+        if cp == 0x2705u32 || cp == 0x2714u32 || cp == 0x2713u32 {
+            out.push_str("[+]")
+            continue
+        }
+        if cp == 0x274Cu32 || cp == 0x2716u32 || cp == 0x274Eu32 || cp == 0x2717u32 {
+            out.push_str("[-]")
+            continue
+        }
+        if cp == 0x27A1u32 || cp == 0x2192u32 {
+            out.push_str("->")
+            continue
+        }
+        if cp == 0x2B05u32 || cp == 0x2190u32 {
+            out.push_str("<-")
+            continue
+        }
+        if cp == 0x26A0u32 {
+            out.push_str("[!]")
+            continue
+        }
+        if cp == 0x2139u32 {
+            out.push_str("[i]")
+            continue
+        }
+        // Strip color emojis / technical symbols (e.g. ⏱ U+23F1, ⚡ U+26A1, 🦖 U+1F996) absent from standard TTFs
+        if cp >= 0x1F000u32
+            || (cp >= 0x2300u32 && cp <= 0x23FFu32)
+            || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+        {
+            continue
+        }
+        push_utf8_cp(mut out, cp)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Escapes HTML text content (`&`, `<`, `>`).
+pub fn escape_html_text(input: str) -> str {
+    let clean = sanitize_pdf_text(input)
+    let out = std.bytes.Bytes.new()
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Escapes HTML double-quoted attribute values (`&`, `<`, `>`, `"`).
+pub fn escape_html_attr(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Checks if a single attribute-selector expression (`[attr]`, `[attr='v']`, `[attr^='v']`,
+/// `[attr*='v']`, `[attr$='v']`) matches `node`.
+priv fn match_attr_expr(node: bloodpdf.DomNode, expr: str) -> bool {
+    let inner = expr.trim()
+    if inner.is_empty() {
+        return false
+    }
+    let eq_pos = try {
+        inner.find("=")?
+    } catch {
+        NotFound => {
+            return bloodpdf.DomNode.has_attr(node, std.text.ascii_lower_str(inner))
+        }
+    }
+    if eq_pos == 0 {
+        return false
+    }
+    let op = inner.byte(eq_pos - 1)
+    let has_op = op == '^' || op == '*' || op == '$' || op == '~' || op == '|'
+    let name_end = if has_op { eq_pos - 1 } else { eq_pos }
+    let attr_raw = inner[0..name_end].trim()
+    let attr_name = std.text.ascii_lower_str(attr_raw)
+    let raw_val = inner[(eq_pos + 1)..inner.len()].trim()
+    let val = strip_quotes(raw_val)
+
+    let .Some(actual) = bloodpdf.DomNode.get_attr(node, attr_name) else {
+        return false
+    }
+    if !has_op {
+        return actual == val
+    }
+    if op == '^' {
+        return !val.is_empty() && actual.starts_with(val)
+    }
+    if op == '*' {
+        return !val.is_empty() && actual.contains(val)
+    }
+    if op == '$' {
+        return !val.is_empty() && actual.ends_with(val)
+    }
+    if op == '~' {
+        for tok in std.text.split_whitespace(actual) {
+            if tok == val {
+                return true
+            }
+        }
+        return false
+    }
+    if op == '|' {
+        return actual == val || actual.starts_with("$val-")
+    }
+    false
+}
+
+priv fn strip_quotes(s: str) -> str {
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == '\'' && last == '\'') || (first == '"' && last == '"') {
+            return s[1..(s.len() - 1)].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn has_class_token(class_attr: str, wanted: str) -> bool {
+    let pos = 0u64
+    let n = class_attr.len()
+    let wlen = wanted.len()
+    if wlen == 0 || n < wlen {
+        return false
+    }
+    while pos < n {
+        while pos < n && (class_attr.byte(pos) == ' ' || class_attr.byte(pos) == '\t' || class_attr.byte(pos) == '\n' || class_attr.byte(pos) == '\r') {
+            pos += 1
+        }
+        let start = pos
+        while pos < n && class_attr.byte(pos) != ' ' && class_attr.byte(pos) != '\t' && class_attr.byte(pos) != '\n' && class_attr.byte(pos) != '\r' {
+            pos += 1
+        }
+        if pos - start == wlen && class_attr[start..pos] == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// Fast O(1)-per-node compound CSS selector matcher (`tag#id.c1.c2[attr^='x']`).
+priv fn match_compound_fast(node: bloodpdf.DomNode, compound: str) -> bool {
+    if node.kind != bloodpdf.NodeKind.Element {
+        return false
+    }
+    let s = compound.trim()
+    if s.is_empty() {
+        return false
+    }
+    if s == "*" {
+        return true
+    }
+    let n = s.len()
+    let i = 0u64
+
+    // Optional leading tag name
+    let b0 = s.byte(0)
+    if b0 != '.' && b0 != '#' && b0 != '[' {
+        while i < n && s.byte(i) != '.' && s.byte(i) != '#' && s.byte(i) != '[' {
+            i += 1
+        }
+        let raw_tag = s[0..i].clone()
+        let want_tag = std.text.ascii_lower_str(raw_tag)
+        if want_tag != "*" && std.text.ascii_lower_str(node.tag) != want_tag {
+            return false
+        }
+    }
+
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '.' {
+            i += 1
+            let start = i
+            while i < n && s.byte(i) != '.' && s.byte(i) != '#' && s.byte(i) != '[' {
+                i += 1
+            }
+            let want_cls = s[start..i]
+            let .Some(cls_val) = bloodpdf.DomNode.get_attr(node, "class") else {
+                return false
+            }
+            if !has_class_token(cls_val, want_cls) {
+                return false
+            }
+        } else if ch == '#' {
+            i += 1
+            let start = i
+            while i < n && s.byte(i) != '.' && s.byte(i) != '#' && s.byte(i) != '[' {
+                i += 1
+            }
+            let want_id = s[start..i]
+            let .Some(id_val) = bloodpdf.DomNode.get_attr(node, "id") else {
+                return false
+            }
+            if id_val != want_id {
+                return false
+            }
+        } else if ch == '[' {
+            i += 1
+            let start = i
+            let in_q = 0u8
+            while i < n {
+                let c = s.byte(i)
+                if in_q == 0u8 && (c == '\'' || c == '"') {
+                    in_q = c
+                } else if in_q != 0u8 && c == in_q {
+                    in_q = 0u8
+                } else if in_q == 0u8 && c == ']' {
+                    break
+                }
+                i += 1
+            }
+            if !match_attr_expr(node, s[start..i]) {
+                return false
+            }
+            if i < n && s.byte(i) == ']' {
+                i += 1
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Fast O(depth) matcher for simple, child (`>`), and descendant (` `) CSS selectors.
+/// Falls back to `bloodpdf.matches_selector` only for pseudo-classes (`:`) or sibling combinators (`+`, `~`).
+priv fn match_single_selector_fast(tree: bloodpdf.DomTree, node_id: u32, raw_sel: str) -> bool {
+    let sel = raw_sel.trim()
+    if sel.is_empty() {
+        return false
+    }
+    // Delegate pseudo-classes & sibling combinators to bloodpdf's full CSS3 engine
+    if sel.contains(":") || sel.contains("+") || sel.contains("~") {
+        return bloodpdf.matches_selector(tree, node_id, sel)
+    }
+
+    // Fast path: no combinators at all (most selectors: `article`, `.breadcrumbs`, `[class^='toc']`, `a.foo.bar`)
+    if !sel.contains(" ") && !sel.contains(">") {
+        let idx = node_id.to_u64()
+        if idx >= tree.nodes.len() {
+            return false
+        }
+        return match_compound_fast(tree.nodes[idx], sel)
+    }
+
+    // Tokenize into alternating compounds and combinators (' ' or '>') outside brackets
+    let parts: Vec<str> = []
+    let combs: Vec<u8> = []
+    let n = sel.len()
+    let i = 0u64
+    let bracket_depth = 0u64
+    let cur = std.bytes.Bytes.new()
+    let pending_comb = 0u8
+    while i < n {
+        let b = sel.byte(i)
+        if b == '[' {
+            bracket_depth += 1
+            cur.push_byte(b)
+            i += 1
+        } else if b == ']' {
+            if bracket_depth > 0 { bracket_depth -= 1 }
+            cur.push_byte(b)
+            i += 1
+        } else if bracket_depth == 0 && (b == ' ' || b == '\t' || b == '>') {
+            if !cur.is_empty() {
+                parts.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+                if pending_comb != 0u8 {
+                    combs.push(pending_comb)
+                    pending_comb = 0u8
+                }
+            }
+            if b == '>' {
+                pending_comb = '>'
+            } else if pending_comb == 0u8 {
+                pending_comb = ' '
+            }
+            i += 1
+        } else {
+            cur.push_byte(b)
+            i += 1
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(std.text.from_utf8_lossy(cur.view_of()))
+        if pending_comb != 0u8 {
+            combs.push(pending_comb)
+        }
+    }
+
+    if parts.is_empty() {
+        return false
+    }
+
+    // Match right-to-left starting at `node_id`
+    let p_idx = parts.len() - 1
+    let cur_id = node_id
+    if cur_id.to_u64() >= tree.nodes.len() || !match_compound_fast(tree.nodes[cur_id.to_u64()], parts[p_idx]) {
+        return false
+    }
+    while p_idx > 0 {
+        let comb = combs[p_idx - 1]
+        p_idx -= 1
+        if comb == '>' {
+            let .Some(pid) = tree.nodes[cur_id.to_u64()].parent else {
+                return false
+            }
+            if pid.to_u64() >= tree.nodes.len() || !match_compound_fast(tree.nodes[pid.to_u64()], parts[p_idx]) {
+                return false
+            }
+            cur_id = pid
+        } else {
+            // Descendant combinator: walk ancestors
+            let found = false
+            let anc = tree.nodes[cur_id.to_u64()].parent
+            while anc is .Some(aid) {
+                if aid.to_u64() < tree.nodes.len() && match_compound_fast(tree.nodes[aid.to_u64()], parts[p_idx]) {
+                    cur_id = aid
+                    found = true
+                    break
+                }
+                anc = tree.nodes[aid.to_u64()].parent
+            }
+            if !found {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Checks if a node matches a comma-separated CSS3 selector list (O(1) fast path + full CSS3 fallback).
+pub fn matches_selector_list(tree: bloodpdf.DomTree, node_id: u32, selector_list: str) -> bool {
+    if selector_list.trim().is_empty() {
+        return false
+    }
+    if !selector_list.contains(",") {
+        return match_single_selector_fast(tree, node_id, selector_list)
+    }
+    for part in selector_list.split(",") {
+        let sel = part.trim()
+        if !sel.is_empty() && match_single_selector_fast(tree, node_id, sel) {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if a node matches any selector in `selectors`.
+pub fn matches_any_selector(tree: bloodpdf.DomTree, node_id: u32, selectors: [str]) -> bool {
+    for sel in selectors {
+        if matches_selector_list(tree, node_id, sel) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pre-order DFS returning the first element node matching `selector`.
+pub fn query_first(tree: bloodpdf.DomTree, root_id: u32, selector: str) -> Option<u32> {
+    if selector.trim().is_empty() {
+        return .None
+    }
+    let stack: Vec<u32> = [root_id]
+    while !stack.is_empty() {
+        let id = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element
+            && matches_selector_list(tree, id, selector)
+        {
+            return .Some(id)
+        }
+        let n_children = tree.nodes[idx].children.len()
+        let k = n_children
+        while k > 0 {
+            k -= 1
+            stack.push(tree.nodes[idx].children[k])
+        }
+    }
+    .None
+}
+
+/// Pre-order DFS returning all element nodes matching `selector`.
+pub fn query_all(tree: bloodpdf.DomTree, root_id: u32, selector: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if selector.trim().is_empty() {
+        return out
+    }
+    let stack: Vec<u32> = [root_id]
+    while !stack.is_empty() {
+        let id = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element
+            && matches_selector_list(tree, id, selector)
+        {
+            out.push(id)
+        }
+        let n_children = tree.nodes[idx].children.len()
+        let k = n_children
+        while k > 0 {
+            k -= 1
+            stack.push(tree.nodes[idx].children[k])
+        }
+    }
+    out
+}
+
+/// Finds the next pagination link URL matching `pagination_selector` and resolves it against `current_url`.
+pub fn find_next_url(tree: bloodpdf.DomTree, pagination_selector: str, current_url: str) -> Option<str> {
+    if pagination_selector.trim().is_empty() {
+        return .None
+    }
+    let .Some(node_id) = query_first(tree, tree.root, pagination_selector) else {
+        return .None
+    }
+    let idx = node_id.to_u64()
+    let .Some(href) = bloodpdf.DomNode.get_attr(tree.nodes[idx], "href") else {
+        return .None
+    }
+    let .Some(resolved) = resolve_url(current_url, href) else {
+        return .None
+    }
+    .Some(strip_fragment(resolved))
+}
+
+/// Returns true if the page's `<meta name="keywords" content="...">` contains `keyword`.
+pub fn match_filter_keyword(tree: bloodpdf.DomTree, keyword: str) -> bool {
+    if keyword.trim().is_empty() {
+        return true
+    }
+    let target = std.text.ascii_lower_str(keyword.trim())
+    for i in 0..tree.nodes.len() {
+        if tree.nodes[i].kind != bloodpdf.NodeKind.Element {
+            continue
+        }
+        if std.text.ascii_lower_str(tree.nodes[i].tag) != "meta" {
+            continue
+        }
+        let .Some(name) = bloodpdf.DomNode.get_attr(tree.nodes[i], "name") else {
+            continue
+        }
+        if std.text.ascii_lower_str(name) != "keywords" {
+            continue
+        }
+        let .Some(content) = bloodpdf.DomNode.get_attr(tree.nodes[i], "content") else {
+            continue
+        }
+        for part in content.split(",") {
+            if std.text.ascii_lower_str(part.trim()) == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Extracts `<link rel="stylesheet" href="...">` URLs resolved against `page_url`.
+pub fn extract_stylesheet_urls(tree: bloodpdf.DomTree, page_url: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    for i in 0..tree.nodes.len() {
+        if tree.nodes[i].kind != bloodpdf.NodeKind.Element {
+            continue
+        }
+        if std.text.ascii_lower_str(tree.nodes[i].tag) != "link" {
+            continue
+        }
+        let .Some(rel) = bloodpdf.DomNode.get_attr(tree.nodes[i], "rel") else {
+            continue
+        }
+        if !std.text.ascii_lower_str(rel).contains("stylesheet") {
+            continue
+        }
+        let .Some(href) = bloodpdf.DomNode.get_attr(tree.nodes[i], "href") else {
+            continue
+        }
+        if resolve_url(page_url, href) is .Some(resolved) {
+            urls.push(resolved)
+        }
+    }
+    urls
+}
+
+/// Extracts the page `<title>` text, falling back to the first `<h1>`.
+pub fn extract_page_title(tree: bloodpdf.DomTree) -> str {
+    let meta_title = tree.meta.title.trim()
+    if !meta_title.is_empty() {
+        return meta_title
+    }
+    if query_first(tree, tree.root, "h1") is .Some(h1_id) {
+        let t = bloodpdf.dom_text_content(tree, h1_id).trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    ""
+}
+
+/// Picks the best image source attribute from an `<img>` element (`src`, `data-src`, or first `srcset` entry).
+pub fn best_img_src(node: bloodpdf.DomNode) -> Option<str> {
+    if bloodpdf.DomNode.get_attr(node, "src") is .Some(s) {
+        let trimmed = s.trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("data:image/gif;base64,R0lGOD") {
+            return .Some(trimmed)
+        }
+    }
+    if bloodpdf.DomNode.get_attr(node, "data-src") is .Some(s) {
+        let trimmed = s.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    if bloodpdf.DomNode.get_attr(node, "srcset") is .Some(ss) {
+        let parts = ss.split(",")
+        if !parts.is_empty() {
+            let tokens = std.text.split_whitespace(parts[0].trim())
+            if !tokens.is_empty() {
+                return .Some(tokens[0].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Collects all unique fetchable image URLs within `root_id`, skipping excluded subtrees.
+pub fn collect_image_urls(
+    tree: bloodpdf.DomTree,
+    root_id: u32,
+    exclude_selectors: [str],
+    page_url: str,
+) -> Vec<str> {
+    let urls: Vec<str> = []
+    let seen = Set.new<str>()
+    let stack: Vec<u32> = [root_id]
+    while !stack.is_empty() {
+        let id = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
+            let tag_lower = std.text.ascii_lower_str(tree.nodes[idx].tag)
+            if is_dropped_tag(tag_lower) {
+                continue
+            }
+            if id != root_id && matches_any_selector(tree, id, exclude_selectors) {
+                continue
+            }
+            if tag_lower == "img" {
+                if best_img_src(tree.nodes[idx]) is .Some(src) {
+                    if !src.starts_with("data:") {
+                        if resolve_url(page_url, src) is .Some(resolved) {
+                            if !seen.contains(resolved) {
+                                seen.insert(resolved.clone())
+                                urls.push(resolved)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let k = tree.nodes[idx].children.len()
+        while k > 0 {
+            k -= 1
+            stack.push(tree.nodes[idx].children[k])
+        }
+    }
+    urls
+}
+
+/// Serializes a DOM subtree into clean HTML5, applying exclude selectors,
+/// opening `<details>`, resolving relative links, and substituting inlined images/SVGs.
+pub fn serialize_subtree(
+    tree: bloodpdf.DomTree,
+    root_id: u32,
+    exclude_selectors: [str],
+    open_details: bool,
+    page_url: str,
+    link_base_url: str,
+    inlined_assets: Map<str, str>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    serialize_node_rec(
+        tree,
+        root_id,
+        root_id,
+        exclude_selectors,
+        open_details,
+        page_url,
+        link_base_url,
+        inlined_assets,
+        mut out,
+        0,
+    )
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn serialize_node_rec(
+    tree: bloodpdf.DomTree,
+    node_id: u32,
+    root_id: u32,
+    exclude_selectors: [str],
+    open_details: bool,
+    page_url: str,
+    link_base_url: str,
+    inlined_assets: Map<str, str>,
+    mut out: std.bytes.Bytes,
+    depth: u64,
+) {
+    if depth > 128 {
+        return
+    }
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    let kind = tree.nodes[idx].kind
+    if kind == bloodpdf.NodeKind.Comment {
+        return
+    }
+    if kind == bloodpdf.NodeKind.Text {
+        out.push_str(escape_html_text(tree.nodes[idx].text))
+        return
+    }
+    if kind == bloodpdf.NodeKind.Document {
+        for child_id in tree.nodes[idx].children {
+            serialize_node_rec(
+                tree, child_id, root_id, exclude_selectors, open_details,
+                page_url, link_base_url, inlined_assets, mut out, depth + 1,
+            )
+        }
+        return
+    }
+
+    let tag = tree.nodes[idx].tag
+    let tag_lower = std.text.ascii_lower_str(tag)
+    if is_dropped_tag(tag_lower) {
+        return
+    }
+    if node_id != root_id && matches_any_selector(tree, node_id, exclude_selectors) {
+        return
+    }
+
+    // Special handling for <img>: substitute inlined data: URI or raw inline <svg>
+    if tag_lower == "img" {
+        if best_img_src(tree.nodes[idx]) is .Some(raw_src) {
+            if !raw_src.starts_with("data:") {
+                if resolve_url(page_url, raw_src) is .Some(resolved) {
+                    if inlined_assets.lookup(resolved) is .Some(payload) {
+                        if payload.trim().starts_with("<svg") {
+                            out.push_str("<span class=\"dtp-inline-svg\">")
+                            out.push_str(payload)
+                            out.push_str("</span>")
+                            return
+                        }
+                        out.push_str("<img")
+                        for attr in tree.nodes[idx].attrs {
+                            let aname = std.text.ascii_lower_str(attr.name)
+                            if aname == "src" || aname == "srcset" || aname == "loading" || aname == "decoding" {
+                                continue
+                            }
+                            out.push_byte(' ')
+                            out.push_str(attr.name)
+                            out.push_str("=\"")
+                            out.push_str(escape_html_attr(attr.value))
+                            out.push_byte('"')
+                        }
+                        out.push_str(" src=\"")
+                        out.push_str(escape_html_attr(payload))
+                        out.push_str("\">")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    out.push_byte('<')
+    out.push_str(tag)
+    let has_open_attr = false
+    for attr in tree.nodes[idx].attrs {
+        let aname = std.text.ascii_lower_str(attr.name)
+        if aname == "open" {
+            has_open_attr = true
+        }
+        if aname == "srcset" || aname == "loading" || aname == "decoding" {
+            continue
+        }
+        let val = attr.value.clone()
+        if tag_lower == "a" && aname == "href" {
+            let trimmed = val.trim()
+            if !trimmed.is_empty() && !trimmed.starts_with("#") && !trimmed.starts_with("mailto:") && !trimmed.starts_with("tel:") && !trimmed.starts_with("javascript:") {
+                let effective_base = if !link_base_url.is_empty() { link_base_url } else { page_url }
+                if resolve_url(effective_base, trimmed) is .Some(resolved) {
+                    val = resolved
+                }
+            }
+        }
+        out.push_byte(' ')
+        out.push_str(attr.name)
+        out.push_str("=\"")
+        out.push_str(escape_html_attr(val))
+        out.push_byte('"')
+    }
+    if open_details && tag_lower == "details" && !has_open_attr {
+        out.push_str(" open=\"open\"")
+    }
+    out.push_byte('>')
+
+    if !tree.nodes[idx].is_svg && is_void_tag(tag_lower) {
+        return
+    }
+
+    for child_id in tree.nodes[idx].children {
+        serialize_node_rec(
+            tree, child_id, root_id, exclude_selectors, open_details,
+            page_url, link_base_url, inlined_assets, mut out, depth + 1,
+        )
+    }
+
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_byte('>')
+}

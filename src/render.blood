@@ -1,0 +1,25 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Pure Rendering Bridge -> bloodpdf (caps: [], 0 unsafe, deterministic PDF 1.7)
+// ============================================================================
+
+/// Builds `bloodpdf.RenderOptions` from `Config` and renders the assembled HTML
+/// into deterministic PDF 1.7 bytes using pure-Blood `bloodpdf`.
+pub fn render_pdf(doc: AssembledDocument, cfg: Config, move fonts: Vec<bloodpdf.FontInput>) -> bloodpdf.RenderResult {
+    let (w, h) = PaperFormat.dimensions_pt(cfg.paper_format)
+    let opts = bloodpdf.RenderOptions.default()
+    opts.page_width = w
+    opts.page_height = h
+    opts.landscape = cfg.landscape
+    opts.margin_top = cfg.margins.top
+    opts.margin_right = cfg.margins.right
+    opts.margin_bottom = cfg.margins.bottom
+    opts.margin_left = cfg.margins.left
+    opts.title = doc.title.clone()
+    opts.author = "docs-to-pdf $VERSION (Blood + bloodpdf)"
+    opts.fonts = move fonts
+    opts.compress = true
+
+    bloodpdf.render_html_to_pdf(doc.html, opts)
+}
