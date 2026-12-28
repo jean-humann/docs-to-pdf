@@ -17,7 +17,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tar \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /opt/fonts \
-    && find /usr/share/fonts/truetype -type f \( -name 'LiberationSans-*.ttf' -o -name 'LiberationMono-*.ttf' \) -exec cp {} /opt/fonts/ \; \
+    && find /usr/share/fonts/truetype -type f \
+      \( -name 'LiberationSans-*.ttf' -o -name 'LiberationMono-*.ttf' \) \
+      -exec cp {} /opt/fonts/ \; \
     && test "$(find /opt/fonts -name '*.ttf' | wc -l)" -ge 6
 
 RUN set -eux; \
