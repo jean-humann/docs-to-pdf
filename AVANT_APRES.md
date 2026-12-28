@@ -28,7 +28,7 @@ Benchmark reproductible exécuté sur **Apple Silicon (macOS arm64)** sur les **
 | **Signets PDF (`/Outlines`)** | ~450 lignes de script injecté dans Chrome + patching binaire `pdf-lib` | **Natif et automatique** dans `bloodpdf` sur `<h1>`–`<h6>` |
 | **Couverture sans header/footer** | Double rendu Puppeteer + `swapLeadingCoverPages` via `pdf-lib` | **CSS3 natif** `@page :first { @top-center { content: none; } }` |
 | **Mode `--docsDir` local** | Serveur HTTP Express éphémère (`port 3000..3010`) + crawl localhost | Lecture directe `std.sys.Fs` (0 serveur, 0 port, `9 ms`), résolution locale relative de `--coverImage` & `--baseUrl`, **0 avertissement** |
-| **CI/CD, Docker & Qualité** | Workflows Node/Yarn + image Docker Chromium (>1 Go) + Jest | Workflows **Pure-Blood** (`ci.yml`, `docker-ci.yml`, `publish.yml`) + `Dockerfile` multi-stage `ubuntu:24.04` (polices Liberation Sans/Mono régulier+gras+italique), **`blood test` 29/29 offline pass, `blood lint` 0 alerte** |
+| **CI/CD, Docker & Qualité** | Workflows Node/Yarn + image Docker Chromium (>1 Go) + Jest | Workflows **Pure-Blood** (`ci.yml`, `docker-ci.yml`, `publish.yml`) + `Dockerfile` multi-stage `ubuntu:24.04` (polices Liberation Sans/Mono régulier+gras+italique), **`blood test` 30/30 offline pass, `blood lint` 0 alerte** |
 
 ## 3. Comparaison visuelle côte à côte (Live `https://docusaurus.io/docs`)
 

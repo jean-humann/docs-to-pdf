@@ -1157,6 +1157,34 @@ priv fn push_sanitized_decl_block(mut out: std.bytes.Bytes, css: str, start: u64
             run_start = i
             continue
         }
+        // Expand lightningcss-minified `list-style:outside` -> `list-style:disc outside`
+        // (CSS spec shorthand resets list-style-type to `disc`, needed over Tailwind preflight `none`)
+        let at_decl_start = i == start || {
+            let prev = css.byte(i - 1)
+            prev == '{' || prev == ';' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r'
+        }
+        if at_decl_start && matches_ascii_at(css, i, "list-style:") {
+            let j = i + 11
+            while j < end && (css.byte(j) == ' ' || css.byte(j) == '\t') {
+                j += 1
+            }
+            if j + 7 <= end && matches_ascii_at(css, j, "outside") {
+                let after = j + 7
+                let k = after
+                while k < end && (css.byte(k) == ' ' || css.byte(k) == '\t') {
+                    k += 1
+                }
+                if k >= end || css.byte(k) == ';' || css.byte(k) == '}' || css.byte(k) == '!' {
+                    if i > run_start {
+                        out.push_str(css[run_start..i])
+                    }
+                    out.push_str("list-style:disc outside")
+                    i = after
+                    run_start = i
+                    continue
+                }
+            }
+        }
         // Minified CSS like `font:var(--w)var(--sz)/var(--lh)var(--fam)` or `var(--w)solid`:
         // insert a space after `)` when immediately followed by an ident/number/color token
         if b == ')' && i + 1 < end {
@@ -1754,6 +1782,10 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     h1 a, h2 a, h3 a, h4 a, h5 a, h6 a {
       color: inherit;
     }
+    h1 a.header, h2 a.header, h3 a.header, h4 a.header, h5 a.header, h6 a.header {
+      color: inherit !important;
+      text-decoration: none !important;
+    }
     /* Hide web-only hover permalink anchors across doc frameworks */
     a.hash-link,
     a.header-anchor,
@@ -1869,8 +1901,28 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     /* Ensure custom tab/tree elements and ARIA tablists render cleanly in print */
     starlight-tabs,
     starlight-file-tree,
-    [role="tabpanel"] {
+    [role="tabpanel"]:not([hidden]) {
       display: block !important;
+    }
+    [role="tabpanel"][hidden] {
+      display: none !important;
+    }
+    .dtp-termy pre {
+      background: #252a33 !important;
+      color: #eeeeee !important;
+      border-radius: 5pt !important;
+      padding: 10pt 14pt !important;
+      margin: 10pt 0 !important;
+    }
+    .dtp-termy pre code {
+      background: transparent !important;
+      color: inherit !important;
+      border: none !important;
+      padding: 0 !important;
+    }
+    .expressive-code .ec-line .code {
+      padding-left: 11pt !important;
+      padding-right: 11pt !important;
     }
     ul.tabs,
     [role="tablist"] {
@@ -2113,6 +2165,10 @@ pub fn default_print_css(accent: str) -> str {
     h4 { font-size: 11pt; }
     h1 a, h2 a, h3 a, h4 a, h5 a, h6 a {
       color: inherit;
+    }
+    h1 a.header, h2 a.header, h3 a.header, h4 a.header, h5 a.header, h6 a.header {
+      color: inherit !important;
+      text-decoration: none !important;
     }
     p {
       margin-top: 0;
@@ -2449,8 +2505,23 @@ pub fn default_print_css(accent: str) -> str {
     }
     starlight-tabs,
     starlight-file-tree,
-    [role="tabpanel"] {
+    [role="tabpanel"]:not([hidden]) {
       display: block;
+    }
+    [role="tabpanel"][hidden] {
+      display: none !important;
+    }
+    .dtp-termy pre {
+      background-color: #252a33;
+      color: #eeeeee;
+      border-radius: 5pt;
+      padding: 10pt 14pt;
+    }
+    .dtp-termy pre code {
+      background-color: transparent;
+      color: inherit;
+      border: none;
+      padding: 0;
     }
     [class*="iconExternalLink"],
     .external-link-icon,

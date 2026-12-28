@@ -890,3 +890,85 @@ test "Fidelity: inline <style>, media=print skip, theme attrs, mask-image strip 
     assert rendered.pdf_bytes.len() > 2_000
     assert rendered.page_count >= 2 && rendered.page_count <= 4
 }
+
+test "Fidelity: body-hoisted stylesheets, minified list-style:outside, hidden tabpanels & safe Termynal rendering" {
+    // 1. Body-hoisted <link rel="stylesheet"> & <style> are extracted & deduplicated, while <svg>/<template> are skipped
+    let page_html = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <link rel="stylesheet" href="/base.css">
+    </head>
+    <body>
+      <div class="expressive-code">
+        <link rel="stylesheet" href="/_astro/ec.css">
+        <link rel="stylesheet" href="/_astro/ec.css">
+        <style>.ec-line{display:block}</style>
+      </div>
+      <svg><style>.svg-only{fill:red}</style></svg>
+      <template><link rel="stylesheet" href="/template.css"><style>.tpl{color:blue}</style></template>
+    </body>
+    </html>
+    """
+    let tree = bloodpdf.parse_html(page_html)
+    let links = extract_stylesheet_urls(tree, "https://docs.example.com/start")
+    assert links.len() == 2
+    assert links[0] == "https://docs.example.com/base.css"
+    assert links[1] == "https://docs.example.com/_astro/ec.css"
+
+    let styles = extract_inline_styles(tree)
+    assert styles.len() == 1
+    assert styles[0].contains(".ec-line")
+    assert !styles[0].contains(".svg-only")
+
+    // 2. Lightningcss-minified `list-style:outside` expands to `list-style:disc outside`
+    let css_buf = std.bytes.Bytes.new()
+    push_sanitized_site_css(mut css_buf, ".vp-doc ul{list-style:outside;padding-left:1.25rem}ul.none{list-style:none}")
+    let clean_css = std.text.from_utf8_lossy(css_buf.view_of())
+    assert clean_css.contains("list-style:disc outside;padding-left:1.25rem")
+    assert clean_css.contains("list-style:none")
+
+    // 3. Inactive [role="tabpanel"][hidden] stays hidden and mdBook header links inherit heading color
+    let hardening = site_css_print_hardening_css("#2e8555")
+    assert hardening.contains("[role=\"tabpanel\"]:not([hidden])")
+    assert hardening.contains("[role=\"tabpanel\"][hidden]")
+    assert hardening.contains("h1 a.header")
+    assert hardening.contains(".dtp-termy pre")
+
+    // 4. Termynal (<div class="termy">) converts safe color/style markup and blocks XSS payloads
+    let termy_html = """
+    <article>
+      <div class="termy">
+        <div class="highlight"><pre><code><span>$ </span>&lt;font color="#4E9A06"&gt;uv run&lt;/font&gt; &lt;span style="background-color:#009485;background-image:url(javascript:alert(1))"&gt;FastAPI&lt;/span&gt; &lt;u style="text-decoration-style:solid"&gt;http://127.0.0.1&lt;/u&gt; &amp;apos;app&amp;apos; &lt;script&gt;alert(1)&lt;/script&gt; &lt;img src=x onerror=alert(1)&gt;</code></pre></div>
+      </div>
+    </article>
+    """
+    let ttree = bloodpdf.parse_html(termy_html)
+    let .Some(art_id) = query_first(ttree, ttree.root, "article") else {
+        assert false
+        return
+    }
+    let out = serialize_subtree_compiled(
+        ttree,
+        art_id,
+        compile_selectors([]),
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/tutorial"
+            link_base_url: ""
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    assert out.contains("class=\"termy dtp-termy\"")
+    assert out.contains("<span style=\"color:#4E9A06\">uv run</span>")
+    assert out.contains("<span style=\"background-color:#009485\">FastAPI</span>")
+    assert out.contains("<u>http://127.0.0.1</u>")
+    assert out.contains("'app'")
+    assert !out.contains("background-image")
+    assert !out.contains("<script>")
+    assert out.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert !out.contains("<img")
+    assert out.contains("&lt;img src=x onerror=alert(1)&gt;")
+}

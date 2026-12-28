@@ -893,26 +893,32 @@ priv fn is_light_compatible_inline_style(node: bloodpdf.DomNode) -> bool {
     true
 }
 
-/// Extracts active light-compatible inline `<style>` blocks from `<head>` (such as Astro
-/// component styles, VitePress/Next.js scoped styles, or local static-build styles).
+/// Extracts active light-compatible inline `<style>` blocks from the document (including
+/// body-hoisted styles from Astro, VitePress, Next.js, or SvelteKit), skipping `<svg>`,
+/// `<template>`, and `<noscript>` subtrees.
 pub fn extract_inline_styles(tree: bloodpdf.DomTree) -> Vec<str> {
     let styles: Vec<str> = []
-    let start_id = find_head_node(tree) ?? tree.root
-    let stack: Vec<u32> = [start_id]
+    let stack: Vec<u32> = [tree.root]
     while !stack.is_empty() {
         let id = try { stack.pop()? } catch { NotFound => break }
         let idx = id.to_u64()
         if idx >= tree.nodes.len() {
             continue
         }
-        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element && eq_ascii_ci(tree.nodes[idx].tag, "style") {
-            if is_light_compatible_inline_style(tree.nodes[idx]) {
-                let css = bloodpdf.dom_text_content(tree, id).trim()
-                if !css.is_empty() {
-                    styles.push(css)
-                }
+        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
+            let tag = tree.nodes[idx].tag
+            if eq_ascii_ci(tag, "svg") || eq_ascii_ci(tag, "template") || eq_ascii_ci(tag, "noscript") {
+                continue
             }
-            continue
+            if eq_ascii_ci(tag, "style") {
+                if is_light_compatible_inline_style(tree.nodes[idx]) {
+                    let css = bloodpdf.dom_text_content(tree, id).trim()
+                    if !css.is_empty() {
+                        styles.push(css)
+                    }
+                }
+                continue
+            }
         }
         let k = tree.nodes[idx].children.len()
         while k > 0 {
@@ -1036,13 +1042,15 @@ pub fn extract_page_theme_attrs(tree: bloodpdf.DomTree) -> PageThemeAttrs {
     PageThemeAttrs { html_attrs, body_attrs }
 }
 
-/// Extracts active light-compatible `<link rel="stylesheet" href="...">` URLs from `<head>`,
-/// skipping `alternate stylesheet`, `disabled`, and dark-mode `media` sheets.
+/// Extracts active light-compatible `<link rel="stylesheet" href="...">` URLs across the
+/// document (including body-hoisted component stylesheets such as Astro Expressive Code),
+/// skipping `alternate stylesheet`, `disabled`, `media="print"`, dark-mode `media` sheets,
+/// and `<svg>` / `<template>` / `<noscript>` subtrees, while deduplicating in document order.
 pub fn extract_stylesheet_urls(tree: bloodpdf.DomTree, page_url: str) -> Vec<str> {
     let urls: Vec<str> = []
+    let seen = Set.new<str>()
     let base_url = extract_document_base_url(tree, page_url)
-    let start_id = find_head_node(tree) ?? tree.root
-    let stack: Vec<u32> = [start_id]
+    let stack: Vec<u32> = [tree.root]
     while !stack.is_empty() {
         let id = try { stack.pop()? } catch { NotFound => break }
         let idx = id.to_u64()
@@ -1050,10 +1058,16 @@ pub fn extract_stylesheet_urls(tree: bloodpdf.DomTree, page_url: str) -> Vec<str
             continue
         }
         if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
-            if eq_ascii_ci(tree.nodes[idx].tag, "link") && is_light_compatible_stylesheet_link(tree.nodes[idx]) {
+            let tag = tree.nodes[idx].tag
+            if eq_ascii_ci(tag, "svg") || eq_ascii_ci(tag, "template") || eq_ascii_ci(tag, "noscript") {
+                continue
+            }
+            if eq_ascii_ci(tag, "link") && is_light_compatible_stylesheet_link(tree.nodes[idx]) {
                 if bloodpdf.DomNode.get_attr(tree.nodes[idx], "href") is .Some(href) {
                     if resolve_url(base_url, href) is .Some(resolved) {
-                        urls.push(resolved)
+                        if seen.insert(resolved.clone()) {
+                            urls.push(resolved)
+                        }
                     }
                 }
             }
@@ -1634,6 +1648,259 @@ priv fn serialize_raw_svg_subtree(tree: bloodpdf.DomTree, node_id: u32, mut out:
     out.push_byte('>')
 }
 
+priv fn is_safe_termy_color(val: str) -> bool {
+    let t = val.trim()
+    if t.is_empty() || t.len() > 24 {
+        return false
+    }
+    if t.byte(0) == '#' {
+        if t.len() != 4 && t.len() != 7 && t.len() != 9 {
+            return false
+        }
+        for i in 1..t.len() {
+            let b = t.byte(i)
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !is_hex {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let is_alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !is_alpha {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_termy_keyword(val: str) -> bool {
+    let t = val.trim()
+    if t.is_empty() || t.len() > 24 {
+        return false
+    }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sanitize_termy_style(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for part in raw.split(";") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let colon_opt: Option<u64> = try { .Some(trimmed.find(":")?) } catch { NotFound => .None }
+        let .Some(cpos) = colon_opt else {
+            continue
+        }
+        let prop = std.text.ascii_lower_str(trimmed[0..cpos].trim())
+        let val = trimmed[(cpos + 1)..trimmed.len()].trim()
+        let allowed = if prop == "color" || prop == "background-color" {
+            is_safe_termy_color(val)
+        } else if prop == "font-weight" || prop == "font-style" || prop == "text-decoration" || prop == "text-decoration-style" {
+            is_safe_termy_keyword(val)
+        } else {
+            false
+        }
+        if allowed {
+            if !out.is_empty() {
+                out.push_byte(';')
+            }
+            out.push_str(prop)
+            out.push_byte(':')
+            out.push_str(val)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn extract_termy_attr_value(tag_inner: str, find_style: bool) -> Option<str> {
+    let n = tag_inner.len()
+    let i = 0u64
+    let needle = if find_style { "style" } else { "color" }
+    let nlen = needle.len()
+    while i + nlen < n {
+        let at_word = i == 0 || {
+            let p = tag_inner.byte(i - 1)
+            p == ' ' || p == '\t' || p == '\n' || p == '\r'
+        }
+        if at_word && matches_ascii_at(tag_inner, i, needle) {
+            let j = i + nlen
+            while j < n && (tag_inner.byte(j) == ' ' || tag_inner.byte(j) == '\t') {
+                j += 1
+            }
+            if j < n && tag_inner.byte(j) == '=' {
+                j += 1
+                while j < n && (tag_inner.byte(j) == ' ' || tag_inner.byte(j) == '\t') {
+                    j += 1
+                }
+                if j >= n {
+                    return .None
+                }
+                let q = tag_inner.byte(j)
+                if q == '"' || q == '\'' {
+                    j += 1
+                    let vstart = j
+                    while j < n && tag_inner.byte(j) != q {
+                        j += 1
+                    }
+                    if j <= n {
+                        return .Some(tag_inner[vstart..j].clone())
+                    }
+                } else {
+                    let vstart = j
+                    while j < n && tag_inner.byte(j) != ' ' && tag_inner.byte(j) != '\t' && tag_inner.byte(j) != '/' {
+                        j += 1
+                    }
+                    return .Some(tag_inner[vstart..j].clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Renders Termynal (`<div class="termy">`) terminal markup through a strict inline styling
+/// allowlist (`<font color>`, `<span style>` with safe color/weight/decoration properties,
+/// `<u>`, `<b>`, `<i>`) while escaping all other angle brackets and closing any unclosed tags.
+priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
+    let n = raw.len()
+    let i = 0u64
+    let run_start = 0u64
+    let open_spans = 0u64
+    let open_u = 0u64
+    let open_b = 0u64
+    let open_i = 0u64
+
+    while i < n {
+        if raw.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let close_opt: Option<u64> = .None
+        let limit = if i + 256 < n { i + 256 } else { n }
+        let k = i + 1
+        while k < limit {
+            if raw.byte(k) == '>' {
+                close_opt = .Some(k)
+                break
+            }
+            if raw.byte(k) == '<' {
+                break
+            }
+            k += 1
+        }
+        let .Some(end_gt) = close_opt else {
+            i += 1
+            continue
+        }
+        let inner = raw[(i + 1)..end_gt].trim()
+        let handled = false
+        let replacement = ""
+
+        if eq_ascii_ci(inner, "/font") || eq_ascii_ci(inner, "/span") {
+            handled = true
+            if open_spans > 0 {
+                open_spans -= 1
+                replacement = "</span>"
+            }
+        } else if eq_ascii_ci(inner, "/u") {
+            handled = true
+            if open_u > 0 {
+                open_u -= 1
+                replacement = "</u>"
+            }
+        } else if eq_ascii_ci(inner, "/b") {
+            handled = true
+            if open_b > 0 {
+                open_b -= 1
+                replacement = "</b>"
+            }
+        } else if eq_ascii_ci(inner, "/i") {
+            handled = true
+            if open_i > 0 {
+                open_i -= 1
+                replacement = "</i>"
+            }
+        } else if eq_ascii_ci(inner, "u") || matches_ascii_at(inner, 0, "u ") || matches_ascii_at(inner, 0, "u\t") {
+            handled = true
+            open_u += 1
+            replacement = "<u>"
+        } else if eq_ascii_ci(inner, "b") || matches_ascii_at(inner, 0, "b ") || matches_ascii_at(inner, 0, "b\t") {
+            handled = true
+            open_b += 1
+            replacement = "<b>"
+        } else if eq_ascii_ci(inner, "i") || matches_ascii_at(inner, 0, "i ") || matches_ascii_at(inner, 0, "i\t") {
+            handled = true
+            open_i += 1
+            replacement = "<i>"
+        } else if eq_ascii_ci(inner, "font") || matches_ascii_at(inner, 0, "font ") || matches_ascii_at(inner, 0, "font\t") {
+            handled = true
+            open_spans += 1
+            if extract_termy_attr_value(inner, false) is .Some(col) && is_safe_termy_color(col) {
+                let c = col.trim()
+                replacement = "<span style=\"color:$c\">"
+            } else {
+                replacement = "<span>"
+            }
+        } else if eq_ascii_ci(inner, "span") || matches_ascii_at(inner, 0, "span ") || matches_ascii_at(inner, 0, "span\t") {
+            handled = true
+            open_spans += 1
+            if extract_termy_attr_value(inner, true) is .Some(st) {
+                let safe_st = sanitize_termy_style(st)
+                if !safe_st.is_empty() {
+                    replacement = "<span style=\"$safe_st\">"
+                } else {
+                    replacement = "<span>"
+                }
+            } else {
+                replacement = "<span>"
+            }
+        }
+
+        if handled {
+            if i > run_start {
+                push_escaped_html_text(mut out, raw[run_start..i])
+            }
+            out.push_str(replacement)
+            i = end_gt + 1
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+
+    if run_start < n {
+        push_escaped_html_text(mut out, raw[run_start..n])
+    }
+    while open_spans > 0 {
+        out.push_str("</span>")
+        open_spans -= 1
+    }
+    while open_u > 0 {
+        out.push_str("</u>")
+        open_u -= 1
+    }
+    while open_b > 0 {
+        out.push_str("</b>")
+        open_b -= 1
+    }
+    while open_i > 0 {
+        out.push_str("</i>")
+        open_i -= 1
+    }
+}
+
 priv fn serialize_node_rec(
     tree: bloodpdf.DomTree,
     node_id: u32,
@@ -1695,6 +1962,21 @@ priv fn serialize_node_rec(
     }
     if node_id != root_id && matches_compiled_set(tree, node_id, compiled_excludes, cls_attr) {
         return
+    }
+
+    // Render Termynal (<div class="termy">) blocks with safe inline color/style markup
+    if has_class_token(cls_attr, "termy") {
+        let termy_raw = bloodpdf.dom_text_content(tree, node_id).trim()
+        if !termy_raw.is_empty() {
+            let decoded_quotes = termy_raw
+                .replace("&apos;", "'")
+                .replace("&#39;", "'")
+                .replace("&quot;", "\"")
+            out.push_str("<div class=\"termy dtp-termy\"><pre><code>")
+            emit_safe_termy_html(mut out, decoded_quotes)
+            out.push_str("</code></pre></div>")
+            return
+        }
     }
 
     // Handle <iframe>: drop by default, or inline srcdoc / fetched same-origin HTML when --extractIframes is set
