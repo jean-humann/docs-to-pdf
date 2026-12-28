@@ -307,13 +307,14 @@ pub fn apply_docusaurus_preset(mut cfg: Config, overrides: SelectorOverrides) ->
             cfg.content_selector = "article"
         }
         if !overrides.pagination {
-            cfg.pagination_selector = "a.pagination-nav__link.pagination-nav__link--next"
+            cfg.pagination_selector = "a.pagination-nav__link.pagination-nav__link--next, .pagination-nav__item--next a.pagination-nav__link"
         }
         if !overrides.exclude {
             cfg.exclude_selectors = [
                 ".margin-vert--xl a",
                 "[class^='tocCollapsible']",
                 ".breadcrumbs",
+                ".theme-doc-breadcrumbs",
                 ".theme-edit-this-page",
                 ".pagination-nav",
                 "footer.theme-doc-footer",
@@ -325,7 +326,8 @@ pub fn apply_docusaurus_preset(mut cfg: Config, overrides: SelectorOverrides) ->
     }
     if cfg.docusaurus_version == 3 {
         if !overrides.content {
-            cfg.content_selector = "article"
+            // Match v1 Docusaurus v3 preset (`main`) so generated-index category pages keep their <h1> & cards
+            cfg.content_selector = "main"
         }
         if !overrides.pagination {
             cfg.pagination_selector = "a.pagination-nav__link.pagination-nav__link--next"
@@ -335,6 +337,7 @@ pub fn apply_docusaurus_preset(mut cfg: Config, overrides: SelectorOverrides) ->
                 ".margin-vert--xl a",
                 "[class^='tocCollapsible']",
                 ".breadcrumbs",
+                ".theme-doc-breadcrumbs",
                 ".theme-edit-this-page",
                 ".pagination-nav",
                 "footer.theme-doc-footer",

@@ -942,8 +942,248 @@ priv fn statement_is_at_import(hay: str, start: u64, end: u64) -> bool {
     false
 }
 
-/// Single-pass streaming site-CSS sanitizer: strips scrollbar pseudo-element rules and
-/// external `@import ...;` rules while neutralizing `</style` directly into `out`.
+/// Checks if a single CSS selector branch `hay[start..end]` contains any browser-UI / non-print
+/// pseudo-element (`::-webkit-*`, `::-moz-*`, `::-ms-*`, `::marker`, `::backdrop`, `::placeholder`,
+/// `::file-selector-button`, `::selection`, etc.) or single-colon vendor pseudo (`:-webkit-*`,
+/// `:-moz-*`, `:-ms-*`), while preserving standard content pseudo-elements (`::before`, `::after`,
+/// `::first-line`, `::first-letter`).
+priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> bool {
+    let p = start
+    while p < end {
+        let b = hay.byte(p)
+        if b == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
+            p += 2
+            while p + 1 < end && !(hay.byte(p) == '*' && hay.byte(p + 1) == '/') {
+                p += 1
+            }
+            p = if p + 1 < end { p + 2 } else { end }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            p += 1
+            while p < end {
+                let c = hay.byte(p)
+                if c == '\\' && p + 1 < end {
+                    p += 2
+                    continue
+                }
+                p += 1
+                if c == q {
+                    break
+                }
+            }
+            continue
+        }
+        if b == ':' {
+            if p + 1 < end && hay.byte(p + 1) == ':' {
+                let id_start = p + 2
+                let id_end = id_start
+                while id_end < end {
+                    let c = hay.byte(id_end)
+                    let ok = (c >= 'a' && c <= 'z')
+                        || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9')
+                        || c == '-' || c == '_'
+                    if !ok {
+                        break
+                    }
+                    id_end += 1
+                }
+                if id_end > id_start {
+                    let name = hay[id_start..id_end]
+                    let is_print_pseudo = eq_ascii_ci(name, "before")
+                        || eq_ascii_ci(name, "after")
+                        || eq_ascii_ci(name, "first-line")
+                        || eq_ascii_ci(name, "first-letter")
+                    if !is_print_pseudo {
+                        return true
+                    }
+                }
+                p = id_end
+                continue
+            }
+            if matches_ascii_at(hay, p, ":-webkit-")
+                || matches_ascii_at(hay, p, ":-moz-")
+                || matches_ascii_at(hay, p, ":-ms-")
+            {
+                return true
+            }
+        }
+        p += 1
+    }
+    false
+}
+
+/// Filters a comma-separated CSS selector list `css[start..end]`, dropping only the individual
+/// selector branches that contain non-print / browser-UI pseudo-elements while preserving valid
+/// sibling selectors (e.g. `*, :after, :before, ::backdrop` -> `*, :after, :before`).
+/// Returns `true` if at least one valid selector remains.
+priv fn emit_filtered_selector_list(mut out: std.bytes.Bytes, css: str, start: u64, end: u64) -> bool {
+    if !selector_branch_has_non_print_pseudo(css, start, end) {
+        push_escaped_style_slice(mut out, css, start, end)
+        return true
+    }
+    let kept = 0u64
+    let bstart = start
+    let p = start
+    let paren_depth = 0u64
+    let bracket_depth = 0u64
+
+    while p <= end {
+        let at_split = p == end
+        if !at_split {
+            let b = css.byte(p)
+            if b == '/' && p + 1 < end && css.byte(p + 1) == '*' {
+                p += 2
+                while p + 1 < end && !(css.byte(p) == '*' && css.byte(p + 1) == '/') {
+                    p += 1
+                }
+                p = if p + 1 < end { p + 2 } else { end }
+                continue
+            }
+            if b == '"' || b == '\'' {
+                let q = b
+                p += 1
+                while p < end {
+                    let c = css.byte(p)
+                    if c == '\\' && p + 1 < end {
+                        p += 2
+                        continue
+                    }
+                    p += 1
+                    if c == q {
+                        break
+                    }
+                }
+                continue
+            }
+            if b == '(' {
+                paren_depth += 1
+                p += 1
+                continue
+            }
+            if b == ')' && paren_depth > 0 {
+                paren_depth -= 1
+                p += 1
+                continue
+            }
+            if b == '[' {
+                bracket_depth += 1
+                p += 1
+                continue
+            }
+            if b == ']' && bracket_depth > 0 {
+                bracket_depth -= 1
+                p += 1
+                continue
+            }
+            if b == ',' && paren_depth == 0 && bracket_depth == 0 {
+                at_split = true
+            }
+        }
+        if at_split {
+            let trimmed = css[bstart..p].trim()
+            if !trimmed.is_empty() && !selector_branch_has_non_print_pseudo(css, bstart, p) {
+                if kept > 0 {
+                    out.push_byte(',')
+                }
+                push_escaped_style_slice(mut out, css, bstart, p)
+                kept += 1
+            }
+            bstart = p + 1
+        }
+        p += 1
+    }
+    kept > 0
+}
+
+/// Streams a leaf CSS declaration block `css[start..end]` (`{ ... }`) into `out`,
+/// neutralizing `</style` rawtext breakouts and separating adjacent minified function tokens
+/// like `var(--weight)var(--size)` -> `var(--weight) var(--size)` outside strings/comments.
+priv fn push_sanitized_decl_block(mut out: std.bytes.Bytes, css: str, start: u64, end: u64) {
+    let i = start
+    let run_start = start
+    while i < end {
+        let b = css.byte(i)
+        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < end && !(css.byte(i) == '*' && css.byte(i + 1) == '/') {
+                if css.byte(i) == '<' && i + 7 <= end && matches_ascii_at(css, i, "</style") {
+                    if i > run_start {
+                        out.push_str(css[run_start..i])
+                    }
+                    out.push_str("<\\/style")
+                    i += 7
+                    run_start = i
+                    continue
+                }
+                i += 1
+            }
+            i = if i + 1 < end { i + 2 } else { end }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            while i < end {
+                let c = css.byte(i)
+                if c == '\\' && i + 1 < end {
+                    i += 2
+                    continue
+                }
+                if c == '<' && i + 7 <= end && matches_ascii_at(css, i, "</style") {
+                    if i > run_start {
+                        out.push_str(css[run_start..i])
+                    }
+                    out.push_str("<\\/style")
+                    i += 7
+                    run_start = i
+                    continue
+                }
+                i += 1
+                if c == q {
+                    break
+                }
+            }
+            continue
+        }
+        if b == '<' && i + 7 <= end && matches_ascii_at(css, i, "</style") {
+            if i > run_start {
+                out.push_str(css[run_start..i])
+            }
+            out.push_str("<\\/style")
+            i += 7
+            run_start = i
+            continue
+        }
+        // Minified CSS like `font:var(--w)var(--sz)/var(--lh)var(--fam)` or `var(--w)solid`:
+        // insert a space after `)` when immediately followed by an ident/number/color token
+        if b == ')' && i + 1 < end {
+            let nx = css.byte(i + 1)
+            let needs_space = (nx >= 'a' && nx <= 'z')
+                || (nx >= 'A' && nx <= 'Z')
+                || (nx >= '0' && nx <= '9')
+                || nx == '#'
+            if needs_space {
+                out.push_str(css[run_start..(i + 1)])
+                out.push_byte(' ')
+                i += 1
+                run_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if run_start < end {
+        out.push_str(css[run_start..end])
+    }
+}
+
+/// Single-pass streaming site-CSS sanitizer: strips non-print/browser-UI pseudo-element selectors
+/// (`::-webkit-*`, `::-moz-*`, `::-ms-*`, `::marker`, `::backdrop`, `::placeholder`, etc.) and
+/// external `@import ...;` rules, separates minified `)var(` tokens in declarations, and
+/// neutralizes `</style` directly into `out`.
 pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
     let n = css.len()
     let i = 0u64
@@ -1010,14 +1250,9 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
             }
 
             if !has_nested && j < n && css.byte(j) == '}' {
-                if selector_contains_ascii_ci(css, seg_start, i, "-webkit-scrollbar")
-                    || selector_contains_ascii_ci(css, seg_start, i, "-moz-scrollbar")
-                {
-                    i = j + 1
-                    seg_start = i
-                    continue
+                if emit_filtered_selector_list(mut out, css, seg_start, i) {
+                    push_sanitized_decl_block(mut out, css, i, j + 1)
                 }
-                push_escaped_style_slice(mut out, css, seg_start, j + 1)
                 i = j + 1
                 seg_start = i
                 continue
@@ -1300,8 +1535,37 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       overflow: visible !important;
       height: auto !important;
     }
-    [hidden] {
+    [hidden],
+    .sr-only,
+    .visually-hidden,
+    .screen-reader-text,
+    button.copy,
+    .md-clipboard,
+    .expressive-code .copy {
       display: none !important;
+    }
+    /* Ensure outer page wrappers & doc columns paginate cleanly at full width in bloodpdf */
+    .dtp-doc-page main,
+    .dtp-doc-page .container,
+    .dtp-doc-page .container > .row,
+    .dtp-doc-page [class*="docItemCol"],
+    .dtp-doc-page [class*="docItemContainer"],
+    .dtp-doc-page [class*="generatedIndexPage"] {
+      display: block !important;
+      width: auto !important;
+      max-width: none !important;
+      flex: none !important;
+      overflow: visible !important;
+    }
+    /* Ensure opened <details> & JS-collapsible bodies remain fully expanded in static PDF */
+    details > summary {
+      display: block !important;
+    }
+    details[open] > *,
+    details[open] [class*="collapsibleContent"] {
+      display: block !important;
+      height: auto !important;
+      overflow: visible !important;
     }
     /* Cover Page (v1-compatible centered cover) */
     .dtp-cover {
@@ -1361,6 +1625,12 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     .dtp-toc-item a {
       color: $accent;
       text-decoration: none;
+    }
+    .dtp-toc-item svg {
+      width: 10pt !important;
+      height: 10pt !important;
+      vertical-align: -1.5pt !important;
+      display: inline-block !important;
     }
     .dtp-toc-l1 { list-style: none; margin-left: 0; margin-top: 6pt; }
     .dtp-toc-l2 { list-style: disc; margin-left: 16pt; }
@@ -1480,10 +1750,36 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       page-break-inside: avoid;
       break-inside: avoid;
     }
+    /* Prevent equal-height grid/flex cards from stretching to 100% page height in print */
+    .card,
+    .card--full-height,
+    [class*="cardContainer"],
+    [class*="docCardListItem"] > * {
+      height: auto !important;
+      min-height: 0 !important;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    /* Ensure custom tab/tree elements and ARIA tablists render cleanly in print */
+    starlight-tabs,
+    starlight-file-tree,
+    [role="tabpanel"] {
+      display: block !important;
+    }
     ul.tabs,
     [role="tablist"] {
+      display: block !important;
+      list-style: none !important;
+      margin: 8pt 0 4pt 0 !important;
+      padding: 0 !important;
       page-break-after: avoid;
       break-after: avoid;
+    }
+    ul.tabs > li,
+    [role="tablist"] > li,
+    [role="tablist"] > [role="tab"] {
+      display: inline-block !important;
+      margin: 0 8pt 4pt 0 !important;
     }
     .tabbed-set .tabbed-content {
       display: block !important;
@@ -1533,6 +1829,17 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       height: 12pt !important;
       display: inline-block !important;
     }
+    .twemoji svg,
+    .md-icon svg,
+    svg.octicon,
+    svg.lucide {
+      width: 1.15em !important;
+      height: 1.15em !important;
+      max-width: 1.25em !important;
+      max-height: 1.25em !important;
+      vertical-align: -0.15em !important;
+      display: inline-block !important;
+    }
     button svg,
     [class*="iconExternalLink"],
     .external-link-icon,
@@ -1577,7 +1884,13 @@ pub fn default_print_css(accent: str) -> str {
       margin: 0;
       padding: 0;
     }
-    [hidden] {
+    [hidden],
+    .sr-only,
+    .visually-hidden,
+    .screen-reader-text,
+    button.copy,
+    .md-clipboard,
+    .expressive-code .copy {
       display: none !important;
     }
 
@@ -1640,6 +1953,12 @@ pub fn default_print_css(accent: str) -> str {
     .dtp-toc-item a {
       color: $accent;
       text-decoration: none;
+    }
+    .dtp-toc-item svg {
+      width: 10pt !important;
+      height: 10pt !important;
+      vertical-align: -1.5pt !important;
+      display: inline-block !important;
     }
     .dtp-toc-l1 {
       list-style: none;
@@ -2012,6 +2331,20 @@ pub fn default_print_css(accent: str) -> str {
       width: 12pt;
       height: 12pt;
       display: inline-block;
+    }
+    .twemoji svg,
+    .md-icon svg,
+    svg.octicon,
+    svg.lucide {
+      width: 1.15em;
+      height: 1.15em;
+      vertical-align: -0.15em;
+      display: inline-block;
+    }
+    starlight-tabs,
+    starlight-file-tree,
+    [role="tabpanel"] {
+      display: block;
     }
     [class*="iconExternalLink"],
     .external-link-icon,

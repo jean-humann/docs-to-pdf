@@ -19,7 +19,7 @@ test "CLI parsing: docusaurus v2 & v3 presets and overrides" {
     let .Some(c) = cfg else { return }
     assert c.subcommand == "docusaurus"
     assert c.docusaurus_version == 3
-    assert c.content_selector == "article"
+    assert c.content_selector == "main"
     assert c.pagination_selector == "a.pagination-nav__link.pagination-nav__link--next"
     assert c.paper_format == PaperFormat.Letter
     assert c.cover_title == "My Docs"
@@ -722,4 +722,86 @@ test "CLI parsing: quote-aware selector CSV, repeatable flags, space booleans, b
     assert parse_cli_args(["--initialDocURLs=https://a.com", "--maxPages=99999"]).is_err()
     assert parse_cli_args(["--initialDocURLs=https://a.com", "--timeout=500"]).is_err()
     assert parse_cli_args(["--initialDocURLs=https://a.com", "--paperFormat=A4", "--pdfMargin=200mm"]).is_err()
+}
+
+test "Site CSS sanitizer strips non-print vendor/UI pseudo-elements per-selector and spaces minified )var( tokens" {
+    let raw = "*,:after,:before,::backdrop{box-sizing:border-box}::-webkit-datetime-edit{display:inline-flex}::-ms-clear{display:none}summary::marker,summary::-webkit-details-marker{display:none}.admonition{font:var(--w)var(--sz)/var(--lh)var(--fam);border:var(--bw)solid #ccc;outline:var(--ow)#000;content:\"a)var(b)\"}.btn::before{content:\">\"}"
+    let buf = std.bytes.Bytes.new()
+    push_sanitized_site_css(mut buf, raw)
+    let clean = std.text.from_utf8_lossy(buf.view_of())
+
+    // Preserves valid sibling selectors while dropping ::backdrop and standalone vendor pseudos
+    assert clean.contains("*,:after,:before{box-sizing:border-box}")
+    assert !clean.contains("::backdrop")
+    assert !clean.contains("-webkit-datetime-edit")
+    assert !clean.contains("-ms-clear")
+    assert !clean.contains("details-marker")
+    assert !clean.contains("::marker")
+    // Preserves ::before content pseudo-element
+    assert clean.contains(".btn::before{content:\">\"}")
+    // Separates minified adjacent function/value tokens outside quoted strings
+    assert clean.contains("font:var(--w) var(--sz)/var(--lh) var(--fam)")
+    assert clean.contains("border:var(--bw) solid #ccc")
+    assert clean.contains("outline:var(--ow) #000")
+    assert clean.contains("content:\"a)var(b)\"")
+}
+
+test "Parity: nested <details data-collapsed> expansion, Docusaurus v1/v2/v3 presets & category index pages" {
+    // Nested <details> with Docusaurus data-collapsed="true" must expand at every depth
+    let nested_html = """
+    <main>
+      <div class="generatedIndexPage_abc">
+        <nav class="theme-doc-breadcrumbs"><ul class="breadcrumbs"><li>Home</li></ul></nav>
+        <header><h1>Getting Started Category</h1></header>
+        <article class="margin-top--lg">
+          <details data-collapsed="true"><summary>Outer Menu</summary>
+            <div><details data-collapsed="true"><summary>Inner Submenu</summary><p>Deep leaf</p></details></div>
+          </details>
+        </article>
+      </div>
+    </main>
+    """
+    let tree = bloodpdf.parse_html(nested_html)
+    let .Some(main_id) = query_first(tree, tree.root, "main") else {
+        assert false
+        return
+    }
+    let out = serialize_subtree_compiled(
+        tree,
+        main_id,
+        compile_selectors([".breadcrumbs", ".theme-doc-breadcrumbs"]),
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/docs/category/start"
+            link_base_url: ""
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    assert out.contains("Getting Started Category")
+    assert out.contains("Outer Menu")
+    assert out.contains("Inner Submenu")
+    assert out.contains("Deep leaf")
+    assert !out.contains("data-collapsed=\"true\"")
+    assert out.contains("data-collapsed=\"false\"")
+    assert !out.contains("theme-doc-breadcrumbs")
+
+    // Early Docusaurus v2 pagination fallback (.pagination-nav__item--next a.pagination-nav__link)
+    let v2_early = "<html><body><div class=\"pagination-nav__item pagination-nav__item--next\"><a class=\"pagination-nav__link\" href=\"/docs/next-v2\">Next</a></div></body></html>"
+    let v2_cfg = parse_cli_args(["docusaurus", "--version=2", "--initialDocURLs=https://example.com/docs/start"]).ok()
+    assert v2_cfg is .Some(_)
+    let .Some(c2) = v2_cfg else { return }
+    let v2_tree = bloodpdf.parse_html(v2_early)
+    assert find_next_url(v2_tree, c2.pagination_selector, "https://example.com/docs/start")
+        == .Some("https://example.com/docs/next-v2")
+
+    // Docusaurus v1 preset pagination (.docs-prevnext > a.docs-next) & exclusions
+    let v1_cfg = parse_cli_args(["docusaurus", "--version=1", "--initialDocURLs=https://example.com/docs/v1"]).ok()
+    assert v1_cfg is .Some(_)
+    let .Some(c1) = v1_cfg else { return }
+    let v1_html = "<html><body><div class=\"fixedHeaderContainer\">Top</div><article><h1>V1 Page</h1></article><div class=\"docs-prevnext\"><a class=\"docs-next\" href=\"/docs/v1-next\">Next</a></div></body></html>"
+    let v1_tree = bloodpdf.parse_html(v1_html)
+    assert find_next_url(v1_tree, c1.pagination_selector, "https://example.com/docs/v1")
+        == .Some("https://example.com/docs/v1-next")
 }

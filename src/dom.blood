@@ -1683,6 +1683,10 @@ priv fn serialize_node_rec(
         if eq_ascii_ci(attr.name, "open") {
             has_open_attr = true
         }
+        if opts.open_details && tag_lower == "details" && eq_ascii_ci(attr.name, "data-collapsed") {
+            out.push_str(" data-collapsed=\"false\"")
+            continue
+        }
         if eq_ascii_ci(attr.name, "srcset")
             || eq_ascii_ci(attr.name, "loading")
             || eq_ascii_ci(attr.name, "decoding")
