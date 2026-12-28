@@ -84,7 +84,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 
         // Step 1: Crawl (local --docsDir directly via Fs, or live HTTP/HTTPS via pkg/http)
         let crawl = if !cfg.docs_dir.is_empty() {
-            let res = try {
+            try {
                 crawl_local_dir(cfg)?
             } catch {
                 err => {
@@ -92,14 +92,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     return 1u8
                 }
             }
-            res
         } else {
             let (allow_http, allow_private) = transport_policy_for_urls(cfg.initial_doc_urls.view_of())
             let reactor_cfg = http.ClientReactorConfig {
                 allow_http
                 allow_private_ips: allow_private
             }
-            let res = provide {
+            provide {
                 std.tasks.PoolTasks,
                 http.DnsLookup,
                 http.Client.Reactor(reactor_cfg),
@@ -115,7 +114,6 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     }
                 }
             }
-            res
         }
         let t_after_crawl = std.perf.now_ns()
 

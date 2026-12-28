@@ -28,10 +28,13 @@ pub fn contains_ascii_ci(haystack: str, needle_lower: str) -> bool {
     if nlen > hlen {
         return false
     }
+    let first = needle_lower.byte(0)
     let last = hlen - nlen
     let p = 0u64
     while p <= last {
-        if matches_ascii_at(haystack, p, needle_lower) {
+        let b = haystack.byte(p)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb == first && matches_ascii_at(haystack, p, needle_lower) {
             return true
         }
         p += 1
@@ -59,15 +62,14 @@ pub fn slugify(value: str, max_len: u64) -> str {
         }
     }
     let raw = std.bytes.Bytes.into_str_lossy(move out)
-    trim_trailing_dashes(raw)
-}
-
-priv fn trim_trailing_dashes(s: str) -> str {
-    let end = s.len()
-    while end > 0 && s.byte(end - 1) == '-' {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '-' {
         end -= 1
     }
-    s[0..end].clone()
+    if end == raw.len() {
+        return raw
+    }
+    raw[0..end].clone()
 }
 
 /// Resolves a potentially relative `href` against an already-parsed base `std.url.Url`.
@@ -214,6 +216,9 @@ pub fn canonicalize_path(raw_path: str) -> str {
     if end == 0 {
         return "/"
     }
+    if end == p.len() {
+        return p
+    }
     p[0..end].clone()
 }
 
@@ -262,14 +267,34 @@ pub fn is_blocked_metadata_host(host: str) -> bool {
     if h.is_empty() {
         return true
     }
-    if h == "0.0.0.0" || h == "[::]" || h == "::" || h == "[::0]" || h == "::0" {
+    if h == "0.0.0.0"
+        || h == "[::]"
+        || h == "::"
+        || h == "[::0]"
+        || h == "::0"
+        || h == "metadata.google.internal"
+        || h.ends_with(".metadata.google.internal")
+    {
         return true
     }
     if h.starts_with("169.254.") {
         return true
     }
-    // IPv6 link-local fe80::/10 (fe80..febf)
-    let stripped = if h.starts_with("[") { h[1..h.len()].clone() } else { h.clone() }
+    // Strip IPv6 brackets for prefix checks (link-local fe80::/10 & IPv4-mapped metadata/unspecified)
+    let stripped = if h.starts_with("[") {
+        let end = if h.ends_with("]") && h.len() > 1 { h.len() - 1 } else { h.len() }
+        h[1..end].clone()
+    } else {
+        h.clone()
+    }
+    if stripped.starts_with("::ffff:169.254.")
+        || stripped.starts_with("::ffff:a9fe:")
+        || stripped == "::ffff:0.0.0.0"
+        || stripped == "::ffff:0:0"
+        || stripped == "fd00:ec2::254"
+    {
+        return true
+    }
     if stripped.len() >= 3 && stripped.byte(0) == 'f' && stripped.byte(1) == 'e' {
         let c2 = stripped.byte(2)
         if c2 == '8' || c2 == '9' || c2 == 'a' || c2 == 'b' {
@@ -369,6 +394,7 @@ pub fn transport_policy_for_urls(urls: [str]) -> (bool, bool) {
             || is_rfc1918_172(h)
             || h.starts_with("[fc")
             || h.starts_with("[fd")
+            || (h.contains(":") && (h.starts_with("fc") || h.starts_with("fd")))
             || h.ends_with(".local")
             || is_single_label
         {

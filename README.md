@@ -75,7 +75,7 @@ Requires [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25` (and No
 
 ```sh
 blood pkg fetch
-blood check && blood test && blood lint   # 30 offline Blood tests, 0 lint findings
+blood check && blood test && blood lint   # 31 offline Blood tests, 0 lint findings
 blood build --release -o docs-to-pdf
 npm test                                  # 6 npm wrapper & programmatic API tests
 ```
@@ -159,7 +159,7 @@ src/
 ├── document.blood         Pure Cover + TOC + fast-path internal link rewriter + comment-safe site-CSS sanitizer & CSS3 @page print
 ├── fonts.blood            Custom --font loader + system TrueType UTF-8 discovery
 ├── render.blood           Pure bridge to bloodpdf.render_html_to_pdf (caps: [])
-└── docs_to_pdf_tests.blood  30 offline unit, security, parity & end-to-end PDF 1.7 tests
+└── docs_to_pdf_tests.blood  31 offline unit, security, parity & end-to-end PDF 1.7 tests
 tests/npm/wrapper.test.js  6 npm CLI, CommonJS, SHA-256 & API E2E tests
 ```
 

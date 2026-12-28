@@ -90,6 +90,9 @@ priv fn parse_svg_len_f64(raw: str) -> Option<f64> {
     } catch {
         std.Malformed { .. } => return .None
     }
+    if !(v > -1_000_000_000.0 && v < 1_000_000_000.0) {
+        return .None
+    }
     .Some(v)
 }
 
@@ -129,30 +132,75 @@ priv fn parse_svg_viewbox(raw: str) -> Option<(f64, f64, f64, f64)> {
     .None
 }
 
+priv fn find_svg_tag_gt(s: str, start: u64, n: u64) -> u64 {
+    let i = start
+    let in_q = 0u8
+    while i < n {
+        let c = s.byte(i)
+        if in_q == 0u8 && (c == '"' || c == '\'') {
+            in_q = c
+        } else if in_q != 0u8 && c == in_q {
+            in_q = 0u8
+        } else if in_q == 0u8 && c == '>' {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+/// Checks for a true `x=` attribute (preceded by ASCII whitespace outside quotes)
+/// so `viewBox=` or `data-x=` never false-positives.
+priv fn svg_tag_has_x_attr(s: str, start: u64, end: u64) -> bool {
+    let i = start
+    let in_q = 0u8
+    while i + 2 <= end {
+        let c = s.byte(i)
+        if in_q != 0u8 {
+            if c == in_q {
+                in_q = 0u8
+            }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            in_q = c
+            i += 1
+            continue
+        }
+        if (c == 'x' || c == 'X') && s.byte(i + 1) == '=' && i > start {
+            let prev = s.byte(i - 1)
+            if prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
 /// Collapses animated horizontal `<svg>` sprite-sheets (such as `svg-term` terminal screencasts,
 /// where an animated `<g>` wraps `<svg width="N"><svg>frame0</svg><svg x="80">frame1</svg>...</svg>`)
 /// down to `<g>` containing the final frame at `(0, 0)`, preventing all animation frames from
 /// stacking on top of each other in static PDF output.
-priv fn collapse_animated_svg_sprite_strips(svg: str) -> str {
-    if !contains_ascii_ci(svg, "animation") || !contains_ascii_ci(svg, "<svg x=") {
-        return svg.clone()
+/// Returns `.None` when unchanged (zero allocation/copy on the 99.9% fast path).
+priv fn collapse_animated_svg_sprite_strips(svg: str) -> Option<str> {
+    if !contains_ascii_ci(svg, "animation") || !contains_ascii_ci(svg, " x=") {
+        return .None
     }
     let n = svg.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let pos = 0u64
     let run_start = 0u64
+    let scan_budget = n * 4 + 4096
 
     while pos < n {
-        if svg.byte(pos) == '<' && matches_ascii_at(svg, pos, "<svg") {
+        if svg.byte(pos) == '<' && matches_ascii_at(svg, pos, "<svg") && scan_budget > 0 {
             let after = if pos + 4 < n { svg.byte(pos + 4) } else { '>' }
             if after == ' ' || after == '\t' || after == '\n' || after == '\r' || after == '>' {
-                let gt = pos + 4
-                while gt < n && svg.byte(gt) != '>' {
-                    gt += 1
-                }
+                let gt = find_svg_tag_gt(svg, pos + 4, n)
                 if gt < n && svg.byte(gt - 1) != '/' {
                     let body_start = gt + 1
-                    // Find matching </svg> for this <svg>
                     let scan = body_start
                     let depth = 1u64
                     let close_start = n
@@ -163,13 +211,11 @@ priv fn collapse_animated_svg_sprite_strips(svg: str) -> str {
                     let last_frame_inner_end = 0u64
                     let cur_frame_inner_start = 0u64
 
-                    while scan < n {
+                    while scan < n && scan_budget > 0 {
+                        scan_budget -= 1
                         if svg.byte(scan) == '<' {
                             if matches_ascii_at(svg, scan, "</svg") {
-                                let q = scan + 5
-                                while q < n && svg.byte(q) != '>' {
-                                    q += 1
-                                }
+                                let q = find_svg_tag_gt(svg, scan + 5, n)
                                 if depth == 2 && cur_frame_inner_start > 0 {
                                     last_frame_inner_start = cur_frame_inner_start
                                     last_frame_inner_end = scan
@@ -187,15 +233,12 @@ priv fn collapse_animated_svg_sprite_strips(svg: str) -> str {
                             if matches_ascii_at(svg, scan, "<svg") {
                                 let ch = if scan + 4 < n { svg.byte(scan + 4) } else { '>' }
                                 if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '>' {
-                                    let q = scan + 4
-                                    while q < n && svg.byte(q) != '>' {
-                                        q += 1
-                                    }
-                                    let sc = q > scan + 4 && svg.byte(q - 1) == '/'
+                                    let q = find_svg_tag_gt(svg, scan + 4, n)
+                                    let sc = q > scan + 4 && q < n && svg.byte(q - 1) == '/'
                                     if !sc {
                                         if depth == 1 {
                                             direct_svg_frames += 1
-                                            if contains_ascii_ci(svg[scan..q], "x=") {
+                                            if svg_tag_has_x_attr(svg, scan + 4, q) {
                                                 shifted_frames += 1
                                             }
                                             cur_frame_inner_start = if q < n { q + 1 } else { n }
@@ -228,12 +271,12 @@ priv fn collapse_animated_svg_sprite_strips(svg: str) -> str {
     }
 
     if run_start == 0 {
-        return svg.clone()
+        return .None
     }
     if run_start < n {
         out.push_str(svg[run_start..n])
     }
-    std.bytes.Bytes.into_str_lossy(move out)
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
 }
 
 priv struct NestedSvgViewport {
@@ -801,15 +844,19 @@ priv fn parse_plain_dim(raw: str) -> Option<str> {
     } catch {
         std.Malformed { .. } => return .None
     }
-    if !(v > 0.0) {
+    if !(v > 0.0 && v < 1_000_000_000.0) {
         return .None
     }
     .Some(s.clone())
 }
 
 /// Collects all `<style>...</style>` CSS rules from a raw `<svg>...</svg>` string in O(N) time
-/// and returns `(rule_set, svg_without_style_blocks)`.
-priv fn extract_svg_styles(svg: str) -> (SvgRuleSet, str) {
+/// and returns `(rule_set, Option<svg_without_style_blocks>)` (zero copy when no `<style>` exists).
+priv fn extract_svg_styles(svg: str) -> (SvgRuleSet, Option<str>) {
+    if !contains_ascii_ci(svg, "<style") {
+        let empty_rules: Vec<CompiledSvgRule> = []
+        return (build_svg_rule_set(move empty_rules), .None)
+    }
     let rules: Vec<CompiledSvgRule> = []
     let cleaned = std.bytes.Bytes.with_capacity(svg.len())
     let n = svg.len()
@@ -873,7 +920,7 @@ priv fn extract_svg_styles(svg: str) -> (SvgRuleSet, str) {
     if run_start < n {
         cleaned.push_str(svg[run_start..n])
     }
-    (build_svg_rule_set(move rules), std.bytes.Bytes.into_str_lossy(move cleaned))
+    (build_svg_rule_set(move rules), .Some(std.bytes.Bytes.into_str_lossy(move cleaned)))
 }
 
 priv struct ParsedSvgAttr {
@@ -998,12 +1045,12 @@ priv fn collect_matching_svg_css(rule_set: SvgRuleSet, stack: [SvgElemFrame], el
         matched_indices[b] = key
     }
     let matched_buf = std.bytes.Bytes.new()
-    let prev_idx = 0xFFFF_FFFF_FFFF_FFFFu64
+    let prev_idx: Option<u64> = .None
     for ri in matched_indices {
-        if ri == prev_idx {
+        if prev_idx is .Some(prev) && ri == prev {
             continue
         }
-        prev_idx = ri
+        prev_idx = .Some(ri)
         if !matched_buf.is_empty() {
             matched_buf.push_byte(';')
         }
@@ -1018,8 +1065,10 @@ priv fn collect_matching_svg_css(rule_set: SvgRuleSet, stack: [SvgElemFrame], el
 /// 3. Decodes XML entities cleanly before re-escaping (no double-escaping) and normalizes leading-dot floats.
 /// 4. Synthesizes `viewBox="0 0 W H"` on the root `<svg>` when `width`/`height` exist without `viewBox`.
 pub fn preprocess_svg_markup(raw_svg: str) -> str {
-    let (rule_set, stripped_body) = extract_svg_styles(raw_svg)
-    let body = collapse_animated_svg_sprite_strips(stripped_body)
+    let (rule_set, stripped_opt) = extract_svg_styles(raw_svg)
+    let stripped_body = stripped_opt ?? raw_svg
+    let collapsed_opt = collapse_animated_svg_sprite_strips(stripped_body)
+    let body = collapsed_opt ?? stripped_body
     let max_out = if raw_svg.len() * 4 > MIN_SVG_OUTPUT_CAP { raw_svg.len() * 4 } else { MIN_SVG_OUTPUT_CAP }
     let out = std.bytes.Bytes.with_capacity(body.len() + 256)
     let n = body.len()
@@ -1028,11 +1077,12 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
     let svg_depth = 0u64
     let skip_depth = 0u64
     let skip_tag = ""
+    let style_cap_hit = false
 
     while pos < n {
         if out.len() > max_out {
-            // Output amplification cap exceeded: return style-stripped fallback cleanly
-            return body
+            // Fail closed: never return unsanitized markup on output-amplification overflow
+            return ""
         }
         if body.byte(pos) != '<' {
             let text_start = pos
@@ -1053,10 +1103,28 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             pos = if end_c + 3 <= n { end_c + 3 } else { n }
             continue
         }
-        // Processing instructions or DOCTYPE: strip safely
+        // CDATA sections <![CDATA[ ... ]]>: strip safely (never leak trailing fragments on `>`)
+        if matches_ascii_at(body, pos, "<![cdata[") {
+            let end_c = pos + 9
+            while end_c + 3 <= n && !matches_ascii_at(body, end_c, "]]>") {
+                end_c += 1
+            }
+            pos = if end_c + 3 <= n { end_c + 3 } else { n }
+            continue
+        }
+        // Processing instructions or DOCTYPE (including internal subset `[ ... ]`): strip safely
         if pos + 1 < n && (body.byte(pos + 1) == '?' || body.byte(pos + 1) == '!') {
             let gt = pos + 1
-            while gt < n && body.byte(gt) != '>' {
+            let bracket_depth = 0u64
+            while gt < n {
+                let c = body.byte(gt)
+                if c == '[' {
+                    bracket_depth += 1
+                } else if c == ']' && bracket_depth > 0 {
+                    bracket_depth -= 1
+                } else if c == '>' && bracket_depth == 0 {
+                    break
+                }
                 gt += 1
             }
             pos = if gt < n { gt + 1 } else { n }
@@ -1079,8 +1147,12 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             if !is_valid_xml_name(close_name) || is_dangerous_svg_tag(close_name) {
                 continue
             }
-            // Pop matching ancestor frame from stack
-            let emit_close = close_name.clone()
+            // Pop matching ancestor frame from stack; nested </svg> always closes its rewritten <g>
+            let emit_close = if close_name == "svg" && svg_depth > 1 {
+                "g"
+            } else {
+                close_name.clone()
+            }
             if !stack.is_empty() {
                 let top_idx = stack.len() - 1
                 if stack[top_idx].tag_lower == close_name {
@@ -1199,7 +1271,17 @@ pub fn preprocess_svg_markup(raw_svg: str) -> str {
             class_val: class_val.clone()
             emitted_as_g: is_nested_svg
         }
-        let matched_css = collect_matching_svg_css(rule_set, stack.view_of(), elem_frame)
+        let matched_css = if !style_cap_hit && !rule_set.rules.is_empty() {
+            let css = collect_matching_svg_css(rule_set, stack.view_of(), elem_frame)
+            if out.len() + css.len() > max_out {
+                style_cap_hit = true
+                ""
+            } else {
+                css
+            }
+        } else {
+            ""
+        }
 
         let merged_style = if !matched_css.is_empty() && !existing_style.is_empty() {
             "$matched_css;$existing_style"

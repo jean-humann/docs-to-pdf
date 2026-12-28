@@ -95,7 +95,7 @@ test "DOM extraction, exclude selectors, details expansion, and next-page discov
     assert extract_page_title(tree) == "Intro | Docs"
     assert match_filter_keyword(tree, "blood")
     assert !match_filter_keyword(tree, "unrelated")
-    assert find_next_url(tree, "a.pagination-nav__link.pagination-nav__link--next", "https://docs.example.com/docs/intro")
+    assert find_next_url_compiled(tree, compile_selectors(["a.pagination-nav__link.pagination-nav__link--next"]), "https://docs.example.com/docs/intro")
         == .Some("https://docs.example.com/docs/next")
 
     let .Some(art_id) = query_first(tree, tree.root, "article") else {
@@ -111,6 +111,7 @@ test "DOM extraction, exclude selectors, details expansion, and next-page discov
             extract_iframes: false
             page_url: "https://docs.example.com/docs/intro"
             link_base_url: ""
+            unwrap_unstyled_tokens: false
         },
         Map.new<str, str>(),
         Map.new<str, str>(),
@@ -618,6 +619,7 @@ test "Parity: --noInternalLinks keeps same-page #fragments, percent-encoded frag
             extract_iframes: false
             page_url: "https://docs.example.com/docs/api"
             link_base_url: ""
+            unwrap_unstyled_tokens: false
         },
         Map.new<str, str>(),
         Map.new<str, str>(),
@@ -675,7 +677,7 @@ test "Parity: multi-framework features (<base href>, srcset, alternate CSS skipp
     </html>
     """
     let tree = bloodpdf.parse_html(page1)
-    let css_urls = extract_stylesheet_urls(tree, "https://docs.example.com/v2/guide/intro")
+    let css_urls = extract_page_styles(tree, extract_document_base_url(tree, "https://docs.example.com/v2/guide/intro")).stylesheet_urls
     assert css_urls.len() == 1
     assert css_urls[0] == "https://docs.example.com/v2/theme.css"
 
@@ -779,6 +781,7 @@ test "Parity: nested <details data-collapsed> expansion, Docusaurus v1/v2/v3 pre
             extract_iframes: false
             page_url: "https://docs.example.com/docs/category/start"
             link_base_url: ""
+            unwrap_unstyled_tokens: false
         },
         Map.new<str, str>(),
         Map.new<str, str>(),
@@ -797,7 +800,7 @@ test "Parity: nested <details data-collapsed> expansion, Docusaurus v1/v2/v3 pre
     assert v2_cfg is .Some(_)
     let .Some(c2) = v2_cfg else { return }
     let v2_tree = bloodpdf.parse_html(v2_early)
-    assert find_next_url(v2_tree, c2.pagination_selector, "https://example.com/docs/start")
+    assert find_next_url_compiled(v2_tree, compile_selectors([c2.pagination_selector.clone()]), "https://example.com/docs/start")
         == .Some("https://example.com/docs/next-v2")
 
     // Docusaurus v1 preset pagination (.docs-prevnext > a.docs-next) & exclusions
@@ -806,7 +809,7 @@ test "Parity: nested <details data-collapsed> expansion, Docusaurus v1/v2/v3 pre
     let .Some(c1) = v1_cfg else { return }
     let v1_html = "<html><body><div class=\"fixedHeaderContainer\">Top</div><article><h1>V1 Page</h1></article><div class=\"docs-prevnext\"><a class=\"docs-next\" href=\"/docs/v1-next\">Next</a></div></body></html>"
     let v1_tree = bloodpdf.parse_html(v1_html)
-    assert find_next_url(v1_tree, c1.pagination_selector, "https://example.com/docs/v1")
+    assert find_next_url_compiled(v1_tree, compile_selectors([c1.pagination_selector.clone()]), "https://example.com/docs/v1")
         == .Some("https://example.com/docs/v1-next")
 }
 
@@ -827,11 +830,12 @@ test "Fidelity: inline <style>, media=print skip, theme attrs, mask-image strip 
     </html>
     """
     let tree = bloodpdf.parse_html(page_html)
-    let links = extract_stylesheet_urls(tree, "https://docs.example.com/start")
+    let page_styles = extract_page_styles(tree, "https://docs.example.com/start")
+    let links = page_styles.stylesheet_urls
     assert links.len() == 1
     assert links[0] == "https://docs.example.com/screen.css"
 
-    let inline_styles = extract_inline_styles(tree)
+    let inline_styles = page_styles.inline_styles
     assert inline_styles.len() == 1
     assert inline_styles[0].contains("starlight.components")
 
@@ -911,12 +915,13 @@ test "Fidelity: body-hoisted stylesheets, minified list-style:outside, hidden ta
     </html>
     """
     let tree = bloodpdf.parse_html(page_html)
-    let links = extract_stylesheet_urls(tree, "https://docs.example.com/start")
+    let page_styles = extract_page_styles(tree, "https://docs.example.com/start")
+    let links = page_styles.stylesheet_urls
     assert links.len() == 2
     assert links[0] == "https://docs.example.com/base.css"
     assert links[1] == "https://docs.example.com/_astro/ec.css"
 
-    let styles = extract_inline_styles(tree)
+    let styles = page_styles.inline_styles
     assert styles.len() == 1
     assert styles[0].contains(".ec-line")
     assert !styles[0].contains(".svg-only")
@@ -957,6 +962,7 @@ test "Fidelity: body-hoisted stylesheets, minified list-style:outside, hidden ta
             extract_iframes: false
             page_url: "https://docs.example.com/tutorial"
             link_base_url: ""
+            unwrap_unstyled_tokens: false
         },
         Map.new<str, str>(),
         Map.new<str, str>(),
@@ -964,11 +970,150 @@ test "Fidelity: body-hoisted stylesheets, minified list-style:outside, hidden ta
     assert out.contains("class=\"termy dtp-termy\"")
     assert out.contains("<span style=\"color:#4E9A06\">uv run</span>")
     assert out.contains("<span style=\"background-color:#009485\">FastAPI</span>")
-    assert out.contains("<u>http://127.0.0.1</u>")
+    assert out.contains("<u style=\"text-decoration-style:solid\">http://127.0.0.1</u>")
     assert out.contains("'app'")
     assert !out.contains("background-image")
     assert !out.contains("<script>")
     assert out.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
     assert !out.contains("<img")
     assert out.contains("&lt;img src=x onerror=alert(1)&gt;")
+}
+
+test "Security & optimization regressions: SVG fail-closed, CSS string escape, dead CSS pruning, Termynal badges & token unwrap" {
+    // 1. P0-1: SVG style-inlining cap must NEVER bypass <script> / on* sanitization
+    let huge_decl = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 600 {
+        huge_decl.push_str("fill:red;")
+        i += 1
+    }
+    let big_css = std.bytes.Bytes.into_str_lossy(move huge_decl)
+    let hostile_svg_buf = std.bytes.Bytes.new()
+    hostile_svg_buf.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><style>.a{")
+    hostile_svg_buf.push_str(big_css)
+    hostile_svg_buf.push_str("}</style><script>alert(1)</script><g onload=\"evil()\">")
+    let j = 0u64
+    while j < 40 {
+        hostile_svg_buf.push_str("<rect class=\"a\" width=\"1\" height=\"1\"/>")
+        j += 1
+    }
+    hostile_svg_buf.push_str("</g></svg>")
+    let sanitized_svg = preprocess_svg_markup(std.bytes.Bytes.into_str_lossy(move hostile_svg_buf))
+    assert !sanitized_svg.contains("<script")
+    assert !sanitized_svg.contains("alert(1)")
+    assert !sanitized_svg.contains("onload=")
+
+    // 2. P1-1 & P1-3: viewBox= must NOT trigger sprite-strip collapse, CDATA stripped, Inf rejected
+    let non_sprite_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><![CDATA[<evil/>]]><g style=\"animation-name:spin\"><svg viewBox=\"0 0 50 50\"><text>keep-first</text></svg><svg viewBox=\"0 0 50 50\"><text>keep-second</text></svg></g></svg>"
+    let non_sprite_out = preprocess_svg_markup(non_sprite_svg)
+    assert non_sprite_out.contains("keep-first")
+    assert non_sprite_out.contains("keep-second")
+    assert !non_sprite_out.contains("CDATA")
+    assert !non_sprite_out.contains("<evil/>")
+
+    let inf_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1e400\" height=\"Inf\"><rect width=\"10\" height=\"10\"/></svg>"
+    let inf_out = preprocess_svg_markup(inf_svg)
+    assert !inf_out.contains("viewBox=\"0 0 inf")
+
+    // 3. P0-2: escaped \</style> inside CSS string must be neutralized
+    let css_escape_buf = std.bytes.Bytes.new()
+    push_sanitized_site_css(mut css_escape_buf, ".x{content:\"\\</style><script>alert(1)</script>\"}")
+    let css_escape_out = std.bytes.Bytes.into_str_lossy(move css_escape_buf)
+    assert !contains_ascii_ci(css_escape_out, "</style")
+
+    // 4. Dead print CSS pruning strips @font-face, @keyframes, dark media, :hover & dark theme selectors
+    let noisy_css = "/* banner */@font-face{font-family:Inter;src:url(a.woff2)}@keyframes spin{from{opacity:0}to{opacity:1}}@media (prefers-color-scheme:dark){body{background:#000}}[data-theme='dark'] .card{color:#fff}a:hover{color:red}.btn{color:#123456}"
+    let pruned_buf = std.bytes.Bytes.new()
+    push_sanitized_site_css(mut pruned_buf, noisy_css)
+    let pruned_css = std.bytes.Bytes.into_str_lossy(move pruned_buf)
+    assert !pruned_css.contains("@font-face")
+    assert !pruned_css.contains("@keyframes")
+    assert !pruned_css.contains("prefers-color-scheme")
+    assert !pruned_css.contains("data-theme")
+    assert !pruned_css.contains(":hover")
+    assert !pruned_css.contains("banner")
+    assert pruned_css.contains(".btn{color:#123456}")
+
+    // 5. P1-4: Termynal LIFO stack, nested teal badge bg+fg merge, <u style>, raw <script> skipped
+    let badge_html = "<article><div class=\"termy\"><div class=\"highlight\"><pre><code><script>leaked()</script>&lt;span style=\"background-color:#009485\"&gt;&lt;font color=\"#D3D7CF\"&gt; FastAPI &lt;/font&gt;&lt;/span&gt; &lt;u style=\"color:#E91E63\"&gt;http://127.0.0.1&lt;/u&gt;</code></pre></div></div></article>"
+    let btree = bloodpdf.parse_html(badge_html)
+    let .Some(bart_id) = query_first(btree, btree.root, "article") else {
+        assert false
+        return
+    }
+    let bout = serialize_subtree_compiled(
+        btree,
+        bart_id,
+        compile_selectors([]),
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/tutorial"
+            link_base_url: ""
+            unwrap_unstyled_tokens: false
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    assert !bout.contains("leaked()")
+    assert bout.contains("background-color:#009485;color:#D3D7CF")
+    assert bout.contains("<u style=\"color:#E91E63\">http://127.0.0.1</u>")
+
+    // 6. Token span unwrapping (plain always; styled tokens unwrapped only when unwrap_unstyled_tokens=true)
+    let tok_html = "<article><pre><code><span class=\"token keyword\">const</span><span class=\"token plain\"> x = </span><span class=\"token number\" style=\"color:blue\">1</span></code></pre></article>"
+    let tok_tree = bloodpdf.parse_html(tok_html)
+    let .Some(tart_id) = query_first(tok_tree, tok_tree.root, "article") else {
+        assert false
+        return
+    }
+    let tok_site = serialize_subtree_compiled(
+        tok_tree,
+        tart_id,
+        compile_selectors([]),
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/code"
+            link_base_url: ""
+            unwrap_unstyled_tokens: false
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    assert !tok_site.contains("token plain")
+    assert tok_site.contains("token keyword")
+    assert tok_site.contains(" x = ")
+
+    let tok_default = serialize_subtree_compiled(
+        tok_tree,
+        tart_id,
+        compile_selectors([]),
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/code"
+            link_base_url: ""
+            unwrap_unstyled_tokens: true
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    assert !tok_default.contains("token keyword")
+    assert tok_default.contains("const x = ")
+    assert tok_default.contains("style=\"color:blue\"")
+
+    // 7. P1-7 metadata host blocking + print CSS fixes (Redux var, .yt-lite, .tablist-wrapper, default .card)
+    assert is_blocked_metadata_host("metadata.google.internal")
+    assert is_blocked_metadata_host("[::ffff:169.254.169.254]")
+    assert is_blocked_metadata_host("::ffff:a9fe:a9fe")
+    assert is_blocked_metadata_host("fd00:ec2::254")
+    assert !is_blocked_metadata_host("docusaurus.io")
+
+    let hard = site_css_print_hardening_css("#2e8555")
+    assert hard.contains("--ifm-font-base-color:")
+    assert hard.contains(".yt-lite")
+    assert hard.contains(".tablist-wrapper")
+    let def_css = default_print_css("#2e8555")
+    assert def_css.contains("a.card")
+    assert def_css.contains(".yt-lite")
 }

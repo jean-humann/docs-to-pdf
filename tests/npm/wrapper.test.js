@@ -199,11 +199,14 @@ test('programmatic API redacts httpAuthPassword on failure and renders real PDF 
     return;
   }
 
-  // Error path must never leak --httpAuthPassword, --httpAuthUser, or URL userinfo
+  // Error path must never leak --httpAuthPassword, --httpAuthUser, or URL userinfo (including comma-separated multi-URLs)
   await assert.rejects(
     () =>
       generatePDF({
-        initialDocURLs: 'https://URL_USER_999:URL_PASS_999@docs.example.com/intro',
+        initialDocURLs: [
+          'https://URL_USER_999:URL_PASS_999@docs.example.com/intro',
+          'https://URL_USER_222:URL_PASS_222@docs.example.com/guide',
+        ],
         paperFormat: 'NOT_A_FORMAT',
         httpAuthUser: 'SECRET_USER_999',
         httpAuthPassword: 'SUPER_SECRET_PASSWORD_123',
@@ -213,6 +216,8 @@ test('programmatic API redacts httpAuthPassword on failure and renders real PDF 
       assert.ok(!err.message.includes('SECRET_USER_999'));
       assert.ok(!err.message.includes('URL_USER_999'));
       assert.ok(!err.message.includes('URL_PASS_999'));
+      assert.ok(!err.message.includes('URL_USER_222'));
+      assert.ok(!err.message.includes('URL_PASS_222'));
       return true;
     },
   );

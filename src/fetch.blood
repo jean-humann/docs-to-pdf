@@ -327,10 +327,23 @@ priv fn path_within_root(canon_root: str, canon_candidate: str) -> bool {
     canon_candidate.starts_with(prefix)
 }
 
-/// Safely resolves a synthetic `http://docs.local/...` URL against a local `--docsDir` directory
-/// (optionally stripping a non-root `base_path` prefix such as `/my-repo/`), enforcing symlink
-/// containment and regular-file size bounds (<= 32 MB).
-pub fn read_local_doc_with_base(docs_dir: str, synthetic_url: str, base_path: str) -> FetchedAsset
+/// Canonicalizes a `--docsDir` root once so callers avoid repeating `realpath` per file.
+pub fn resolve_local_root(docs_dir: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(docs_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Safely resolves a synthetic `http://docs.local/...` URL against a pre-resolved `--docsDir`
+/// root and sanitized `clean_base_path`, enforcing symlink containment and <= 32 MB size bounds.
+pub fn read_local_doc_resolved(
+    docs_dir: str,
+    canon_root_opt: Option<str>,
+    synthetic_url: str,
+    clean_base_path: str,
+) -> FetchedAsset
     needs { std.sys.Fs }
     fails { DtpError }
 {
@@ -340,27 +353,17 @@ pub fn read_local_doc_with_base(docs_dir: str, synthetic_url: str, base_path: st
         .Err(err) => fail err
     }
 
-    let canon_root_opt: Option<str> = try {
-        .Some(std.sys.Fs.resolve(docs_dir)?)
-    } catch {
-        std.sys.IoError { .. } => .None
-    }
-
     let candidates: Vec<str> = []
     push_local_candidates(docs_dir, rel, mut candidates)
 
     // Support static builds mounted under a non-root --baseUrl (e.g., GitHub Pages `/my-repo/`):
     // if `/my-repo/docs/intro` isn't at `build/my-repo/...`, also try `build/docs/intro`.
-    if !base_path.is_empty() {
-        if sanitize_local_rel_path(base_path) is .Ok(clean_bp) {
-            if !clean_bp.is_empty() {
-                if rel == clean_bp {
-                    push_local_candidates(docs_dir, "", mut candidates)
-                } else if rel.starts_with("$clean_bp/") {
-                    let stripped = rel[(clean_bp.len() + 1)..rel.len()].clone()
-                    push_local_candidates(docs_dir, stripped, mut candidates)
-                }
-            }
+    if !clean_base_path.is_empty() {
+        if rel == clean_base_path {
+            push_local_candidates(docs_dir, "", mut candidates)
+        } else if rel.starts_with("$clean_base_path/") {
+            let stripped = rel[(clean_base_path.len() + 1)..rel.len()].clone()
+            push_local_candidates(docs_dir, stripped, mut candidates)
         }
     }
 
@@ -397,12 +400,23 @@ pub fn read_local_doc_with_base(docs_dir: str, synthetic_url: str, base_path: st
     }
 }
 
-/// Backward-compatible wrapper for `read_local_doc_with_base` with empty `base_path`.
-pub fn read_local_doc(docs_dir: str, synthetic_url: str) -> FetchedAsset
+/// Safely resolves a synthetic `http://docs.local/...` URL against a local `--docsDir` directory
+/// (optionally stripping a non-root `base_path` prefix such as `/my-repo/`), enforcing symlink
+/// containment and regular-file size bounds (<= 32 MB).
+pub fn read_local_doc_with_base(docs_dir: str, synthetic_url: str, base_path: str) -> FetchedAsset
     needs { std.sys.Fs }
     fails { DtpError }
 {
-    read_local_doc_with_base(docs_dir, synthetic_url, "")?
+    let canon_root_opt = resolve_local_root(docs_dir)
+    let clean_bp = if !base_path.is_empty() {
+        match sanitize_local_rel_path(base_path) {
+            .Ok(bp) => bp
+            .Err(_) => ""
+        }
+    } else {
+        ""
+    }
+    read_local_doc_resolved(docs_dir, canon_root_opt, synthetic_url, clean_bp)?
 }
 
 /// Converts raw image bytes (PNG, JPEG, or SVG) into either a `data:` URI or raw inline `<svg>`.

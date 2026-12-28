@@ -109,37 +109,6 @@ priv fn record_heading_alias(mut heading_map: Map<str, str>, alias: str, new_id:
     }
 }
 
-/// Decodes `%XX` sequences in a URL fragment (UTF-8 safe, leaves malformed escapes intact).
-priv fn percent_decode_fragment(s: str) -> str {
-    if !s.contains("%") {
-        return s.clone()
-    }
-    let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i = 0u64
-    while i < n {
-        if s.byte(i) == '%' && i + 2 < n {
-            if hex_nibble_doc(s.byte(i + 1)) is .Some(hi) {
-                if hex_nibble_doc(s.byte(i + 2)) is .Some(lo) {
-                    out.push_byte((hi << 4u8) | lo)
-                    i += 3
-                    continue
-                }
-            }
-        }
-        out.push_byte(s.byte(i))
-        i += 1
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn hex_nibble_doc(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(10u8 + (b - 'a')) }
-    if b >= 'A' && b <= 'F' { return .Some(10u8 + (b - 'A')) }
-    .None
-}
-
 priv fn lookup_heading_fragment(headings: Map<str, str>, frag: str) -> Option<str> {
     if frag.is_empty() {
         return .None
@@ -147,7 +116,7 @@ priv fn lookup_heading_fragment(headings: Map<str, str>, frag: str) -> Option<st
     if headings.lookup(frag) is .Some(target) {
         return .Some(target)
     }
-    let decoded = percent_decode_fragment(frag)
+    let decoded = if frag.contains("%") { percent_decode_path(frag) } else { frag.clone() }
     if decoded != frag {
         if headings.lookup(decoded) is .Some(target) {
             return .Some(target)
@@ -167,7 +136,6 @@ priv fn lookup_heading_fragment(headings: Map<str, str>, frag: str) -> Option<st
 }
 
 priv struct PageIndexMeta {
-    html: str
     url: str
     key: str
     slug: str
@@ -176,34 +144,35 @@ priv struct PageIndexMeta {
 
 /// Parses a single page's HTML ONCE into a `DomTree`, assigns deterministic page-namespaced
 /// heading IDs (`{page_slug}--{slug}-{idx}`), indexes heading + parent Sphinx `<section id>`
-/// anchors, and collects TOC entries (`h1..h4`).
+/// anchors (tracking section node IDs with zero per-node string clones), and collects TOC entries.
 priv fn parse_and_index_page(
+    page_html: str,
     meta: PageIndexMeta,
     mut heading_counter: u64,
     mut toc: Vec<TocEntry>,
     empty_ids: Map<u32, str>,
     empty_hrefs: Map<u32, str>,
 ) -> (IndexedPage, Map<str, str>) {
-    let tree = bloodpdf.parse_html(meta.html)
+    let tree = bloodpdf.parse_html(page_html)
     let body_id = bloodpdf.dom_find_body(tree)
     let heading_map = Map.new<str, str>()
     let id_overrides = Map.new<u32, str>()
 
-    // Track enclosing `<section id="...">` / `<div class="section" id="...">` (Sphinx / rST)
-    let stack: Vec<(u32, str)> = [(body_id, "")]
+    // Track enclosing `<section id="...">` / `<div class="section" id="...">` via node ID (zero per-node clones)
+    let stack: Vec<(u32, Option<u32>)> = [(body_id, .None)]
     while !stack.is_empty() {
-        let (id, section_id) = try { stack.pop()? } catch { NotFound => break }
+        let (id, section_node_opt) = try { stack.pop()? } catch { NotFound => break }
         let idx = id.to_u64()
         if idx >= tree.nodes.len() {
             continue
         }
-        let child_section_id = section_id.clone()
+        let child_section_opt = section_node_opt
         if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
             let tag = tree.nodes[idx].tag
             if eq_ascii_ci(tag, "section") {
                 if bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") is .Some(sid) {
                     if !sid.trim().is_empty() {
-                        child_section_id = sid.trim().clone()
+                        child_section_opt = .Some(id)
                     }
                 }
             } else if eq_ascii_ci(tag, "div") {
@@ -211,7 +180,7 @@ priv fn parse_and_index_page(
                     if !sid.trim().is_empty() {
                         if bloodpdf.DomNode.get_attr(tree.nodes[idx], "class") is .Some(cls) {
                             if contains_ascii_ci(cls, "section") {
-                                child_section_id = sid.trim().clone()
+                                child_section_opt = .Some(id)
                             }
                         }
                     }
@@ -222,6 +191,16 @@ priv fn parse_and_index_page(
                     let text = collapse_whitespace(sanitize_pdf_text(bloodpdf.dom_text_content(tree, id)))
                     if !text.is_empty() {
                         let orig_id = bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") ?? ""
+                        let section_id = if section_node_opt is .Some(sec_id) {
+                            let sidx = sec_id.to_u64()
+                            if sidx < tree.nodes.len() {
+                                (bloodpdf.DomNode.get_attr(tree.nodes[sidx], "id") ?? "").trim()
+                            } else {
+                                ""
+                            }
+                        } else {
+                            ""
+                        }
                         let base_slug = if !orig_id.is_empty() {
                             slugify(orig_id, 40)
                         } else if !section_id.is_empty() {
@@ -253,7 +232,7 @@ priv fn parse_and_index_page(
                                     0,
                                 )
                             }
-                            let rich_html = std.text.from_utf8_lossy(toc_inner_buf.view_of()).trim()
+                            let rich_html = std.bytes.Bytes.into_str_lossy(move toc_inner_buf).trim()
                             toc.push(TocEntry {
                                 level: lvl
                                 id: new_id
@@ -268,7 +247,7 @@ priv fn parse_and_index_page(
         let k = tree.nodes[idx].children.len()
         while k > 0 {
             k -= 1
-            stack.push((tree.nodes[idx].children[k], child_section_id.clone()))
+            stack.push((tree.nodes[idx].children[k], child_section_opt))
         }
     }
 
@@ -375,42 +354,6 @@ priv fn collect_href_overrides(
     (href_overrides, rewritten)
 }
 
-/// Rewrites `<a href>` links pointing to pages inside this PDF export into bare `#anchor`
-/// PDF jump links (#336), and optionally remaps remaining same-origin links to `base_url`.
-/// Kept as a public helper for unit tests and standalone callers.
-pub fn rewrite_internal_links_html(
-    page_html: str,
-    page_url: str,
-    base_url: str,
-    anchor_map: Map<str, PageAnchorEntry>,
-) -> (str, u64) {
-    let tree = bloodpdf.parse_html(page_html)
-    let body_id = bloodpdf.dom_find_body(tree)
-    let current_page_key = normalize_page_key(page_url, page_url) ?? canonicalize_path(url_pathname(page_url))
-    let (href_overrides, rewritten) = collect_href_overrides(
-        tree,
-        body_id,
-        page_url,
-        current_page_key,
-        base_url,
-        anchor_map,
-        true,
-    )
-    if href_overrides.is_empty() {
-        return (page_html.clone(), 0)
-    }
-
-    let empty_ids = Map.new<u32, str>()
-    let out = std.bytes.Bytes.with_capacity(page_html.len())
-    let body_idx = body_id.to_u64()
-    if body_idx < tree.nodes.len() {
-        for child_id in tree.nodes[body_idx].children {
-            reserialize_with_overrides(tree, child_id, empty_ids, href_overrides, mut out, 0)
-        }
-    }
-    (std.text.from_utf8_lossy(out.view_of()), rewritten)
-}
-
 priv fn strip_origin_prefix(url: str) -> str {
     let parsed = try {
         std.url.parse(url)?
@@ -428,24 +371,7 @@ priv fn strip_origin_prefix(url: str) -> str {
         out.push_byte('#')
         out.push_str(frag)
     }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn is_void_html_tag(tag: str) -> bool {
-    eq_ascii_ci(tag, "area")
-        || eq_ascii_ci(tag, "base")
-        || eq_ascii_ci(tag, "br")
-        || eq_ascii_ci(tag, "col")
-        || eq_ascii_ci(tag, "embed")
-        || eq_ascii_ci(tag, "hr")
-        || eq_ascii_ci(tag, "img")
-        || eq_ascii_ci(tag, "input")
-        || eq_ascii_ci(tag, "link")
-        || eq_ascii_ci(tag, "meta")
-        || eq_ascii_ci(tag, "param")
-        || eq_ascii_ci(tag, "source")
-        || eq_ascii_ci(tag, "track")
-        || eq_ascii_ci(tag, "wbr")
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn reserialize_with_overrides(
@@ -479,8 +405,16 @@ priv fn reserialize_with_overrides(
     }
 
     let tag = tree.nodes[idx].tag
-    let override_id = id_overrides.lookup(node_id)
-    let override_href = href_overrides.lookup(node_id)
+    let override_id: Option<str> = if !id_overrides.is_empty() && heading_level_from_tag(tag) > 0u8 {
+        id_overrides.lookup(node_id)
+    } else {
+        .None
+    }
+    let override_href: Option<str> = if !href_overrides.is_empty() && (tag == "a" || tag == "A") {
+        href_overrides.lookup(node_id)
+    } else {
+        .None
+    }
 
     out.push_byte('<')
     out.push_str(tag)
@@ -509,7 +443,7 @@ priv fn reserialize_with_overrides(
     }
     out.push_byte('>')
 
-    if !tree.nodes[idx].is_svg && is_void_html_tag(tag) {
+    if !tree.nodes[idx].is_svg && is_void_tag(tag) {
         return
     }
 
@@ -539,7 +473,7 @@ pub fn collapse_whitespace(raw: str) -> str {
             in_space = false
         }
     }
-    std.text.from_utf8_lossy(out.view_of()).trim()
+    std.bytes.Bytes.into_str_lossy(move out).trim()
 }
 
 priv fn extract_template_text(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes.Bytes, depth: u64) {
@@ -629,7 +563,7 @@ pub fn template_to_css_content(raw_template: str, doc_title: str) -> str {
         let body = bloodpdf.dom_find_body(tree)
         let tbuf = std.bytes.Bytes.new()
         extract_template_text(tree, body, mut tbuf, 0)
-        std.text.from_utf8_lossy(tbuf.view_of())
+        std.bytes.Bytes.into_str_lossy(move tbuf)
     } else {
         trimmed
     }
@@ -666,7 +600,7 @@ pub fn template_to_css_content(raw_template: str, doc_title: str) -> str {
         }
     }
     if !buf.is_empty() {
-        parts.push(css_quote(std.text.from_utf8_lossy(buf.view_of())))
+        parts.push(css_quote(std.bytes.Bytes.into_str_lossy(move buf)))
     }
     if parts.is_empty() {
         return "none"
@@ -692,7 +626,7 @@ priv fn css_quote(s: str) -> str {
         }
     }
     out.push_byte('"')
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn is_safe_css_color(candidate: str) -> bool {
@@ -765,7 +699,58 @@ priv fn push_escaped_style_slice(mut out: std.bytes.Bytes, css: str, start: u64,
 pub fn escape_style_rawtext(css: str) -> str {
     let out = std.bytes.Bytes.with_capacity(css.len())
     push_escaped_style_slice(mut out, css, 0, css.len())
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Advances past a CSS `/* ... */` comment starting at `pos` (where `s[pos..pos+2] == "/*"`).
+priv fn skip_css_comment(s: str, pos: u64, end: u64) -> u64 {
+    let p = pos + 2
+    while p + 1 < end && !(s.byte(p) == '*' && s.byte(p + 1) == '/') {
+        p += 1
+    }
+    if p + 1 < end { p + 2 } else { end }
+}
+
+/// Advances past a quoted CSS string starting at `pos` (where `s[pos]` is `"` or `'`).
+priv fn skip_css_string(s: str, pos: u64, end: u64) -> u64 {
+    let q = s.byte(pos)
+    let p = pos + 1
+    while p < end {
+        let c = s.byte(p)
+        if c == '\\' && p + 1 < end {
+            p += 2
+            continue
+        }
+        p += 1
+        if c == q {
+            break
+        }
+    }
+    p
+}
+
+/// Advances past a brace-balanced CSS block starting at the opening `{` at `open_brace`.
+priv fn skip_balanced_css_block(css: str, open_brace: u64, n: u64) -> u64 {
+    let p = open_brace + 1
+    let depth = 1u64
+    while p < n && depth > 0 {
+        let c = css.byte(p)
+        if c == '/' && p + 1 < n && css.byte(p + 1) == '*' {
+            p = skip_css_comment(css, p, n)
+            continue
+        }
+        if c == '"' || c == '\'' {
+            p = skip_css_string(css, p, n)
+            continue
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+        }
+        p += 1
+    }
+    p
 }
 
 /// Single-pass brace-aware extractor for the light-mode primary brand/accent color across
@@ -797,27 +782,11 @@ pub fn detect_accent_color(site_css: str) -> str {
     while i < n {
         let b = site_css.byte(i)
         if b == '/' && i + 1 < n && site_css.byte(i + 1) == '*' {
-            i += 2
-            while i + 1 < n && !(site_css.byte(i) == '*' && site_css.byte(i + 1) == '/') {
-                i += 1
-            }
-            i = if i + 1 < n { i + 2 } else { n }
+            i = skip_css_comment(site_css, i, n)
             continue
         }
         if b == '"' || b == '\'' {
-            let q = b
-            i += 1
-            while i < n {
-                let c = site_css.byte(i)
-                if c == '\\' && i + 1 < n {
-                    i += 2
-                    continue
-                }
-                i += 1
-                if c == q {
-                    break
-                }
-            }
+            i = skip_css_string(site_css, i, n)
             continue
         }
         if b == '{' {
@@ -846,21 +815,25 @@ pub fn detect_accent_color(site_css: str) -> str {
             header_start = i
             continue
         }
-        // Only inspect custom property declarations when outside dark-mode scopes
-        if dark_depth == 0 && b == '-' && i + 1 < n && site_css.byte(i + 1) == '-' {
-            let matched_idx = 99u64
+        // Only inspect custom property declarations at declaration start outside dark-mode scopes
+        let at_decl = i == 0 || {
+            let prev = site_css.byte(i - 1)
+            prev == '{' || prev == ';' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r'
+        }
+        if dark_depth == 0 && at_decl && b == '-' && i + 1 < n && site_css.byte(i + 1) == '-' {
+            let matched_opt: Option<u64> = .None
             let needle_len = 0u64
             for p in 0..needles.len() {
                 if matches_ascii_at(site_css, i, needles[p]) {
-                    matched_idx = p
+                    matched_opt = .Some(p)
                     needle_len = needles[p].len()
                     break
                 }
             }
-            if matched_idx < found.len() {
+            if matched_opt is .Some(matched_idx) {
                 let val_start = i + needle_len
                 let val_end = val_start
-                while val_end < n && site_css.byte(val_end) != ';' && site_css.byte(val_end) != '}' {
+                while val_end < n && site_css.byte(val_end) != ';' && site_css.byte(val_end) != '}' && site_css.byte(val_end) != '!' {
                     val_end += 1
                 }
                 let candidate = site_css[val_start..val_end].trim()
@@ -892,11 +865,7 @@ priv fn selector_contains_ascii_ci(hay: str, start: u64, end: u64, needle_lower:
     let p = start
     while p < end {
         if hay.byte(p) == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
-            p += 2
-            while p + 1 < end && !(hay.byte(p) == '*' && hay.byte(p + 1) == '/') {
-                p += 1
-            }
-            p = if p + 1 < end { p + 2 } else { end }
+            p = skip_css_comment(hay, p, end)
             continue
         }
         if p + nlen > end {
@@ -930,11 +899,7 @@ priv fn statement_is_at_import(hay: str, start: u64, end: u64) -> bool {
             continue
         }
         if b == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
-            p += 2
-            while p + 1 < end && !(hay.byte(p) == '*' && hay.byte(p + 1) == '/') {
-                p += 1
-            }
-            p = if p + 1 < end { p + 2 } else { end }
+            p = skip_css_comment(hay, p, end)
             continue
         }
         return p + 7 <= end && matches_ascii_at(hay, p, "@import")
@@ -942,38 +907,65 @@ priv fn statement_is_at_import(hay: str, start: u64, end: u64) -> bool {
     false
 }
 
+/// Checks if an at-rule header `hay[start..end]` is dead for static light-mode print
+/// (`@font-face`, `@keyframes`, `@-webkit-keyframes`, or `@media` targeting dark mode,
+/// reduced motion, or hover pointers).
+priv fn at_rule_header_is_dead_for_print(hay: str, start: u64, end: u64) -> bool {
+    let p = start
+    while p < end {
+        let b = hay.byte(p)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p += 1
+            continue
+        }
+        if b == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
+            p = skip_css_comment(hay, p, end)
+            continue
+        }
+        if b != '@' {
+            return false
+        }
+        if matches_ascii_at(hay, p, "@font-face")
+            || matches_ascii_at(hay, p, "@keyframes")
+            || matches_ascii_at(hay, p, "@-webkit-keyframes")
+        {
+            return true
+        }
+        if matches_ascii_at(hay, p, "@media") {
+            return (selector_contains_ascii_ci(hay, p, end, "prefers-color-scheme")
+                    && selector_contains_ascii_ci(hay, p, end, "dark"))
+                || selector_contains_ascii_ci(hay, p, end, "prefers-reduced-motion")
+                || selector_contains_ascii_ci(hay, p, end, "hover:")
+                || selector_contains_ascii_ci(hay, p, end, "hover :")
+        }
+        return false
+    }
+    false
+}
+
 /// Checks if a single CSS selector branch `hay[start..end]` contains any browser-UI / non-print
 /// pseudo-element (`::-webkit-*`, `::-moz-*`, `::-ms-*`, `::marker`, `::backdrop`, `::placeholder`,
-/// `::file-selector-button`, `::selection`, etc.) or single-colon vendor pseudo (`:-webkit-*`,
-/// `:-moz-*`, `:-ms-*`), while preserving standard content pseudo-elements (`::before`, `::after`,
-/// `::first-line`, `::first-letter`).
+/// etc.), interactive-only pseudo-class (`:hover`, `:focus`, `:focus-visible`, `:focus-within`,
+/// `:active`), or explicit dark-theme selector (`[data-theme='dark']` / `[data-theme="dark"]`).
 priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> bool {
     let p = start
     while p < end {
         let b = hay.byte(p)
         if b == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
-            p += 2
-            while p + 1 < end && !(hay.byte(p) == '*' && hay.byte(p + 1) == '/') {
-                p += 1
-            }
-            p = if p + 1 < end { p + 2 } else { end }
+            p = skip_css_comment(hay, p, end)
             continue
         }
         if b == '"' || b == '\'' {
-            let q = b
-            p += 1
-            while p < end {
-                let c = hay.byte(p)
-                if c == '\\' && p + 1 < end {
-                    p += 2
-                    continue
-                }
-                p += 1
-                if c == q {
-                    break
-                }
-            }
+            p = skip_css_string(hay, p, end)
             continue
+        }
+        if b == '[' {
+            if matches_ascii_at(hay, p, "[data-theme='dark']")
+                || matches_ascii_at(hay, p, "[data-theme=\"dark\"]")
+                || matches_ascii_at(hay, p, "[data-theme=dark]")
+            {
+                return true
+            }
         }
         if b == ':' {
             if p + 1 < end && hay.byte(p + 1) == ':' {
@@ -1009,6 +1001,30 @@ priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> 
             {
                 return true
             }
+            let id_start = p + 1
+            let id_end = id_start
+            while id_end < end {
+                let c = hay.byte(id_end)
+                let ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-' || c == '_'
+                if !ok {
+                    break
+                }
+                id_end += 1
+            }
+            if id_end > id_start {
+                let pname = hay[id_start..id_end]
+                if eq_ascii_ci(pname, "hover")
+                    || eq_ascii_ci(pname, "focus")
+                    || eq_ascii_ci(pname, "focus-visible")
+                    || eq_ascii_ci(pname, "focus-within")
+                    || eq_ascii_ci(pname, "active")
+                {
+                    return true
+                }
+            }
         }
         p += 1
     }
@@ -1016,9 +1032,8 @@ priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> 
 }
 
 /// Filters a comma-separated CSS selector list `css[start..end]`, dropping only the individual
-/// selector branches that contain non-print / browser-UI pseudo-elements while preserving valid
-/// sibling selectors (e.g. `*, :after, :before, ::backdrop` -> `*, :after, :before`).
-/// Returns `true` if at least one valid selector remains.
+/// selector branches that contain non-print / interactive / dark-theme selectors while preserving
+/// valid sibling selectors. Returns `true` if at least one valid selector remains.
 priv fn emit_filtered_selector_list(mut out: std.bytes.Bytes, css: str, start: u64, end: u64) -> bool {
     if !selector_branch_has_non_print_pseudo(css, start, end) {
         push_escaped_style_slice(mut out, css, start, end)
@@ -1035,27 +1050,11 @@ priv fn emit_filtered_selector_list(mut out: std.bytes.Bytes, css: str, start: u
         if !at_split {
             let b = css.byte(p)
             if b == '/' && p + 1 < end && css.byte(p + 1) == '*' {
-                p += 2
-                while p + 1 < end && !(css.byte(p) == '*' && css.byte(p + 1) == '/') {
-                    p += 1
-                }
-                p = if p + 1 < end { p + 2 } else { end }
+                p = skip_css_comment(css, p, end)
                 continue
             }
             if b == '"' || b == '\'' {
-                let q = b
-                p += 1
-                while p < end {
-                    let c = css.byte(p)
-                    if c == '\\' && p + 1 < end {
-                        p += 2
-                        continue
-                    }
-                    p += 1
-                    if c == q {
-                        break
-                    }
-                }
+                p = skip_css_string(css, p, end)
                 continue
             }
             if b == '(' {
@@ -1099,62 +1098,23 @@ priv fn emit_filtered_selector_list(mut out: std.bytes.Bytes, css: str, start: u
 }
 
 /// Streams a leaf CSS declaration block `css[start..end]` (`{ ... }`) into `out`,
-/// neutralizing `</style` rawtext breakouts and separating adjacent minified function tokens
-/// like `var(--weight)var(--size)` -> `var(--weight) var(--size)` outside strings/comments.
+/// flushing every slice via `push_escaped_style_slice` (immune to `\</style>` RAWTEXT breakouts),
+/// expanding lightningcss-minified `list-style:outside`, and separating adjacent minified `)var(`.
 priv fn push_sanitized_decl_block(mut out: std.bytes.Bytes, css: str, start: u64, end: u64) {
     let i = start
     let run_start = start
     while i < end {
         let b = css.byte(i)
         if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
-            i += 2
-            while i + 1 < end && !(css.byte(i) == '*' && css.byte(i + 1) == '/') {
-                if css.byte(i) == '<' && i + 7 <= end && matches_ascii_at(css, i, "</style") {
-                    if i > run_start {
-                        out.push_str(css[run_start..i])
-                    }
-                    out.push_str("<\\/style")
-                    i += 7
-                    run_start = i
-                    continue
-                }
-                i += 1
+            if i > run_start {
+                push_escaped_style_slice(mut out, css, run_start, i)
             }
-            i = if i + 1 < end { i + 2 } else { end }
+            i = skip_css_comment(css, i, end)
+            run_start = i
             continue
         }
         if b == '"' || b == '\'' {
-            let q = b
-            i += 1
-            while i < end {
-                let c = css.byte(i)
-                if c == '\\' && i + 1 < end {
-                    i += 2
-                    continue
-                }
-                if c == '<' && i + 7 <= end && matches_ascii_at(css, i, "</style") {
-                    if i > run_start {
-                        out.push_str(css[run_start..i])
-                    }
-                    out.push_str("<\\/style")
-                    i += 7
-                    run_start = i
-                    continue
-                }
-                i += 1
-                if c == q {
-                    break
-                }
-            }
-            continue
-        }
-        if b == '<' && i + 7 <= end && matches_ascii_at(css, i, "</style") {
-            if i > run_start {
-                out.push_str(css[run_start..i])
-            }
-            out.push_str("<\\/style")
-            i += 7
-            run_start = i
+            i = skip_css_string(css, i, end)
             continue
         }
         // Expand lightningcss-minified `list-style:outside` -> `list-style:disc outside`
@@ -1176,7 +1136,7 @@ priv fn push_sanitized_decl_block(mut out: std.bytes.Bytes, css: str, start: u64
                 }
                 if k >= end || css.byte(k) == ';' || css.byte(k) == '}' || css.byte(k) == '!' {
                     if i > run_start {
-                        out.push_str(css[run_start..i])
+                        push_escaped_style_slice(mut out, css, run_start, i)
                     }
                     out.push_str("list-style:disc outside")
                     i = after
@@ -1194,7 +1154,7 @@ priv fn push_sanitized_decl_block(mut out: std.bytes.Bytes, css: str, start: u64
                 || (nx >= '0' && nx <= '9')
                 || nx == '#'
             if needs_space {
-                out.push_str(css[run_start..(i + 1)])
+                push_escaped_style_slice(mut out, css, run_start, i + 1)
                 out.push_byte(' ')
                 i += 1
                 run_start = i
@@ -1204,7 +1164,7 @@ priv fn push_sanitized_decl_block(mut out: std.bytes.Bytes, css: str, start: u64
         i += 1
     }
     if run_start < end {
-        out.push_str(css[run_start..end])
+        push_escaped_style_slice(mut out, css, run_start, end)
     }
 }
 
@@ -1216,27 +1176,11 @@ priv fn decl_block_has_mask_image(css: str, start: u64, end: u64) -> bool {
     while i < end {
         let b = css.byte(i)
         if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
-            i += 2
-            while i + 1 < end && !(css.byte(i) == '*' && css.byte(i + 1) == '/') {
-                i += 1
-            }
-            i = if i + 1 < end { i + 2 } else { end }
+            i = skip_css_comment(css, i, end)
             continue
         }
         if b == '"' || b == '\'' {
-            let q = b
-            i += 1
-            while i < end {
-                let c = css.byte(i)
-                if c == '\\' && i + 1 < end {
-                    i += 2
-                    continue
-                }
-                i += 1
-                if c == q {
-                    break
-                }
-            }
+            i = skip_css_string(css, i, end)
             continue
         }
         let at_prop_start = i == start || {
@@ -1263,27 +1207,11 @@ priv fn selector_targets_pseudo_content(css: str, start: u64, end: u64) -> bool 
     while i < end {
         let b = css.byte(i)
         if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
-            i += 2
-            while i + 1 < end && !(css.byte(i) == '*' && css.byte(i + 1) == '/') {
-                i += 1
-            }
-            i = if i + 1 < end { i + 2 } else { end }
+            i = skip_css_comment(css, i, end)
             continue
         }
         if b == '"' || b == '\'' {
-            let q = b
-            i += 1
-            while i < end {
-                let c = css.byte(i)
-                if c == '\\' && i + 1 < end {
-                    i += 2
-                    continue
-                }
-                i += 1
-                if c == q {
-                    break
-                }
-            }
+            i = skip_css_string(css, i, end)
             continue
         }
         if b == ':' {
@@ -1297,10 +1225,10 @@ priv fn selector_targets_pseudo_content(css: str, start: u64, end: u64) -> bool 
     false
 }
 
-/// Single-pass streaming site-CSS sanitizer: strips non-print/browser-UI pseudo-element selectors
-/// (`::-webkit-*`, `::-moz-*`, `::-ms-*`, `::marker`, `::backdrop`, `::placeholder`, etc.),
-/// unrenderable CSS `mask-image` icon pseudo-elements, and external `@import ...;` rules;
-/// separates minified `)var(` tokens in declarations; and neutralizes `</style` directly into `out`.
+/// Single-pass streaming site-CSS sanitizer: strips dead print at-rules (`@font-face`,
+/// `@keyframes`, dark/hover/reduced-motion `@media`), non-print/interactive/dark selectors,
+/// unrenderable CSS `mask-image` icon pseudo-elements, comments, and external `@import ...;`;
+/// expands minified `list-style:outside` and `)var(` tokens; and neutralizes `</style` into `out`.
 pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
     let n = css.len()
     let i = 0u64
@@ -1309,66 +1237,50 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
     while i < n {
         let b = css.byte(i)
         if b == '/' && i + 1 < n && css.byte(i + 1) == '*' {
-            i += 2
-            while i + 1 < n && !(css.byte(i) == '*' && css.byte(i + 1) == '/') {
-                i += 1
+            if i == seg_start {
+                i = skip_css_comment(css, i, n)
+                seg_start = i
+            } else {
+                i = skip_css_comment(css, i, n)
             }
-            i = if i + 1 < n { i + 2 } else { n }
             continue
         }
         if b == '"' || b == '\'' {
-            let q = b
-            i += 1
-            while i < n {
-                let c = css.byte(i)
-                if c == '\\' && i + 1 < n {
-                    i += 2
-                    continue
-                }
-                i += 1
-                if c == q {
-                    break
-                }
-            }
+            i = skip_css_string(css, i, n)
             continue
         }
         if b == '{' {
+            if at_rule_header_is_dead_for_print(css, seg_start, i) {
+                i = skip_balanced_css_block(css, i, n)
+                seg_start = i
+                continue
+            }
             let j = i + 1
             let has_nested = false
-            let in_quote = 0u8
             while j < n {
                 let c = css.byte(j)
-                if in_quote != 0u8 {
-                    if c == '\\' && j + 1 < n {
-                        j += 2
-                        continue
-                    }
-                    if c == in_quote {
-                        in_quote = 0u8
-                    }
-                } else if c == '/' && j + 1 < n && css.byte(j + 1) == '*' {
-                    j += 2
-                    while j + 1 < n && !(css.byte(j) == '*' && css.byte(j + 1) == '/') {
-                        j += 1
-                    }
-                    j = if j + 1 < n { j + 2 } else { n }
+                if c == '/' && j + 1 < n && css.byte(j + 1) == '*' {
+                    j = skip_css_comment(css, j, n)
                     continue
-                } else {
-                    if c == '"' || c == '\'' {
-                        in_quote = c
-                    } else if c == '{' {
-                        has_nested = true
-                        break
-                    } else if c == '}' {
-                        break
-                    }
+                }
+                if c == '"' || c == '\'' {
+                    j = skip_css_string(css, j, n)
+                    continue
+                }
+                if c == '{' {
+                    has_nested = true
+                    break
+                }
+                if c == '}' {
+                    break
                 }
                 j += 1
             }
 
             if !has_nested && j < n && css.byte(j) == '}' {
-                let is_masked_pseudo = decl_block_has_mask_image(css, i, j + 1)
-                    && selector_targets_pseudo_content(css, seg_start, i)
+                // Check short selector first (eliminates ~98% of declaration-block mask scans)
+                let is_masked_pseudo = selector_targets_pseudo_content(css, seg_start, i)
+                    && decl_block_has_mask_image(css, i, j + 1)
                 if !is_masked_pseudo && emit_filtered_selector_list(mut out, css, seg_start, i) {
                     push_sanitized_decl_block(mut out, css, i, j + 1)
                 }
@@ -1432,8 +1344,8 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
         let page_top_id = "page-${page_slug}-${i}"
 
         let (indexed, heading_map) = parse_and_index_page(
+            page.content_html,
             PageIndexMeta {
-                html: page.content_html.clone()
                 url: page.url.clone()
                 key: page_key.clone()
                 slug: page_slug.clone()
@@ -1540,7 +1452,7 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
     html_buf.push_str("</main>\n</body>\n</html>\n")
 
     AssembledDocument {
-        html: std.text.from_utf8_lossy(html_buf.view_of())
+        html: std.bytes.Bytes.into_str_lossy(move html_buf)
         title: doc_title
         toc_entries: move toc
         internal_links_rewritten: total_rewritten
@@ -1568,7 +1480,7 @@ priv fn build_cover_html(title: str, subtitle: str, cover_image_html: str) -> st
         out.push_str("\n")
     }
     out.push_str("</div>\n")
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn build_toc_html(toc_title: str, entries: [TocEntry]) -> str {
@@ -1592,7 +1504,7 @@ priv fn build_toc_html(toc_title: str, entries: [TocEntry]) -> str {
         out.push_str("</a></li>\n")
     }
     out.push_str("  </ul>\n</nav>\n")
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn build_page_css(cfg: Config, doc_title: str) -> str {
@@ -1635,7 +1547,7 @@ priv fn build_page_css(cfg: Config, doc_title: str) -> str {
         out.push_str("  @bottom-center { content: none; }\n")
         out.push_str("}\n")
     }
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Print-hardening compatibility CSS appended after remote/local `--includeSiteCss`
@@ -1647,6 +1559,7 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     :root {
       --ifm-font-family-base: "DocsSans", Helvetica, Arial, sans-serif;
       --ifm-font-family-monospace: "DocsMono", Courier, monospace;
+      --ifm-font-base-color: #1c1e21;
       --vp-font-family-base: "DocsSans", Helvetica, Arial, sans-serif;
       --vp-font-family-mono: "DocsMono", Courier, monospace;
       --md-text-font: "DocsSans", Helvetica, Arial, sans-serif;
@@ -1668,6 +1581,10 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     .sr-only,
     .visually-hidden,
     .screen-reader-text,
+    .lty-visually-hidden,
+    .yt-lite,
+    .theme-doc-toc-mobile,
+    [class*="tocCollapsible"],
     button.copy,
     .md-clipboard,
     .expressive-code .copy {
@@ -1925,6 +1842,7 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       padding-right: 11pt !important;
     }
     ul.tabs,
+    .tablist-wrapper,
     [role="tablist"] {
       display: block !important;
       list-style: none !important;
@@ -2046,6 +1964,10 @@ pub fn default_print_css(accent: str) -> str {
     .sr-only,
     .visually-hidden,
     .screen-reader-text,
+    .lty-visually-hidden,
+    .yt-lite,
+    .theme-doc-toc-mobile,
+    [class*="tocCollapsible"],
     button.copy,
     .md-clipboard,
     .expressive-code .copy {
@@ -2544,6 +2466,7 @@ pub fn default_print_css(accent: str) -> str {
       margin-bottom: 8pt;
     }
     ul.tabs,
+    .tablist-wrapper,
     [role="tablist"] {
       display: flex;
       list-style: none;
@@ -2553,6 +2476,29 @@ pub fn default_print_css(accent: str) -> str {
       border-bottom: 1pt solid #dadde1;
       page-break-after: avoid;
       break-after: avoid;
+    }
+    a.card,
+    .card,
+    [class*="cardContainer"] {
+      display: block;
+      border: 0.75pt solid #dadde1;
+      border-radius: 6pt;
+      padding: 10pt 14pt;
+      margin: 10pt 0;
+      color: #1c1e21;
+      text-decoration: none;
+      background-color: #ffffff;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="cardTitle"] {
+      margin: 0 0 4pt 0;
+      font-size: 13pt;
+    }
+    [class*="cardDescription"] {
+      margin: 0;
+      font-size: 9.5pt;
+      color: #4b5563;
     }
     .tabbed-set .tabbed-content {
       display: block;
@@ -2677,8 +2623,8 @@ pub fn default_print_css(accent: str) -> str {
       margin-right: 2pt;
     }
     h1 svg.dtp-emoji {
-      width: 21pt;
-      height: 21pt;
+      width: 20pt;
+      height: 20pt;
       vertical-align: -3pt;
       margin-right: 4pt;
     }
