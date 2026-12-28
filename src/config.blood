@@ -24,35 +24,50 @@ pub fn DtpError.describe(err: DtpError) -> str {
 /// Supported paper formats (dimensions in PDF points; 1 in = 72 pt, 1 mm = 2.834645669 pt).
 @derive(Copy, Eq, Show)
 pub enum PaperFormat {
+    A0
+    A1
+    A2
     A3
     A4
     A5
+    A6
     Letter
     Legal
     Tabloid
+    Ledger
 }
 
 pub fn PaperFormat.dimensions_pt(fmt: PaperFormat) -> (f64, f64) {
     match fmt {
+        .A0 => (2383.94, 3370.39)
+        .A1 => (1683.78, 2383.94)
+        .A2 => (1190.55, 1683.78)
         .A3 => (841.89, 1190.55)
         .A4 => (bloodpdf.PAGE_A4_WIDTH, bloodpdf.PAGE_A4_HEIGHT)
         .A5 => (419.53, 595.28)
+        .A6 => (297.64, 419.53)
         .Letter => (bloodpdf.PAGE_LETTER_WIDTH, bloodpdf.PAGE_LETTER_HEIGHT)
         .Legal => (bloodpdf.PAGE_LEGAL_WIDTH, bloodpdf.PAGE_LEGAL_HEIGHT)
         .Tabloid => (792.0, 1224.0)
+        .Ledger => (1224.0, 792.0)
     }
 }
 
 pub fn PaperFormat.parse(raw: str) -> Result<PaperFormat, str> {
     let lower = std.text.ascii_lower_str(raw.trim())
     match lower {
+        "a0" => .Ok(.A0)
+        "a1" => .Ok(.A1)
+        "a2" => .Ok(.A2)
         "a3" => .Ok(.A3)
         "a4" => .Ok(.A4)
         "a5" => .Ok(.A5)
+        "a6" => .Ok(.A6)
         "letter" => .Ok(.Letter)
         "legal" => .Ok(.Legal)
         "tabloid" => .Ok(.Tabloid)
-        _ => .Err("unsupported paper format '$raw' (expected A3, A4, A5, Letter, Legal, Tabloid)")
+        "ledger" => .Ok(.Ledger)
+        _ => .Err("unsupported paper format '$raw' (expected A0-A6, Letter, Legal, Tabloid, Ledger)")
     }
 }
 
@@ -106,7 +121,7 @@ pub fn parse_length_pt(raw: str) -> Result<f64, str> {
     .Ok(v * 0.75)
 }
 
-/// Parses `--pdfMargin` ("top,right,bottom,left" or 1/2-value shorthand).
+/// Parses `--pdfMargin` ("top,right,bottom,left" or 1/2/3-value CSS shorthand).
 pub fn Margins.parse(raw: str) -> Result<Margins, str> {
     let parts = raw.split(",")
     if parts.len() == 1 {
@@ -118,6 +133,12 @@ pub fn Margins.parse(raw: str) -> Result<Margins, str> {
         let h = parse_length_pt(parts[1])?
         return .Ok(Margins { top: v, right: h, bottom: v, left: h })
     }
+    if parts.len() == 3 {
+        let top = parse_length_pt(parts[0])?
+        let horiz = parse_length_pt(parts[1])?
+        let bottom = parse_length_pt(parts[2])?
+        return .Ok(Margins { top, right: horiz, bottom, left: horiz })
+    }
     if parts.len() == 4 {
         let top = parse_length_pt(parts[0])?
         let right = parse_length_pt(parts[1])?
@@ -125,7 +146,7 @@ pub fn Margins.parse(raw: str) -> Result<Margins, str> {
         let left = parse_length_pt(parts[3])?
         return .Ok(Margins { top, right, bottom, left })
     }
-    .Err("invalid --pdfMargin '$raw' (expected 1, 2, or 4 comma-separated values)")
+    .Err("invalid --pdfMargin '$raw' (expected 1, 2, 3, or 4 comma-separated values)")
 }
 
 pub struct FontSpec {
@@ -164,6 +185,7 @@ pub struct Config {
     pub exclude_paths: Vec<str>
     pub restrict_paths: bool
     pub open_detail: bool
+    pub extract_iframes: bool
     pub no_internal_links: bool
     pub include_site_css: bool
     pub http_auth_user: str
@@ -207,6 +229,7 @@ pub fn Config.default() -> Config {
         exclude_paths: []
         restrict_paths: false
         open_detail: true
+        extract_iframes: false
         no_internal_links: false
         include_site_css: false
         http_auth_user: ""

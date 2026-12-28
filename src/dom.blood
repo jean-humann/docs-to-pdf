@@ -26,7 +26,6 @@ priv fn is_dropped_tag(tag_lower: str) -> bool {
     tag_lower == "script"
         || tag_lower == "noscript"
         || tag_lower == "template"
-        || tag_lower == "iframe"
         || tag_lower == "style"
 }
 
@@ -654,6 +653,64 @@ pub fn collect_image_urls(
     urls
 }
 
+/// Collects all unique same-origin fetchable `<iframe src>` URLs within `root_id`,
+/// skipping excluded subtrees and `srcdoc` iframes.
+pub fn collect_iframe_urls(
+    tree: bloodpdf.DomTree,
+    root_id: u32,
+    exclude_selectors: [str],
+    page_url: str,
+) -> Vec<str> {
+    let urls: Vec<str> = []
+    let seen = Set.new<str>()
+    let stack: Vec<u32> = [root_id]
+    while !stack.is_empty() {
+        let id = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
+            let tag_lower = std.text.ascii_lower_str(tree.nodes[idx].tag)
+            if is_dropped_tag(tag_lower) {
+                continue
+            }
+            if id != root_id && matches_any_selector(tree, id, exclude_selectors) {
+                continue
+            }
+            if tag_lower == "iframe" {
+                // Skip if srcdoc is present (already inline)
+                let has_srcdoc = if bloodpdf.DomNode.get_attr(tree.nodes[idx], "srcdoc") is .Some(sd) {
+                    !sd.trim().is_empty()
+                } else {
+                    false
+                }
+                if !has_srcdoc {
+                    if bloodpdf.DomNode.get_attr(tree.nodes[idx], "src") is .Some(src) {
+                        if resolve_url(page_url, src) is .Some(resolved) {
+                            let clean = strip_fragment(resolved)
+                            if is_fetchable_url(clean)
+                                && is_same_origin(page_url, clean)
+                                && !seen.contains(clean)
+                            {
+                                seen.insert(clean.clone())
+                                urls.push(clean)
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        let k = tree.nodes[idx].children.len()
+        while k > 0 {
+            k -= 1
+            stack.push(tree.nodes[idx].children[k])
+        }
+    }
+    urls
+}
+
 /// Checks if an image URL uses a standard dark-mode-only fragment (`#gh-dark-mode-only`, `#only-dark`, `#dark-mode-only`).
 priv fn is_dark_only_img_src(raw_src: str) -> bool {
     let lower = std.text.ascii_lower_str(raw_src)
@@ -767,17 +824,24 @@ priv fn handle_data_uri_img(node: bloodpdf.DomNode, raw_src: str) -> Option<str>
     .None
 }
 
+pub struct SerializeOptions {
+    pub open_details: bool
+    pub extract_iframes: bool
+    pub page_url: str
+    pub link_base_url: str
+}
+
 /// Serializes a DOM subtree into clean HTML5, applying exclude selectors,
 /// opening `<details>`, resolving relative links, inlining `<svg>` styles,
-/// numbering Prism code lines, and substituting inlined images/SVGs.
+/// numbering CSS-counter code lines, inlining same-origin iframes when enabled,
+/// and substituting inlined images/SVGs.
 pub fn serialize_subtree(
     tree: bloodpdf.DomTree,
     root_id: u32,
     exclude_selectors: [str],
-    open_details: bool,
-    page_url: str,
-    link_base_url: str,
+    opts: SerializeOptions,
     inlined_assets: Map<str, str>,
+    inlined_iframes: Map<str, str>,
 ) -> str {
     let out = std.bytes.Bytes.new()
     let line_counter = 0i64
@@ -786,10 +850,9 @@ pub fn serialize_subtree(
         root_id,
         root_id,
         exclude_selectors,
-        open_details,
-        page_url,
-        link_base_url,
+        opts,
         inlined_assets,
+        inlined_iframes,
         false,
         mut line_counter,
         mut out,
@@ -851,10 +914,9 @@ priv fn serialize_node_rec(
     node_id: u32,
     root_id: u32,
     exclude_selectors: [str],
-    open_details: bool,
-    page_url: str,
-    link_base_url: str,
+    opts: SerializeOptions,
     inlined_assets: Map<str, str>,
+    inlined_iframes: Map<str, str>,
     in_raw_text: bool,
     mut line_counter: i64,
     mut out: std.bytes.Bytes,
@@ -882,8 +944,8 @@ priv fn serialize_node_rec(
     if kind == bloodpdf.NodeKind.Document {
         for child_id in tree.nodes[idx].children {
             serialize_node_rec(
-                tree, child_id, root_id, exclude_selectors, open_details,
-                page_url, link_base_url, inlined_assets, in_raw_text, mut line_counter, mut out, depth + 1,
+                tree, child_id, root_id, exclude_selectors, opts,
+                inlined_assets, inlined_iframes, in_raw_text, mut line_counter, mut out, depth + 1,
             )
         }
         return
@@ -898,6 +960,50 @@ priv fn serialize_node_rec(
         return
     }
     if node_id != root_id && matches_any_selector(tree, node_id, exclude_selectors) {
+        return
+    }
+
+    // Handle <iframe>: drop by default, or inline srcdoc / fetched same-origin HTML when --extractIframes is set
+    if tag_lower == "iframe" {
+        if !opts.extract_iframes {
+            return
+        }
+        let iframe_html_opt: Option<(str, str)> = .None
+        if bloodpdf.DomNode.get_attr(tree.nodes[idx], "srcdoc") is .Some(sd) {
+            if !sd.trim().is_empty() {
+                iframe_html_opt = .Some((sd.clone(), opts.page_url.clone()))
+            }
+        }
+        if iframe_html_opt.is_none() {
+            if bloodpdf.DomNode.get_attr(tree.nodes[idx], "src") is .Some(src) {
+                if resolve_url(opts.page_url, src) is .Some(resolved) {
+                    let clean = strip_fragment(resolved)
+                    if inlined_iframes.lookup(clean) is .Some(body_html) {
+                        iframe_html_opt = .Some((body_html, clean))
+                    }
+                }
+            }
+        }
+        if iframe_html_opt is .Some(pair) {
+            let (raw_iframe_html, iframe_base_url) = pair
+            let iframe_tree = bloodpdf.parse_html(raw_iframe_html)
+            let iframe_body = bloodpdf.dom_find_body(iframe_tree)
+            let inner_opts = SerializeOptions {
+                open_details: opts.open_details
+                extract_iframes: false
+                page_url: iframe_base_url
+                link_base_url: opts.link_base_url.clone()
+            }
+            let empty_iframes = Map.new<str, str>()
+            out.push_str("<div class=\"dtp-iframe-content\">")
+            for cid in iframe_tree.nodes[iframe_body.to_u64()].children {
+                serialize_node_rec(
+                    iframe_tree, cid, iframe_body, exclude_selectors, inner_opts,
+                    inlined_assets, empty_iframes, false, mut line_counter, mut out, depth + 1,
+                )
+            }
+            out.push_str("</div>")
+        }
         return
     }
 
@@ -921,7 +1027,7 @@ priv fn serialize_node_rec(
                     out.push_str(rendered)
                     return
                 }
-            } else if resolve_url(page_url, raw_src) is .Some(resolved) {
+            } else if resolve_url(opts.page_url, raw_src) is .Some(resolved) {
                 if inlined_assets.lookup(resolved) is .Some(payload) {
                     if payload.trim().starts_with("<svg") {
                         out.push_str("<div class=\"dtp-inline-svg\">")
@@ -979,7 +1085,7 @@ priv fn serialize_node_rec(
         if tag_lower == "a" && aname == "href" {
             let trimmed = val.trim()
             if !trimmed.is_empty() && !trimmed.starts_with("#") && !trimmed.starts_with("mailto:") && !trimmed.starts_with("tel:") && !trimmed.starts_with("javascript:") {
-                let effective_base = if !link_base_url.is_empty() { link_base_url } else { page_url }
+                let effective_base = if !opts.link_base_url.is_empty() { opts.link_base_url } else { opts.page_url }
                 if resolve_url(effective_base, trimmed) is .Some(resolved) {
                     val = resolved
                 }
@@ -991,7 +1097,7 @@ priv fn serialize_node_rec(
         out.push_str(escape_html_attr(val))
         out.push_byte('"')
     }
-    if open_details && tag_lower == "details" && !has_open_attr {
+    if opts.open_details && tag_lower == "details" && !has_open_attr {
         out.push_str(" open=\"open\"")
     }
     out.push_byte('>')
@@ -1008,8 +1114,8 @@ priv fn serialize_node_rec(
     let child_raw = in_raw_text || tag_lower == "pre" || tag_lower == "code"
     for child_id in tree.nodes[idx].children {
         serialize_node_rec(
-            tree, child_id, root_id, exclude_selectors, open_details,
-            page_url, link_base_url, inlined_assets, child_raw, mut line_counter, mut out, depth + 1,
+            tree, child_id, root_id, exclude_selectors, opts,
+            inlined_assets, inlined_iframes, child_raw, mut line_counter, mut out, depth + 1,
         )
     }
 

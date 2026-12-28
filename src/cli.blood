@@ -218,7 +218,7 @@ pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
             // Accepted for CLI backward compatibility (unused without Chromium).
             let _ = take_flag_value(args, mut i, flag, inline_val)?
         } else if flag == "--extractIframes" {
-            // Accepted for CLI backward compatibility (unused without Chromium).
+            cfg.extract_iframes = true
         } else {
             return .Err("unknown option '$arg' (run with --help for usage)")
         }
@@ -271,9 +271,9 @@ CRAWL OPTIONS:
 
 DOCUMENT & PDF OPTIONS:
   -o, --outputPDFFilename <file> Output PDF path (default: docs-to-pdf.pdf)
-  --paperFormat <fmt>            A3, A4, A5, Letter, Legal, Tabloid (default: A4)
+  --paperFormat <fmt>            A0-A6, Letter, Legal, Tabloid, Ledger (default: A4)
   --landscape                    Landscape orientation
-  --pdfMargin <t,r,b,l>          Margins (px default, or mm/cm/in/pt)
+  --pdfMargin <t,r,b,l>          Margins (1/2/3/4 values; px default, or mm/cm/in/pt)
   --coverTitle <title>           Cover page title
   --coverSub <subtitle>          Cover page subtitle
   --coverImage <src>             Cover image URL or local path (PNG, JPEG, or crisp inline SVG)
@@ -287,6 +287,7 @@ DOCUMENT & PDF OPTIONS:
   --includeSiteCss               Also inline remote site <link rel="stylesheet"> CSS
   --font <family=path.ttf>       Register custom TrueType font (repeatable)
   --openDetail / --noOpenDetail  Expand <details> elements (default: open)
+  --extractIframes               Inline same-origin <iframe src> and srcdoc content
   --noInternalLinks              Keep cross-page links as external URLs
 
 DIAGNOSTICS:

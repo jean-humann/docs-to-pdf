@@ -2,7 +2,8 @@ namespace docs_to_pdf
 
 // ============================================================================
 // Documentation Site Crawler & Concurrent Asset Hydrator
-// Supports both live HTTP(S) crawling and zero-server --docsDir filesystem crawling.
+// Supports live HTTP(S) crawling (with parallel seed prefetch + single-wave
+// asset hydration) and zero-server --docsDir filesystem crawling.
 // ============================================================================
 
 pub struct CrawledPage {
@@ -50,12 +51,16 @@ pub fn is_page_kept(
 priv struct RawCrawledEntry {
     url: str
     title: str
-    html: str
+    tree: bloodpdf.DomTree
+    content_root: u32
 }
 
-/// Crawls documentation pages starting from `cfg.initial_doc_urls` over HTTP/HTTPS,
-/// following `cfg.pagination_selector` with cycle detection, then hydrates all images
-/// (and optional site CSS + cover image) concurrently.
+/// Crawls documentation pages starting from `cfg.initial_doc_urls` over HTTP/HTTPS:
+/// - Prefetches all unique seed URLs concurrently in a single wave.
+/// - Follows `cfg.pagination_selector` with cycle detection.
+/// - Keeps parsed `DomTree`s in memory (zero redundant HTML reparsing).
+/// - Hydrates all images, optional site CSS, optional same-origin iframes, and
+///   optional remote cover image concurrently in one unified parallel batch.
 pub fn crawl_http(cfg: Config) -> CrawlResult
     needs { http.Client, std.sys.Fs, std.sys.Stdio }
     fails { DtpError }
@@ -67,8 +72,28 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     let seen_images = Set.new<str>()
     let all_css_urls: Vec<str> = []
     let seen_css = Set.new<str>()
+    let all_iframe_urls: Vec<str> = []
+    let seen_iframes = Set.new<str>()
     let warnings: Vec<str> = []
     let pages_visited = 0u64
+
+    // Wave 1: Prefetch all unique seed URLs concurrently (up to max_pages)
+    let unique_seeds: Vec<str> = []
+    let seen_seeds = Set.new<str>()
+    for seed in cfg.initial_doc_urls {
+        let clean = strip_fragment(seed)
+        if !seen_seeds.contains(clean) && unique_seeds.len() < cfg.max_pages {
+            seen_seeds.insert(clean.clone())
+            unique_seeds.push(clean)
+        }
+    }
+    let prefetched_seeds = Map.new<str, Result<FetchedAsset, DtpError>>()
+    if unique_seeds.len() > 1 {
+        let batch_res = fetch_http_batch_results(unique_seeds.view_of(), cfg.timeout_ms, auth_header, 16)
+        for i in 0..batch_res.len() {
+            prefetched_seeds.insert(unique_seeds[i].clone(), batch_res[i].clone())
+        }
+    }
 
     for seed in cfg.initial_doc_urls {
         let seed_path = url_pathname(seed)
@@ -92,7 +117,14 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                 std.sys.Stdio.eprintln("  crawl [$pages_visited]: $url")
             }
 
-            let fetched = fetch_http(url, cfg.timeout_ms, auth_header)?
+            let fetched = if prefetched_seeds.lookup(url) is .Some(pre_res) {
+                match pre_res {
+                    .Ok(asset) => asset
+                    .Err(err) => fail err
+                }
+            } else {
+                fetch_http(url, cfg.timeout_ms, auth_header)?
+            }
             let effective_url = strip_fragment(fetched.url)
             visited.insert(effective_url.clone())
             let html_text = std.text.from_utf8_lossy(fetched.body.view_of())
@@ -124,10 +156,21 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                     }
                 }
 
+                if cfg.extract_iframes {
+                    let iframes = collect_iframe_urls(tree, content_root, cfg.exclude_selectors.view_of(), effective_url)
+                    for iu in iframes {
+                        if !seen_iframes.contains(iu) {
+                            seen_iframes.insert(iu.clone())
+                            all_iframe_urls.push(iu.clone())
+                        }
+                    }
+                }
+
                 raw_entries.push(RawCrawledEntry {
                     url: effective_url
                     title
-                    html: html_text
+                    tree: move tree
+                    content_root
                 })
             }
 
@@ -135,50 +178,101 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
         }
     }
 
-    // Batch-fetch all discovered images concurrently
+    // Wave 2: Unified concurrent batch fetch for images, site CSS, same-origin iframes & remote cover image
+    let batch_urls: Vec<str> = []
+    let img_start = 0u64
+    for u in all_image_urls {
+        batch_urls.push(u.clone())
+    }
+    let img_end = batch_urls.len()
+
+    let css_start = batch_urls.len()
+    for u in all_css_urls {
+        batch_urls.push(u.clone())
+    }
+    let css_end = batch_urls.len()
+
+    let iframe_start = batch_urls.len()
+    for u in all_iframe_urls {
+        batch_urls.push(u.clone())
+    }
+    let iframe_end = batch_urls.len()
+
+    let cover_idx: Option<u64> = if !cfg.cover_image.is_empty()
+        && !cfg.cover_image.starts_with("data:")
+        && is_http_url(cfg.cover_image)
+    {
+        let idx = batch_urls.len()
+        batch_urls.push(cfg.cover_image.clone())
+        .Some(idx)
+    } else {
+        .None
+    }
+
+    let fetched_batch = if !batch_urls.is_empty() {
+        fetch_http_batch(batch_urls.view_of(), cfg.timeout_ms, auth_header, 16)
+    } else {
+        []
+    }
+
     let inlined_assets = Map.new<str, str>()
     let assets_inlined = 0u64
-    if !all_image_urls.is_empty() {
-        let fetched_imgs = fetch_http_batch(all_image_urls.view_of(), cfg.timeout_ms, auth_header, 16)
-        for i in 0..fetched_imgs.len() {
-            if fetched_imgs[i] is .Some(asset) {
-                if encode_image_payload(asset.body.view_of(), asset.content_type, all_image_urls[i]) is .Some(payload) {
-                    inlined_assets.insert(all_image_urls[i].clone(), payload)
-                    assets_inlined += 1
-                }
+    for i in img_start..img_end {
+        if fetched_batch[i] is .Some(asset) {
+            if encode_image_payload(asset.body.view_of(), asset.content_type, batch_urls[i]) is .Some(payload) {
+                inlined_assets.insert(batch_urls[i].clone(), payload)
+                assets_inlined += 1
             }
         }
     }
 
-    // Optional site CSS fetching
     let site_css_buf = std.bytes.Bytes.new()
-    if cfg.include_site_css && !all_css_urls.is_empty() {
-        let fetched_css = fetch_http_batch(all_css_urls.view_of(), cfg.timeout_ms, auth_header, 8)
-        for item in fetched_css {
-            if item is .Some(asset) {
-                site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
-                site_css_buf.push_byte('\n')
-            }
+    for i in css_start..css_end {
+        if fetched_batch[i] is .Some(asset) {
+            site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
+            site_css_buf.push_byte('\n')
         }
     }
 
-    // Hydrate cover image (supports HTTP(S) URL or local file path; PNG, JPEG, or crisp inline SVG!)
-    let cover_image_html = load_cover_image_http(cfg, auth_header, mut warnings)
+    let inlined_iframes = Map.new<str, str>()
+    for i in iframe_start..iframe_end {
+        if fetched_batch[i] is .Some(asset) {
+            inlined_iframes.insert(batch_urls[i].clone(), std.text.from_utf8_lossy(asset.body.view_of()))
+        }
+    }
 
-    // Serialize extracted DOM subtrees with inlined images & pruned selectors
+    let cover_image_html = if cover_idx is .Some(ci) {
+        if fetched_batch[ci] is .Some(asset) {
+            if encode_image_payload(asset.body.view_of(), asset.content_type, cfg.cover_image) is .Some(payload) {
+                render_cover_image_tag(payload)
+            } else {
+                warnings.push("cover image format unsupported: ${cfg.cover_image}")
+                ""
+            }
+        } else {
+            warnings.push("cover image skipped: fetch failed for '${cfg.cover_image}'")
+            ""
+        }
+    } else {
+        load_cover_image_local(cfg, mut warnings)
+    }
+
+    // Serialize extracted DOM subtrees directly from cached DomTrees (zero HTML reparse!)
     let pages: Vec<CrawledPage> = []
     for entry in raw_entries {
-        let tree = bloodpdf.parse_html(entry.html)
-        let content_root = query_first(tree, tree.root, cfg.content_selector)
-            ?? bloodpdf.dom_find_body(tree)
+        let ser_opts = SerializeOptions {
+            open_details: cfg.open_detail
+            extract_iframes: cfg.extract_iframes
+            page_url: entry.url.clone()
+            link_base_url: cfg.base_url.clone()
+        }
         let serialized = serialize_subtree(
-            tree,
-            content_root,
+            entry.tree,
+            entry.content_root,
             cfg.exclude_selectors.view_of(),
-            cfg.open_detail,
-            entry.url,
-            cfg.base_url,
+            ser_opts,
             inlined_assets,
+            inlined_iframes,
         )
         pages.push(CrawledPage {
             url: entry.url.clone()
@@ -199,18 +293,21 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     }
 }
 
-/// Crawls a local static Docusaurus build directory directly via `std.sys.Fs` (ZERO HTTP server!).
+/// Crawls a local static build directory directly via `std.sys.Fs` (ZERO HTTP server, single parse per page!).
 pub fn crawl_local_dir(cfg: Config) -> CrawlResult
     needs { std.sys.Fs, std.sys.Stdio }
     fails { DtpError }
 {
     let synthetic_origin = "http://docs.local"
-    let seed_url = discover_local_seed_url(cfg.docs_dir, synthetic_origin)
+    let seed_url = discover_local_seed_url(cfg.docs_dir, cfg.base_url, synthetic_origin)
     let seed_path = url_pathname(seed_url)
 
     let visited = Set.new<str>()
     let raw_entries: Vec<RawCrawledEntry> = []
     let inlined_assets = Map.new<str, str>()
+    let inlined_iframes = Map.new<str, str>()
+    let seen_css = Set.new<str>()
+    let site_css_buf = std.bytes.Bytes.new()
     let warnings: Vec<str> = []
     let pages_visited = 0u64
     let assets_inlined = 0u64
@@ -261,10 +358,49 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
                 }
             }
 
+            if cfg.include_site_css {
+                for cu in extract_stylesheet_urls(tree, url) {
+                    if cu.starts_with(synthetic_origin) && !seen_css.contains(cu) {
+                        seen_css.insert(cu.clone())
+                        let css_opt: Option<FetchedAsset> = try {
+                            .Some(read_local_doc(cfg.docs_dir, cu)?)
+                        } catch {
+                            err => {
+                                let _ = DtpError.describe(err)
+                                .None
+                            }
+                        }
+                        if css_opt is .Some(asset) {
+                            site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
+                            site_css_buf.push_byte('\n')
+                        }
+                    }
+                }
+            }
+
+            if cfg.extract_iframes {
+                for iu in collect_iframe_urls(tree, content_root, cfg.exclude_selectors.view_of(), url) {
+                    if !inlined_iframes.contains(iu) && iu.starts_with(synthetic_origin) {
+                        let iframe_opt: Option<FetchedAsset> = try {
+                            .Some(read_local_doc(cfg.docs_dir, iu)?)
+                        } catch {
+                            err => {
+                                warnings.push("local iframe skipped: ${DtpError.describe(err)}")
+                                .None
+                            }
+                        }
+                        if iframe_opt is .Some(asset) {
+                            inlined_iframes.insert(iu.clone(), std.text.from_utf8_lossy(asset.body.view_of()))
+                        }
+                    }
+                }
+            }
+
             raw_entries.push(RawCrawledEntry {
                 url: url.clone()
                 title
-                html: html_text
+                tree: move tree
+                content_root
             })
         }
 
@@ -273,45 +409,22 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
 
     let cover_image_html = load_cover_image_local(cfg, mut warnings)
 
-    // Optional local site CSS loading when --includeSiteCss is set
-    let site_css_buf = std.bytes.Bytes.new()
-    if cfg.include_site_css && !raw_entries.is_empty() {
-        let seen_css = Set.new<str>()
-        for entry in raw_entries {
-            let tree = bloodpdf.parse_html(entry.html)
-            for cu in extract_stylesheet_urls(tree, entry.url) {
-                if cu.starts_with(synthetic_origin) && !seen_css.contains(cu) {
-                    seen_css.insert(cu.clone())
-                    let css_opt: Option<FetchedAsset> = try {
-                        .Some(read_local_doc(cfg.docs_dir, cu)?)
-                    } catch {
-                        err => {
-                            let _ = DtpError.describe(err)
-                            .None
-                        }
-                    }
-                    if css_opt is .Some(asset) {
-                        site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
-                        site_css_buf.push_byte('\n')
-                    }
-                }
-            }
-        }
-    }
-
+    // Serialize directly from cached DomTrees (zero HTML reparse!)
     let pages: Vec<CrawledPage> = []
     for entry in raw_entries {
-        let tree = bloodpdf.parse_html(entry.html)
-        let content_root = query_first(tree, tree.root, cfg.content_selector)
-            ?? bloodpdf.dom_find_body(tree)
+        let ser_opts = SerializeOptions {
+            open_details: cfg.open_detail
+            extract_iframes: cfg.extract_iframes
+            page_url: entry.url.clone()
+            link_base_url: cfg.base_url.clone()
+        }
         let serialized = serialize_subtree(
-            tree,
-            content_root,
+            entry.tree,
+            entry.content_root,
             cfg.exclude_selectors.view_of(),
-            cfg.open_detail,
-            entry.url,
-            cfg.base_url,
+            ser_opts,
             inlined_assets,
+            inlined_iframes,
         )
         pages.push(CrawledPage {
             url: entry.url.clone()
@@ -332,14 +445,26 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
     }
 }
 
-/// Discovers the first doc entry page inside a static Docusaurus build directory.
-priv fn discover_local_seed_url(docs_dir: str, origin: str) -> str needs { std.sys.Fs } {
-    let candidates = [
-        ("docs/intro/index.html", "$origin/docs/intro"),
-        ("docs/intro.html", "$origin/docs/intro"),
-        ("docs/index.html", "$origin/docs"),
-        ("index.html", "$origin/"),
-    ]
+/// Discovers the first doc entry page inside a static build directory.
+/// Respects `--baseUrl` path prefix if provided, then falls back to common entry points.
+priv fn discover_local_seed_url(docs_dir: str, base_url: str, origin: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<(str, str)> = []
+    if !base_url.is_empty() {
+        let bp = url_pathname(base_url)
+        let rel_bp = if bp.starts_with("/") { bp[1..bp.len()].clone() } else { bp }
+        while rel_bp.ends_with("/") && !rel_bp.is_empty() {
+            rel_bp = rel_bp[0..(rel_bp.len() - 1)].clone()
+        }
+        if !rel_bp.is_empty() && !rel_bp.contains("..") {
+            candidates.push(("$rel_bp/index.html", "$origin/$rel_bp"))
+            candidates.push(("$rel_bp.html", "$origin/$rel_bp"))
+        }
+    }
+    candidates.push(("docs/intro/index.html", "$origin/docs/intro"))
+    candidates.push(("docs/intro.html", "$origin/docs/intro"))
+    candidates.push(("docs/index.html", "$origin/docs"))
+    candidates.push(("index.html", "$origin/"))
+
     for pair in candidates {
         let (rel, url) = pair
         let full = std.path.join(docs_dir, rel)
@@ -359,35 +484,6 @@ priv fn render_cover_image_tag(payload: str) -> str {
     "<div class=\"dtp-cover-logo\"><img src=\"$escaped\" alt=\"Cover\" /></div>"
 }
 
-priv fn load_cover_image_http(cfg: Config, auth_header: str, mut warnings: Vec<str>) -> str
-    needs { http.Client, std.sys.Fs }
-{
-    if cfg.cover_image.is_empty() {
-        return ""
-    }
-    if cfg.cover_image.starts_with("data:") {
-        return render_cover_image_tag(cfg.cover_image)
-    }
-    if is_http_url(cfg.cover_image) {
-        let asset_opt: Option<FetchedAsset> = try {
-            .Some(fetch_http(cfg.cover_image, cfg.timeout_ms, auth_header)?)
-        } catch {
-            err => {
-                warnings.push("cover image skipped: ${DtpError.describe(err)}")
-                .None
-            }
-        }
-        if asset_opt is .Some(asset) {
-            if encode_image_payload(asset.body.view_of(), asset.content_type, cfg.cover_image) is .Some(payload) {
-                return render_cover_image_tag(payload)
-            }
-            warnings.push("cover image format unsupported: ${cfg.cover_image}")
-        }
-        return ""
-    }
-    load_cover_image_local(cfg, mut warnings)
-}
-
 priv fn load_cover_image_local(cfg: Config, mut warnings: Vec<str>) -> str needs { std.sys.Fs } {
     if cfg.cover_image.is_empty() {
         return ""
@@ -395,17 +491,34 @@ priv fn load_cover_image_local(cfg: Config, mut warnings: Vec<str>) -> str needs
     if cfg.cover_image.starts_with("data:") {
         return render_cover_image_tag(cfg.cover_image)
     }
-    let raw = try {
-        std.sys.Fs.read(cfg.cover_image)?
-    } catch {
-        std.sys.IoError { path, .. } => {
-            warnings.push("cover image not found: $path")
+
+    let candidates: Vec<str> = []
+    if !cfg.docs_dir.is_empty() {
+        let rel = if cfg.cover_image.starts_with("/") {
+            cfg.cover_image[1..cfg.cover_image.len()].clone()
+        } else {
+            cfg.cover_image.clone()
+        }
+        if !rel.is_empty() && !rel.contains("..") {
+            candidates.push(std.path.join(cfg.docs_dir, rel))
+        }
+    }
+    candidates.push(cfg.cover_image.clone())
+
+    for path in candidates {
+        let raw_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if raw_opt is .Some(raw) {
+            if encode_image_payload(raw.view_of(), mime_from_path(path), path) is .Some(payload) {
+                return render_cover_image_tag(payload)
+            }
+            warnings.push("cover image format unsupported: $path")
             return ""
         }
     }
-    if encode_image_payload(raw.view_of(), mime_from_path(cfg.cover_image), cfg.cover_image) is .Some(payload) {
-        return render_cover_image_tag(payload)
-    }
-    warnings.push("cover image format unsupported: ${cfg.cover_image}")
+    warnings.push("cover image not found: ${cfg.cover_image}")
     ""
 }

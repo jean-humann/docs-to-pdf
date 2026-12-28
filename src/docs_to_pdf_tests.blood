@@ -106,9 +106,13 @@ test "DOM extraction, exclude selectors, details expansion, and next-page discov
         tree,
         art_id,
         [".breadcrumbs", ".theme-edit-this-page"],
-        true,
-        "https://docs.example.com/docs/intro",
-        "",
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/docs/intro"
+            link_base_url: ""
+        },
+        Map.new<str, str>(),
         Map.new<str, str>(),
     )
     assert out.contains("Welcome")
@@ -266,4 +270,145 @@ test "Local --docsDir crawl works directly from MemFs with zero HTTP server" {
         assert pdf.page_count >= 2u32
         assert std.text.from_utf8_lossy(pdf.pdf_bytes.view_of()).starts_with("%PDF-1.7")
     }
+}
+
+test "CLI parsing: extended paper formats (A0-A6, Ledger), 3-value CSS margins, and --extractIframes" {
+    assert PaperFormat.parse("A0") == .Ok(.A0)
+    assert PaperFormat.parse("A1") == .Ok(.A1)
+    assert PaperFormat.parse("a2") == .Ok(.A2)
+    assert PaperFormat.parse("A6") == .Ok(.A6)
+    assert PaperFormat.parse("Ledger") == .Ok(.Ledger)
+    let (lw, lh) = PaperFormat.Ledger.dimensions_pt()
+    assert lw > lh
+
+    let cfg = parse_cli_args([
+        "--initialDocURLs=https://example.com/docs",
+        "--paperFormat=A2",
+        "--pdfMargin=10mm,15mm,20mm",
+        "--extractIframes",
+    ]).ok()
+    assert cfg is .Some(_)
+    let .Some(c) = cfg else { return }
+    assert c.paper_format == PaperFormat.A2
+    assert c.extract_iframes
+    // top = 10mm (~28.35pt), left = right = 15mm (~42.52pt), bottom = 20mm (~56.69pt)
+    assert c.margins.top > 28.0 && c.margins.top < 29.0
+    assert c.margins.right > 42.0 && c.margins.right < 43.0
+    assert c.margins.left == c.margins.right
+    assert c.margins.bottom > 56.0 && c.margins.bottom < 57.0
+
+    assert is_same_origin("https://docs.example.com/a", "https://docs.example.com/b")
+    assert !is_same_origin("https://docs.example.com/a", "https://other.example.com/b")
+    assert !is_same_origin("http://docs.example.com/a", "https://docs.example.com/a")
+}
+
+test "Iframe extraction: inlines srcdoc and same-origin iframes only when --extractIframes is enabled" {
+    let main_page = """
+    <!DOCTYPE html>
+    <html><head><title>Embedded Demo</title></head>
+    <body>
+      <article>
+        <h1>Embedded Demo</h1>
+        <iframe srcdoc="<p>Inline Srcdoc Content</p>"></iframe>
+        <iframe src="/embed/widget.html"></iframe>
+        <iframe src="https://evil.example/external.html"></iframe>
+      </article>
+    </body></html>
+    """
+    let widget_page = "<html><body><h2>Widget Heading</h2><p>Same-Origin Frame Body</p></body></html>"
+
+    provide { std.sys.MemFs, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/docs/embed", 200u16, main_page)
+        http.ClientStubCtrl.on_get("/embed/widget.html", 200u16, widget_page)
+
+        // Default (extract_iframes = false): iframes are dropped
+        let cfg_off = Config.default()
+        cfg_off.initial_doc_urls = ["https://docs.example.com/docs/embed"]
+        cfg_off.content_selector = "article"
+        cfg_off.pagination_selector = ""
+        let crawl_off = crawl_http(cfg_off)?
+        assert crawl_off.pages_kept == 1
+        assert !crawl_off.pages[0].content_html.contains("Inline Srcdoc Content")
+        assert !crawl_off.pages[0].content_html.contains("Same-Origin Frame Body")
+
+        // Enabled (extract_iframes = true): srcdoc + same-origin are inlined; cross-origin stays dropped
+        let cfg_on = Config.default()
+        cfg_on.initial_doc_urls = ["https://docs.example.com/docs/embed"]
+        cfg_on.content_selector = "article"
+        cfg_on.pagination_selector = ""
+        cfg_on.extract_iframes = true
+        let crawl_on = crawl_http(cfg_on)?
+        assert crawl_on.pages_kept == 1
+        let html = crawl_on.pages[0].content_html
+        assert html.contains("dtp-iframe-content")
+        assert html.contains("Inline Srcdoc Content")
+        assert html.contains("Same-Origin Frame Body")
+        assert !html.contains("evil.example")
+    }
+}
+
+test "Local --docsDir resolves root-relative --coverImage, --baseUrl seed prefix, and local iframes with 0 warnings" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/site/guide")?
+        std.sys.Fs.make_dir_all("/site/img")?
+        std.sys.Fs.make_dir_all("/site/embeds")?
+        std.sys.write_text(
+            "/site/img/logo.svg",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"80\" viewBox=\"0 0 80 80\"><circle cx=\"40\" cy=\"40\" r=\"36\" fill=\"#25c2a0\"/></svg>",
+        )?
+        std.sys.write_text(
+            "/site/embeds/snippet.html",
+            "<html><body><p>Local Embedded Snippet</p></body></html>",
+        )?
+        std.sys.write_text(
+            "/site/guide/index.html",
+            "<html><head><title>Custom Guide</title></head><body><article><h1>Custom Guide</h1><iframe src=\"/embeds/snippet.html\"></iframe></article></body></html>",
+        )?
+
+        let cfg = Config.default()
+        cfg.docs_dir = "/site"
+        cfg.base_url = "https://docs.example.com/guide"
+        cfg.content_selector = "article"
+        cfg.pagination_selector = ""
+        cfg.cover_image = "/img/logo.svg"
+        cfg.cover_title = "Guide Docs"
+        cfg.extract_iframes = true
+
+        let crawl = crawl_local_dir(cfg)?
+        assert crawl.pages_kept == 1
+        assert crawl.warnings.is_empty()
+        assert crawl.cover_image_html.contains("<svg")
+        assert crawl.pages[0].content_html.contains("Local Embedded Snippet")
+    }
+}
+
+test "Parallel multi-seed HTTP crawl preserves exact seed order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/p1", 200u16, "<html><head><title>One</title></head><body><article><h1>First</h1></article></body></html>")
+        http.ClientStubCtrl.on_get("/p2", 200u16, "<html><head><title>Two</title></head><body><article><h1>Second</h1></article></body></html>")
+        http.ClientStubCtrl.on_get("/p3", 200u16, "<html><head><title>Three</title></head><body><article><h1>Third</h1></article></body></html>")
+
+        let cfg = Config.default()
+        cfg.initial_doc_urls = [
+            "https://docs.example.com/p1",
+            "https://docs.example.com/p2",
+            "https://docs.example.com/p3",
+        ]
+        cfg.content_selector = "article"
+        cfg.pagination_selector = ""
+
+        let crawl = crawl_http(cfg)?
+        assert crawl.pages_kept == 3
+        assert crawl.pages[0].title == "One"
+        assert crawl.pages[1].title == "Two"
+        assert crawl.pages[2].title == "Three"
+    }
+}
+
+test "Site CSS sanitizer is comment-safe and quoted-string-safe around scrollbar rules" {
+    let raw = "/* { unmatched brace in comment */ .a::-webkit-scrollbar{width:8px} .b{content:\"}\";color:#123456} /* ::-webkit-scrollbar */ .c{padding:4px}"
+    let clean = sanitize_site_css(raw)
+    assert !clean.contains("width:8px")
+    assert clean.contains(".b{content:\"}\";color:#123456}")
+    assert clean.contains(".c{padding:4px}")
 }

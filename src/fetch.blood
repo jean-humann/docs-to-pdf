@@ -77,17 +77,17 @@ pub fn fetch_http(url: str, timeout_ms: u64, auth_header: str) -> FetchedAsset
     }
 }
 
-/// Fetches multiple URLs concurrently using `http.Client.execute_all`.
-/// Failed or non-2xx requests yield `.None` in their corresponding slot.
-pub fn fetch_http_batch(
+/// Fetches multiple URLs concurrently using `http.Client.execute_all`, preserving exact
+/// per-URL `DtpError` details (used for parallel seed page prefetching).
+pub fn fetch_http_batch_results(
     urls: [str],
     timeout_ms: u64,
     auth_header: str,
     max_in_flight: u64,
-) -> Vec<Option<FetchedAsset>>
+) -> Vec<Result<FetchedAsset, DtpError>>
     needs { http.Client }
 {
-    let out: Vec<Option<FetchedAsset>> = []
+    let out: Vec<Result<FetchedAsset, DtpError>> = []
     if urls.is_empty() {
         return out
     }
@@ -111,16 +111,45 @@ pub fn fetch_http_batch(
                 if resp.status >= 200u16 && resp.status < 300u16 {
                     let ct = resp.headers.get("content-type") ?? mime_from_path(url)
                     let final_url = if resp.url.is_empty() { url.clone() } else { resp.url.clone() }
-                    out.push(.Some(FetchedAsset {
+                    out.push(.Ok(FetchedAsset {
                         url: final_url
                         status: resp.status
                         content_type: ct
                         body: resp.body.clone()
                     }))
                 } else {
-                    out.push(.None)
+                    out.push(.Err(DtpError.FetchFailed {
+                        url: url.clone()
+                        message: "HTTP status ${resp.status}"
+                    }))
                 }
             }
+            .Err(err) => {
+                out.push(.Err(DtpError.FetchFailed {
+                    url: url.clone()
+                    message: http.ClientError.describe(err)
+                }))
+            }
+        }
+    }
+    out
+}
+
+/// Fetches multiple URLs concurrently using `http.Client.execute_all`.
+/// Failed or non-2xx requests yield `.None` in their corresponding slot.
+pub fn fetch_http_batch(
+    urls: [str],
+    timeout_ms: u64,
+    auth_header: str,
+    max_in_flight: u64,
+) -> Vec<Option<FetchedAsset>>
+    needs { http.Client }
+{
+    let results = fetch_http_batch_results(urls, timeout_ms, auth_header, max_in_flight)
+    let out: Vec<Option<FetchedAsset>> = []
+    for r in results {
+        match r {
+            .Ok(asset) => out.push(.Some(asset.clone()))
             .Err(_) => out.push(.None)
         }
     }

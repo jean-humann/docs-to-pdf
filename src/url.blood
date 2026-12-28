@@ -173,6 +173,16 @@ pub fn is_fetchable_url(url: str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+/// Returns true when two HTTP(S) URLs share the exact same origin (scheme + host + port).
+pub fn is_same_origin(url_a: str, url_b: str) -> bool {
+    let a = try { std.url.parse(url_a)? } catch { std.Malformed { .. } => return false }
+    let b = try { std.url.parse(url_b)? } catch { std.Malformed { .. } => return false }
+    if (a.scheme != "http" && a.scheme != "https") || (b.scheme != "http" && b.scheme != "https") {
+        return false
+    }
+    a.origin() == b.origin()
+}
+
 /// Returns true if a string looks like an HTTP(S) URL rather than a local file path.
 pub fn is_http_url(s: str) -> bool {
     let lower = std.text.ascii_lower_str(s.trim())

@@ -1,44 +1,50 @@
-# This workflow will run tests using node and then publish a package to GitHub Packages when a release is created
-# For more information see: https://docs.github.com/en/actions/publishing-packages/publishing-nodejs-packages
-
 name: Publish
 
 on:
   release:
     types: [published]
-  # Allow re-publishing the current version manually (e.g. if a release-time
-  # publish failed). Publishes whatever version is in package.json on the ref.
   workflow_dispatch:
 
 jobs:
-  publish-npm:
-    name: Publish npm packages
-    runs-on: ubuntu-latest
+  publish-release-binaries:
+    name: Build & Upload Release Binary (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
     permissions:
-      contents: read
-      id-token: write # OIDC token for npm Trusted Publishing + provenance
+      contents: write
+    env:
+      BLOOD_VERSION: '0.0.25'
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: docs-to-pdf-linux-x86_64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: docs-to-pdf-macos-arm64
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v6
+
+      - name: Install Blood toolchain
+        run: |
+          mkdir -p "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.target }}.tar.gz" \
+            | tar -xz -C "$HOME/.blood/bin"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary
+        run: |
+          blood check && blood test && blood lint
+          blood build --release -o "${{ matrix.artifact }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org/
-      - name: Install dependencies
-        run: yarn
-      - name: Build packages
-        run: yarn build
-      # npm Trusted Publishing (OIDC) requires npm >= 11.5.1; node 22 ships npm 10.
-      - name: Upgrade npm for OIDC trusted publishing
-        run: npm install -g npm@latest
-      - name: Publish packages
-        # Authentication is via the GitHub OIDC token + the npm Trusted Publisher
-        # configured for this repo/workflow - no NPM_TOKEN needed. --provenance
-        # generates a signed attestation linking the package to this repo + commit.
-        run: npm publish --provenance --access public
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+
   publish-docker:
-    name: Publish docker images
-    # Only on real releases; manual workflow_dispatch re-publishes npm only.
+    name: Publish Docker image to GHCR
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
@@ -48,44 +54,29 @@ jobs:
       REGISTRY: ghcr.io
       IMAGE_NAME: ${{ github.repository }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-      - name: Install dependencies
-        run: yarn
-      - name: Build packages
-        run: yarn build
-      - name: Pack packages for docker
-        run: docker/pack.sh ${{ matrix.os }}
-      - name: Login to GitHub Packages
+      - uses: actions/checkout@v6
+
+      - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Extract metadata (tags, labels) for Docker
+
+      - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=semver,pattern={{version}},suffix=-node${{ matrix.node-version }}-${{ matrix.os }}
-            type=semver,pattern={{major}}.{{minor}},suffix=-node${{ matrix.node-version }}-${{ matrix.os }}
-            type=raw,value=latest-node${{ matrix.node-version }}-${{ matrix.os }}
-      - name: Publish Docker image
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build & push Docker image
         uses: docker/build-push-action@v6
         with:
-          context: ./docker/${{ matrix.os }}
+          context: .
           push: true
-          build-args: |
-            NODE_VERSION=${{ matrix.node-version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-    strategy:
-      matrix:
-        os:
-          - alpine
-          - debian
-        node-version:
-          - 20
-          - 22
-          - 24

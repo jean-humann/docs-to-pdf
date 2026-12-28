@@ -476,6 +476,43 @@ pub fn sanitize_site_css(css: str) -> str {
     strip_scrollbar_pseudo_rules(css)
 }
 
+/// Zero-allocation ASCII case-insensitive substring check inside selector slice `hay[start..end]`,
+/// skipping CSS comments `/* ... */` so commented text never triggers a false positive.
+priv fn selector_contains_ascii_ci(hay: str, start: u64, end: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if nlen == 0 || end <= start || (end - start) < nlen {
+        return false
+    }
+    let p = start
+    while p < end {
+        if hay.byte(p) == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
+            p += 2
+            while p + 1 < end && !(hay.byte(p) == '*' && hay.byte(p + 1) == '/') {
+                p += 1
+            }
+            p = if p + 1 < end { p + 2 } else { end }
+            continue
+        }
+        if p + nlen > end {
+            return false
+        }
+        let ok = for k in 0..nlen {
+            let b = hay.byte(p + k)
+            let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if lb != needle_lower.byte(k) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
 priv fn strip_scrollbar_pseudo_rules(css: str) -> str {
     let out = std.bytes.Bytes.with_capacity(css.len())
     let n = css.len()
@@ -484,8 +521,39 @@ priv fn strip_scrollbar_pseudo_rules(css: str) -> str {
 
     while i < n {
         let b = css.byte(i)
+        // Skip CSS comments `/* ... */` so braces inside comments never break scanning
+        if b == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(css.byte(i) == '*' && css.byte(i + 1) == '/') {
+                i += 1
+            }
+            if i + 1 < n {
+                i += 2
+            } else {
+                i = n
+            }
+            continue
+        }
+        // Skip quoted strings outside blocks
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            while i < n {
+                let c = css.byte(i)
+                if c == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if c == q {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
         if b == '{' {
-            // Check whether this `{ ... }` block is a leaf rule (no nested `{`)
+            // Check whether this `{ ... }` block is a leaf rule (no nested `{`), skipping comments & strings
             let j = i + 1
             let has_nested = false
             let in_quote = 0u8
@@ -499,6 +567,13 @@ priv fn strip_scrollbar_pseudo_rules(css: str) -> str {
                     if c == in_quote {
                         in_quote = 0u8
                     }
+                } else if c == '/' && j + 1 < n && css.byte(j + 1) == '*' {
+                    j += 2
+                    while j + 1 < n && !(css.byte(j) == '*' && css.byte(j + 1) == '/') {
+                        j += 1
+                    }
+                    j = if j + 1 < n { j + 2 } else { n }
+                    continue
                 } else {
                     if c == '"' || c == '\'' {
                         in_quote = c
@@ -513,9 +588,9 @@ priv fn strip_scrollbar_pseudo_rules(css: str) -> str {
             }
 
             if !has_nested && j < n && css.byte(j) == '}' {
-                let header = css[seg_start..i].clone()
-                let lower_hdr = std.text.ascii_lower_str(header)
-                if lower_hdr.contains("-webkit-scrollbar") || lower_hdr.contains("-moz-scrollbar") {
+                if selector_contains_ascii_ci(css, seg_start, i, "-webkit-scrollbar")
+                    || selector_contains_ascii_ci(css, seg_start, i, "-moz-scrollbar")
+                {
                     i = j + 1
                     seg_start = i
                     continue
@@ -589,7 +664,7 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
     let total_rewritten = 0u64
     for i in 0..indexed_chunks.len() {
         let (page_url, page_top_id, html_chunk) = indexed_chunks[i]
-        let final_chunk = if cfg.no_internal_links {
+        let final_chunk = if cfg.no_internal_links || (!html_chunk.contains("<a") && !html_chunk.contains("<A")) {
             html_chunk.clone()
         } else {
             let (rw, count) = rewrite_internal_links_html(html_chunk, page_url, anchor_map)
@@ -964,6 +1039,9 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       display: none !important;
     }
     /* Inline SVG, Icons & Vector Emoji sizing */
+    .dtp-iframe-content {
+      margin: 10pt 0;
+    }
     .dtp-inline-svg {
       display: block;
       margin: 12pt 0;
