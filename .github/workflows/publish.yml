@@ -54,13 +54,13 @@ jobs:
 
       - name: Cache Blood toolchain
         id: blood-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ matrix.sha256 }}
 
       - name: Cache Blood packages & build store
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/blood
           key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
