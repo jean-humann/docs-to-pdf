@@ -1946,3 +1946,40 @@ test "SVG hardening, emoji symbol preservation, <picture> light source, <svg><im
     assert imports[0] == "https://docs.example.com/assets/css/theme.css"
     assert imports[1] == "https://docs.example.com/assets/tokens.css"
 }
+
+test "Cross-origin --baseUrl loads assets from crawl origin while rewriting external hyperlinks (#558)" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/site/img")?
+        std.sys.Fs.make_dir_all("/site/docs")?
+        std.sys.write_text(
+            "/site/img/hero.svg",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"><rect width=\"24\" height=\"24\" fill=\"#2563eb\"/></svg>",
+        )?
+        std.sys.write_text(
+            "/site/docs/index.html",
+            "<html><head><title>Local Intro</title></head><body><article><h1>Intro</h1><img src=\"/img/hero.svg\" alt=\"Hero\" /><a href=\"/blog/release\">Blog</a></article></body></html>",
+        )?
+
+        let cfg = Config.default()
+        cfg.docs_dir = "/site"
+        cfg.base_url = "https://prod.example.com"
+        cfg.content_selector = "article"
+        cfg.pagination_selector = ""
+
+        let crawl = crawl_local_dir(cfg)?
+        assert crawl.pages_kept == 1
+        assert crawl.assets_inlined == 1
+        assert crawl.warnings.is_empty()
+        assert crawl.pages[0].content_html.contains("<svg")
+
+        let assembled = assemble_document(move crawl, cfg)
+        assert assembled.html.contains("href=\"https://prod.example.com/blog/release\"")
+        assert !assembled.html.contains("http://docs.local")
+    }
+}
+
+test "Site CSS print hardening unblocks multi-page pagination for .container > .row wrappers" {
+    let css = site_css_print_hardening_css("#25c2a0")
+    assert css.contains(".dtp-doc-page .container > .row")
+    assert css.contains(".dtp-doc-page > main > div > .row")
+}

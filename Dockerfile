@@ -1,6 +1,6 @@
-# Multi-stage Dockerfile for Pure-Blood docs-to-pdf v2 (zero Node.js, zero Chromium)
+# Multi-stage Dockerfile for Pure-Blood docs-to-pdf v2 (`FROM scratch`, zero Node.js, zero Chromium, zero shell)
 
-# Architecture-independent assets (4 LiberationSans + 2 DejaVuSansMono TrueType faces + CA root bundle)
+# Architecture-independent assets (4 LiberationSans + 2 DejaVuSansMono TrueType faces, CA bundle, minimal /etc & /work)
 FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS assets
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -10,32 +10,50 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-liberation \
     fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /opt/fonts/liberation /opt/fonts/dejavu /opt/certs /opt/work \
+    && mkdir -p /rootfs/usr/share/fonts/truetype/liberation \
+                /rootfs/usr/share/fonts/truetype/dejavu \
+                /rootfs/etc/ssl/certs \
+                /rootfs/work \
+                /rootfs/tmp \
     && find /usr/share/fonts/truetype -type f \
       \( -name 'LiberationSans-Regular.ttf' \
       -o -name 'LiberationSans-Bold.ttf' \
       -o -name 'LiberationSans-Italic.ttf' \
       -o -name 'LiberationSans-BoldItalic.ttf' \) \
-      -exec cp {} /opt/fonts/liberation/ \; \
+      -exec cp {} /rootfs/usr/share/fonts/truetype/liberation/ \; \
     && find /usr/share/fonts/truetype -type f \
       \( -name 'DejaVuSansMono.ttf' \
       -o -name 'DejaVuSansMono-Bold.ttf' \) \
-      -exec cp {} /opt/fonts/dejavu/ \; \
-    && test "$(find /opt/fonts -name '*.ttf' | wc -l)" -eq 6 \
-    && cp /etc/ssl/certs/ca-certificates.crt /opt/certs/ca-certificates.crt
+      -exec cp {} /rootfs/usr/share/fonts/truetype/dejavu/ \; \
+    && test "$(find /rootfs/usr/share/fonts -name '*.ttf' | wc -l)" -eq 6 \
+    && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
+    && printf 'hosts: files dns\n' > /rootfs/etc/nsswitch.conf \
+    && printf 'nonroot:x:1000:1000:nonroot:/work:/sbin/nologin\n' > /rootfs/etc/passwd \
+    && printf 'nonroot:x:1000:\n' > /rootfs/etc/group \
+    && chmod 1777 /rootfs/tmp \
+    && chown 1000:1000 /rootfs/work
 
-# Shared minimal runtime base (zero RUN commands -> zero QEMU / apt-get / openssl overhead)
-FROM ubuntu:24.04 AS runtime-base
+# Target-architecture glibc source (zero RUN commands -> zero QEMU overhead on multi-arch builds)
+FROM ubuntu:24.04 AS glibc
+
+# Minimal `FROM scratch` runtime (~10-11 MB total: binary + 3 glibc shared libs + 6 TTF fonts + CA bundle)
+FROM scratch AS runtime-base
 
 LABEL org.opencontainers.image.title="docs-to-pdf" \
       org.opencontainers.image.description="Fast, zero-Chromium documentation to PDF 1.7 generator (Pure Blood + bloodpdf)" \
       org.opencontainers.image.source="https://github.com/jean-humann/docs-to-pdf" \
       org.opencontainers.image.licenses="MIT"
 
-COPY --from=assets --chown=1000:1000 /opt/work /work
-COPY --from=assets /opt/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=assets /opt/fonts/liberation/ /usr/share/fonts/truetype/liberation/
-COPY --from=assets /opt/fonts/dejavu/ /usr/share/fonts/truetype/dejavu/
+# Copy only the 3 runtime ELF files Blood dynamically links (libc.so.6, libm.so.6, ld-linux) + libresolv
+# Both /lib and /lib64 receive ld-linux so amd64 (/lib64/ld-linux-x86-64.so.2) and arm64 (/lib/ld-linux-aarch64.so.1)
+# work natively without any target-arch RUN step or QEMU emulation.
+COPY --from=glibc /usr/lib/*-linux-gnu/ld-linux-*.so.* /lib/
+COPY --from=glibc /usr/lib/*-linux-gnu/ld-linux-*.so.* /lib64/
+COPY --from=glibc /usr/lib/*-linux-gnu/libc.so.6 /lib/
+COPY --from=glibc /usr/lib/*-linux-gnu/libm.so.6 /lib/
+COPY --from=glibc /usr/lib/*-linux-gnu/libresolv.so.2 /lib/
+
+COPY --from=assets /rootfs/ /
 
 HEALTHCHECK NONE
 WORKDIR /work

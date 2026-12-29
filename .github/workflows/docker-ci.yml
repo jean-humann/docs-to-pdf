@@ -40,7 +40,9 @@ jobs:
       - name: Smoke-test CLI, non-root user, fonts & image size
         run: |
           docker images docs-to-pdf:blood-test
-          test "$(docker run --rm --entrypoint id docs-to-pdf:blood-test -u)" != "0"
+          IMG_USER="$(docker inspect --format '{{.Config.User}}' docs-to-pdf:blood-test)"
+          echo "Image user: ${IMG_USER}"
+          test -n "${IMG_USER}" && test "${IMG_USER}" != "0" && test "${IMG_USER}" != "root"
           docker run --rm docs-to-pdf:blood-test --vers
           docker run --rm docs-to-pdf:blood-test --help
 

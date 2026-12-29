@@ -56,7 +56,7 @@ Environment variables for custom setups:
 
 Download `docs-to-pdf-{linux-x86_64,linux-arm64,macos-arm64}` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/jean-humann/docs-to-pdf/releases).
 
-### 3. Docker (~105 MB image, zero Chromium)
+### 3. Docker (~11.5 MB `FROM scratch` image, zero shell, zero Chromium)
 
 ```sh
 docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work ghcr.io/jean-humann/docs-to-pdf:latest \
@@ -79,7 +79,7 @@ Requires [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25` (and No
 
 ```sh
 blood pkg fetch
-blood check && blood test && blood lint   # 44 offline Blood tests, 0 lint findings
+blood check && blood test && blood lint   # 46 offline Blood tests, 0 lint findings
 blood build --release -o docs-to-pdf
 npm test                                  # 6 npm wrapper & programmatic API tests
 ```
@@ -171,7 +171,7 @@ src/
 ├── document.blood           Cover + TOC + internal PDF link rewriter + demand-driven font analysis
 ├── fonts.blood              Custom `--font` loader + demand-driven system TrueType UTF-8 discovery
 ├── render.blood             Zero-copy owned & `O(1)` streaming bridge to `bloodpdf` (`caps: []` core)
-└── docs_to_pdf_tests.blood  44 offline unit, security, fidelity & end-to-end PDF 1.7 tests
+└── docs_to_pdf_tests.blood  46 offline unit, security, fidelity & end-to-end PDF 1.7 tests
 tests/npm/wrapper.test.js  6 npm CLI, CommonJS, SHA-256 & API E2E tests
 ```
 

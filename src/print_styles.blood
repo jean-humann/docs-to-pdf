@@ -359,6 +359,8 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     .dtp-doc-page .vp-doc,
     .dtp-doc-page .sl-markdown-content,
     .dtp-doc-page .container,
+    .dtp-doc-page .container > .row,
+    .dtp-doc-page > main > div > .row,
     .dtp-doc-page [class*="docItemCol"],
     .dtp-doc-page [class*="docItemContainer"],
     .dtp-doc-page [class*="generatedIndexPage"] {
