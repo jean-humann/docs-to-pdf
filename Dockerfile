@@ -1,6 +1,6 @@
 # Multi-stage Dockerfile for Pure-Blood docs-to-pdf v2 (zero Node.js, zero Chromium)
 
-# Architecture-independent assets (7 Liberation TrueType faces + CA root bundle)
+# Architecture-independent assets (4 LiberationSans + 2 DejaVuSansMono TrueType faces + CA root bundle)
 FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS assets
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -8,18 +8,20 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     fonts-liberation \
+    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /opt/fonts /opt/certs /opt/work \
+    && mkdir -p /opt/fonts/liberation /opt/fonts/dejavu /opt/certs /opt/work \
     && find /usr/share/fonts/truetype -type f \
       \( -name 'LiberationSans-Regular.ttf' \
       -o -name 'LiberationSans-Bold.ttf' \
       -o -name 'LiberationSans-Italic.ttf' \
-      -o -name 'LiberationSans-BoldItalic.ttf' \
-      -o -name 'LiberationMono-Regular.ttf' \
-      -o -name 'LiberationMono-Bold.ttf' \
-      -o -name 'LiberationMono-Italic.ttf' \) \
-      -exec cp {} /opt/fonts/ \; \
-    && test "$(find /opt/fonts -name '*.ttf' | wc -l)" -eq 7 \
+      -o -name 'LiberationSans-BoldItalic.ttf' \) \
+      -exec cp {} /opt/fonts/liberation/ \; \
+    && find /usr/share/fonts/truetype -type f \
+      \( -name 'DejaVuSansMono.ttf' \
+      -o -name 'DejaVuSansMono-Bold.ttf' \) \
+      -exec cp {} /opt/fonts/dejavu/ \; \
+    && test "$(find /opt/fonts -name '*.ttf' | wc -l)" -eq 6 \
     && cp /etc/ssl/certs/ca-certificates.crt /opt/certs/ca-certificates.crt
 
 # Shared minimal runtime base (zero RUN commands -> zero QEMU / apt-get / openssl overhead)
@@ -32,7 +34,8 @@ LABEL org.opencontainers.image.title="docs-to-pdf" \
 
 COPY --from=assets --chown=1000:1000 /opt/work /work
 COPY --from=assets /opt/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=assets /opt/fonts/ /usr/share/fonts/truetype/liberation/
+COPY --from=assets /opt/fonts/liberation/ /usr/share/fonts/truetype/liberation/
+COPY --from=assets /opt/fonts/dejavu/ /usr/share/fonts/truetype/dejavu/
 
 HEALTHCHECK NONE
 WORKDIR /work

@@ -152,40 +152,74 @@ pub fn load_fonts(specs: [FontSpec], demand: FontDemand) -> Vec<bloodpdf.FontInp
     }
 
     if !has_docs_mono && demand.need_mono {
-        let mono_pref = load_first_face("DocsMono", 400u16, bloodpdf.FontStyle.Normal, [
-            "/System/Library/Fonts/Supplemental/Courier New.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
+        // Prefer modern sans-serif developer monospace fonts over serif typewriter Courier/LiberationMono,
+        // pairing each family strictly with its own Bold/Italic faces so styles never mismatch.
+        let mono_regular_paths: [str] = [
+            "/Library/Fonts/JetBrainsMono-Regular.ttf",
+            "/Library/Fonts/FiraCode-Regular.ttf",
+            "/Library/Fonts/DejaVuSansMono.ttf",
+            "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
             "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
             "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
             "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+            "C:\\Windows\\Fonts\\consola.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
             "C:\\Windows\\Fonts\\cour.ttf",
-        ], pref, mut fonts)
-        if mono_pref.is_some() {
-            let _ = load_first_face("DocsMono", 700u16, bloodpdf.FontStyle.Normal, [
-                "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
-                "/usr/share/fonts/truetype/liberation2/LiberationMono-Bold.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
-                "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf",
-                "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
-                "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
-                "C:\\Windows\\Fonts\\courbd.ttf",
-            ], mono_pref, mut fonts)
+        ]
+        let mono_bold_paths: [str] = [
+            "/Library/Fonts/JetBrainsMono-Bold.ttf",
+            "/Library/Fonts/FiraCode-Bold.ttf",
+            "/Library/Fonts/DejaVuSansMono-Bold.ttf",
+            "",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf",
+            "C:\\Windows\\Fonts\\consolab.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationMono-Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+            "C:\\Windows\\Fonts\\courbd.ttf",
+        ]
+        let mono_italic_paths: [str] = [
+            "/Library/Fonts/JetBrainsMono-Italic.ttf",
+            "",
+            "/Library/Fonts/DejaVuSansMono-Oblique.ttf",
+            "",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSansMono-Oblique.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Oblique.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono-Oblique.ttf",
+            "",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-RI.ttf",
+            "C:\\Windows\\Fonts\\consolai.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationMono-Italic.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
+            "C:\\Windows\\Fonts\\couri.ttf",
+        ]
+        let mono_pref = load_first_face("DocsMono", 400u16, bloodpdf.FontStyle.Normal, mono_regular_paths, .None, mut fonts)
+        if mono_pref is .Some(midx) {
+            let bold_p = mono_bold_paths[midx]
+            if !bold_p.is_empty() {
+                if try_load_font("DocsMono", 700u16, bloodpdf.FontStyle.Normal, bold_p) is .Some(bf) {
+                    fonts.push(move bf)
+                }
+            }
             if demand.need_mono_italic {
-                let _ = load_first_face("DocsMono", 400u16, bloodpdf.FontStyle.Italic, [
-                    "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
-                    "/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf",
-                    "/usr/share/fonts/truetype/liberation2/LiberationMono-Italic.ttf",
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
-                    "/usr/share/fonts/dejavu/DejaVuSansMono-Oblique.ttf",
-                    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Oblique.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSansMono-Oblique.ttf",
-                    "C:\\Windows\\Fonts\\couri.ttf",
-                ], mono_pref, mut fonts)
+                let ital_p = mono_italic_paths[midx]
+                if !ital_p.is_empty() {
+                    if try_load_font("DocsMono", 400u16, bloodpdf.FontStyle.Italic, ital_p) is .Some(itf) {
+                        fonts.push(move itf)
+                    }
+                }
             }
         }
     }
