@@ -85,18 +85,20 @@ jobs:
         run: echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
 
       - name: Fetch dependencies, check, test, lint & build release binary
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
         run: |
           blood pkg fetch
           blood check --frozen && blood test --frozen && blood lint --frozen
-          blood build --release --frozen -o "${{ matrix.artifact }}"
+          blood build --release --frozen -o "$ARTIFACT"
           if [ "$(uname -s)" = "Darwin" ]; then
-            strip -x "${{ matrix.artifact }}"
+            strip -x "$ARTIFACT"
           else
-            strip --strip-all "${{ matrix.artifact }}"
+            strip --strip-all "$ARTIFACT"
           fi
-          chmod +x "${{ matrix.artifact }}"
-          ls -lh "${{ matrix.artifact }}"
-          "./${{ matrix.artifact }}" --vers
+          chmod +x "$ARTIFACT"
+          ls -lh "$ARTIFACT"
+          "./$ARTIFACT" --vers
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v6
@@ -115,7 +117,7 @@ jobs:
       contents: write
     steps:
       - name: Download built binaries
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v6
         with:
           path: dist
           merge-multiple: true
@@ -160,7 +162,7 @@ jobs:
           node-version: 24
 
       - name: Download linux-x86_64 binary for pre-publish smoke test
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v6
         with:
           name: docs-to-pdf-linux-x86_64
           path: .
