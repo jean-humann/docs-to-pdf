@@ -1,0 +1,384 @@
+namespace docs_to_pdf
+
+/// Splits a comma-separated CLI option value, trimming whitespace and dropping empty items.
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Parses `--font family=path.ttf` (or `family:weight:style=path.ttf`).
+priv fn parse_font_spec(raw: str) -> Result<FontSpec, str> {
+    let eq_idx = try {
+        raw.find("=")?
+    } catch {
+        NotFound => return .Err("invalid --font '$raw' (expected Family=/path/to/font.ttf)")
+    }
+    let lhs = raw[0..eq_idx].trim()
+    let path = raw[(eq_idx + 1)..raw.len()].trim()
+    if lhs.is_empty() || path.is_empty() {
+        return .Err("invalid --font '$raw' (expected Family=/path/to/font.ttf)")
+    }
+    let parts = lhs.split(":")
+    let family = parts[0].trim()
+    let weight = 400u16
+    let style = bloodpdf.FontStyle.Normal
+    if parts.len() >= 2 {
+        let w = try {
+            std.num.parse_u64(parts[1].trim())?
+        } catch {
+            std.Malformed { .. } => return .Err("invalid font weight in '$raw'")
+            std.Overflow { .. } => return .Err("font weight overflow in '$raw'")
+        }
+        if w < 1 || w > 1000 {
+            return .Err("font weight in '$raw' must be between 1 and 1000")
+        }
+        weight = w.to_u16()
+    }
+    if parts.len() >= 3 {
+        match std.text.ascii_lower_str(parts[2].trim()) {
+            "italic" => style = bloodpdf.FontStyle.Italic
+            "oblique" => style = bloodpdf.FontStyle.Oblique
+            _ => {}
+        }
+    }
+    .Ok(FontSpec { family, weight, style, path })
+}
+
+priv fn parse_bool_flag(args: [str], mut idx: u64, flag_name: str, inline_val: Option<str>) -> Result<bool, str> {
+    match inline_val {
+        .None => {
+            if idx + 1 < args.len() {
+                match std.text.ascii_lower_str(args[idx + 1].trim()) {
+                    "true" => {
+                        idx += 1
+                        return .Ok(true)
+                    }
+                    "false" => {
+                        idx += 1
+                        return .Ok(false)
+                    }
+                    _ => {}
+                }
+            }
+            .Ok(true)
+        }
+        .Some(v) => {
+            match std.text.ascii_lower_str(v.trim()) {
+                "true" | "1" | "yes" => .Ok(true)
+                "false" | "0" | "no" => .Ok(false)
+                _ => .Err("invalid boolean value '$v' for $flag_name (expected true or false)")
+            }
+        }
+    }
+}
+
+priv fn take_flag_value(args: [str], mut idx: u64, flag_name: str, inline_val: Option<str>) -> Result<str, str> {
+    if inline_val is .Some(v) {
+        return .Ok(v.clone())
+    }
+    if idx + 1 >= args.len() {
+        return .Err("missing value for $flag_name")
+    }
+    idx += 1
+    .Ok(args[idx].clone())
+}
+
+priv fn parse_bounded_u64_flag(
+    args: [str],
+    mut idx: u64,
+    flag_name: str,
+    inline_val: Option<str>,
+    min_val: u64,
+    max_val: u64,
+    unit: str,
+) -> Result<u64, str> {
+    let v = take_flag_value(args, mut idx, flag_name, inline_val)?
+    let n = try {
+        std.num.parse_u64(v)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid $flag_name '$v'")
+        std.Overflow { .. } => return .Err("invalid $flag_name '$v'")
+    }
+    if n < min_val || n > max_val {
+        let suffix = if unit.is_empty() { "" } else { " $unit" }
+        return .Err("$flag_name must be between $min_val and $max_val$suffix")
+    }
+    .Ok(n)
+}
+
+priv fn is_known_cli_flag(token: str) -> bool {
+    let flag = if token.starts_with("--") {
+        let eq = try { token.find("=")? } catch { NotFound => token.len() }
+        token[0..eq]
+    } else {
+        token
+    }
+    match flag {
+        "-h" | "--help" | "-v" | "--vers" | "--version"
+        | "--docsDir" | "--initialDocURLs" | "--excludeURLs"
+        | "--contentSelector" | "--paginationSelector" | "--excludeSelectors"
+        | "--cssStyle" | "--outputPDFFilename" | "-o"
+        | "--pdfMargin" | "--pdfFormat" | "--paperFormat"
+        | "--landscape" | "--coverTitle" | "--coverImage"
+        | "--coverSub" | "--tocTitle" | "--disableCover"
+        | "--disableTOC" | "--headerTemplate" | "--footerTemplate"
+        | "--excludeCoverPageHeaderFooter" | "--filterKeyword"
+        | "--baseUrl" | "--excludePaths" | "--restrictPaths"
+        | "--openDetail" | "--noOpenDetail" | "--noInternalLinks"
+        | "--includeSiteCss" | "--httpAuthUser" | "--httpAuthPassword"
+        | "--font" | "--maxPages" | "--timeout"
+        | "--protocolTimeout" | "--json" | "--debug"
+        | "--dumpHtml" | "--waitForRender" | "--puppeteerArgs"
+        | "--extractIframes" => true
+        _ => false
+    }
+}
+
+/// Parses CLI arguments (`std.os.args()` — note: args[0] is the first user argument in Blood).
+pub fn parse_cli_args(args: [str]) -> Result<Config, str> {
+    let cfg = Config.default()
+    if args.is_empty() {
+        cfg.show_help = true
+        return .Ok(cfg)
+    }
+
+    let i = 0u64
+    let is_docusaurus = false
+    let has_content_sel = false
+    let has_pagination_sel = false
+    let has_exclude_sels = false
+    let has_css_style = false
+
+    match args[0] {
+        "docusaurus" | "d" => {
+            cfg.subcommand = "docusaurus"
+            is_docusaurus = true
+            i = 1
+        }
+        "core" => {
+            cfg.subcommand = "core"
+            i = 1
+        }
+        _ => {}
+    }
+
+    while i < args.len() {
+        let arg = args[i]
+        let flag = arg.clone()
+        let inline_val: Option<str> = .None
+
+        if arg.starts_with("--") {
+            let eq = try { arg.find("=")? } catch { NotFound => arg.len() }
+            if eq < arg.len() {
+                flag = arg[0..eq].clone()
+                inline_val = .Some(arg[(eq + 1)..arg.len()].clone())
+            }
+        }
+
+        match flag {
+            "-h" | "--help" => {
+                cfg.show_help = true
+                return .Ok(cfg)
+            }
+            "-v" | "--vers" => {
+                cfg.show_version = true
+                return .Ok(cfg)
+            }
+            "--version" => {
+                if !is_docusaurus && inline_val.is_none() {
+                    cfg.show_version = true
+                    return .Ok(cfg)
+                }
+                let v_str = take_flag_value(args, mut i, flag, inline_val)?
+                let v = try {
+                    std.num.parse_u64(v_str)?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --version '$v_str'")
+                    std.Overflow { .. } => return .Err("invalid --version '$v_str'")
+                }
+                cfg.docusaurus_version = v
+            }
+            "--docsDir" => cfg.docs_dir = take_flag_value(args, mut i, flag, inline_val)?
+            "--initialDocURLs" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                for item in split_csv(v) {
+                    cfg.initial_doc_urls.push(item.clone())
+                }
+            }
+            "--excludeURLs" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                for item in split_csv(v) {
+                    cfg.exclude_urls.push(item.clone())
+                }
+            }
+            "--contentSelector" => {
+                cfg.content_selector = take_flag_value(args, mut i, flag, inline_val)?
+                has_content_sel = true
+            }
+            "--paginationSelector" => {
+                cfg.pagination_selector = take_flag_value(args, mut i, flag, inline_val)?
+                has_pagination_sel = true
+            }
+            "--excludeSelectors" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                let parsed_sels = split_selector_csv(v)
+                if parsed_sels.is_empty() && !has_exclude_sels {
+                    cfg.exclude_selectors = []
+                } else {
+                    for item in parsed_sels {
+                        cfg.exclude_selectors.push(item.clone())
+                    }
+                }
+                has_exclude_sels = true
+            }
+            "--cssStyle" => {
+                cfg.css_style = take_flag_value(args, mut i, flag, inline_val)?
+                has_css_style = true
+            }
+            "--outputPDFFilename" | "-o" => cfg.output_pdf_filename = take_flag_value(args, mut i, flag, inline_val)?
+            "--pdfMargin" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                cfg.margins = Margins.parse(v)?
+            }
+            "--pdfFormat" => return .Err("--pdfFormat is deprecated, use --paperFormat")
+            "--paperFormat" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                cfg.paper_format = PaperFormat.parse(v)?
+            }
+            "--landscape" => cfg.landscape = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--coverTitle" => cfg.cover_title = take_flag_value(args, mut i, flag, inline_val)?
+            "--coverImage" => cfg.cover_image = take_flag_value(args, mut i, flag, inline_val)?
+            "--coverSub" => cfg.cover_sub = take_flag_value(args, mut i, flag, inline_val)?
+            "--tocTitle" => cfg.toc_title = take_flag_value(args, mut i, flag, inline_val)?
+            "--disableCover" => cfg.disable_cover = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--disableTOC" => cfg.disable_toc = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--headerTemplate" => cfg.header_template = take_flag_value(args, mut i, flag, inline_val)?
+            "--footerTemplate" => cfg.footer_template = take_flag_value(args, mut i, flag, inline_val)?
+            "--excludeCoverPageHeaderFooter" => cfg.exclude_cover_page_header_footer = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--filterKeyword" => cfg.filter_keyword = take_flag_value(args, mut i, flag, inline_val)?
+            "--baseUrl" => cfg.base_url = take_flag_value(args, mut i, flag, inline_val)?
+            "--excludePaths" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                for item in split_csv(v) {
+                    cfg.exclude_paths.push(item.clone())
+                }
+            }
+            "--restrictPaths" => cfg.restrict_paths = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--openDetail" => cfg.open_detail = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--noOpenDetail" => cfg.open_detail = !parse_bool_flag(args, mut i, flag, inline_val)?
+            "--noInternalLinks" => cfg.no_internal_links = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--includeSiteCss" => cfg.include_site_css = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--httpAuthUser" => cfg.http_auth_user = take_flag_value(args, mut i, flag, inline_val)?
+            "--httpAuthPassword" => cfg.http_auth_password = take_flag_value(args, mut i, flag, inline_val)?
+            "--font" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                cfg.font_specs.push(parse_font_spec(v)?)
+            }
+            "--maxPages" => cfg.max_pages = parse_bounded_u64_flag(args, mut i, flag, inline_val, 1, 10_000, "")?
+            "--timeout" | "--protocolTimeout" => cfg.timeout_ms = parse_bounded_u64_flag(args, mut i, flag, inline_val, 1_000, 300_000, "ms")?
+            "--json" => cfg.json_output = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--debug" => cfg.debug = parse_bool_flag(args, mut i, flag, inline_val)?
+            "--dumpHtml" => cfg.dump_html_path = take_flag_value(args, mut i, flag, inline_val)?
+            "--waitForRender" => {
+                let _ = take_flag_value(args, mut i, flag, inline_val)?
+            }
+            "--puppeteerArgs" => {
+                let _ = take_flag_value(args, mut i, flag, inline_val)?
+                if inline_val.is_none() {
+                    while i + 1 < args.len() && !is_known_cli_flag(args[i + 1]) {
+                        i += 1
+                    }
+                }
+            }
+            "--extractIframes" => cfg.extract_iframes = parse_bool_flag(args, mut i, flag, inline_val)?
+            _ => return .Err("unknown option '$arg' (run with --help for usage)")
+        }
+
+        i += 1
+    }
+
+    if is_docusaurus {
+        let overrides = SelectorOverrides {
+            content: has_content_sel
+            pagination: has_pagination_sel
+            exclude: has_exclude_sels
+            css_style: has_css_style
+        }
+        apply_docusaurus_preset(mut cfg, overrides)?
+    }
+
+    validate_margins_for_page(cfg.margins, cfg.paper_format, cfg.landscape)?
+
+    if !cfg.docs_dir.is_empty() && !cfg.initial_doc_urls.is_empty() {
+        for seed in cfg.initial_doc_urls {
+            if is_http_url(seed) {
+                return .Err("cannot combine --docsDir with remote HTTP(S) --initialDocURLs (use relative paths like /docs/intro)")
+            }
+        }
+    }
+    if cfg.docs_dir.is_empty() && cfg.initial_doc_urls.is_empty() {
+        return .Err("missing --initialDocURLs (or --docsDir for local static build)")
+    }
+
+    .Ok(cfg)
+}
+
+pub fn usage_text() -> str {
+    """
+    docs-to-pdf v$VERSION — Pure-Blood documentation to PDF 1.7 generator (powered by bloodpdf)
+
+USAGE:
+  docs-to-pdf [core] --initialDocURLs=<urls> [options]
+  docs-to-pdf docusaurus [--version=1|2|3] (--initialDocURLs=<urls> | --docsDir=<dir>) [options]
+
+CRAWL OPTIONS:
+  --initialDocURLs <urls>        Comma-separated starting URLs (or relative paths with --docsDir)
+  --docsDir <dir>                Local static build directory (direct FS read, zero server)
+  --contentSelector <css>        CSS3 selector for main content (default: article)
+  --paginationSelector <css>     CSS3 selector for next-page link
+  --excludeSelectors <css,...>   Comma-separated CSS3 selectors to remove
+  --excludeURLs <urls>           Comma-separated URLs or paths to skip
+  --excludePaths <paths>         Comma-separated path substrings to skip
+  --restrictPaths                Only keep URLs sharing the seed URL origin and path prefix
+  --filterKeyword <keyword>      Only keep pages whose <meta name="keywords"> contains keyword
+  --baseUrl <url>                Base URL or path prefix for resolving relative links
+  --maxPages <n>                 Safety cap on crawled pages (1..10000, default: 500)
+  --timeout, --protocolTimeout   HTTP request timeout in ms (1000..300000, default: 30000)
+  --httpAuthUser <user>          HTTP Basic Auth username (or DOCS_TO_PDF_HTTP_AUTH_USER env)
+  --httpAuthPassword <pass>      HTTP Basic Auth password (or DOCS_TO_PDF_HTTP_AUTH_PASSWORD env)
+
+DOCUMENT & PDF OPTIONS:
+  -o, --outputPDFFilename <file> Output PDF path (default: docs-to-pdf.pdf)
+  --paperFormat <fmt>            A0-A6, Letter, Legal, Tabloid, Ledger (default: A4)
+  --landscape                    Landscape orientation
+  --pdfMargin <t,r,b,l>          Margins (1/2/3/4 values; px default, or mm/cm/in/pt)
+  --coverTitle <title>           Cover page title
+  --coverSub <subtitle>          Cover page subtitle
+  --coverImage <src>             Cover image URL or local path (PNG, JPEG, or crisp inline SVG)
+  --tocTitle <title>             Table of contents title (default: "Table of contents:")
+  --disableCover                 Omit cover page
+  --disableTOC                   Omit table of contents
+  --headerTemplate <text>        Running page header (supports {title}, {page}, {pages})
+  --footerTemplate <text>        Running page footer (supports {title}, {page}, {pages})
+  --excludeCoverPageHeaderFooter Hide header/footer on cover via native CSS @page :first
+  --cssStyle <css>               Custom CSS appended after print stylesheet
+  --includeSiteCss               Also inline remote site <link rel="stylesheet"> CSS
+  --font <family=path.ttf>       Register custom TrueType font (repeatable)
+  --openDetail / --noOpenDetail  Expand <details> elements (default: open)
+  --extractIframes               Inline same-origin <iframe src> and srcdoc content
+  --noInternalLinks              Keep cross-page links as external URLs
+
+DIAGNOSTICS:
+  --json                         Print JSON telemetry summary to stdout
+  --debug                        Verbose crawl & render diagnostics
+  --dumpHtml <file>              Write assembled HTML before PDF rendering
+  -v, --vers                     Show version
+  -h, --help                     Show this help
+"""
+}

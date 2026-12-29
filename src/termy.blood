@@ -1,0 +1,424 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Termynal (`<div class="termy">`) Safe Terminal Markup Renderer
+// Parses FastAPI / MkDocs Material Termynal blocks through a strict inline
+// styling allowlist (`<font color>`, `<span style>`, `<u/b/i>`) with a
+// bounded LIFO tag stack, background-color propagation for badges, and zero
+// intermediate tag-string allocations.
+// ============================================================================
+
+priv const MAX_TERMY_TAG_SCAN: u64 = 256
+priv const MAX_TERMY_DEPTH: u64 = 32
+
+@derive(Copy, Eq)
+priv enum TermyTag {
+    Span
+    U
+    B
+    I
+}
+
+priv fn TermyTag.close_str(t: TermyTag) -> str {
+    match t {
+        .Span => "</span>"
+        .U => "</u>"
+        .B => "</b>"
+        .I => "</i>"
+    }
+}
+
+priv fn is_safe_termy_color(val: str) -> bool {
+    let t = val.trim()
+    if t.is_empty() || t.len() > 24 {
+        return false
+    }
+    if t.byte(0) == '#' {
+        if t.len() != 4 && t.len() != 7 && t.len() != 9 {
+            return false
+        }
+        for i in 1..t.len() {
+            if !is_ascii_hex_digit(t.byte(i)) {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_termy_keyword(val: str) -> bool {
+    let t = val.trim()
+    if t.is_empty() || t.len() > 24 {
+        return false
+    }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Lifts dark Tango ANSI foreground hex colors so terminal text remains high-contrast
+/// on our dark `.dtp-termy` background (`#131822`) without altering badge backgrounds.
+priv fn lift_termy_fg_color(val: str) -> str {
+    if val.len() != 7 || val.byte(0) != '#' {
+        return val.clone()
+    }
+    if eq_ascii_ci(val, "#4e9a06") { return "#4ade80" }
+    if eq_ascii_ci(val, "#3465a4") { return "#60a5fa" }
+    if eq_ascii_ci(val, "#75507b") { return "#c084fc" }
+    if eq_ascii_ci(val, "#ad7fa8") { return "#e879f9" }
+    if eq_ascii_ci(val, "#06989a") { return "#2dd4bf" }
+    if eq_ascii_ci(val, "#cc0000") { return "#f87171" }
+    if eq_ascii_ci(val, "#c4a000") { return "#facc15" }
+    val.clone()
+}
+
+priv fn sanitize_termy_style(raw: str, has_inherited_bg: bool) -> str {
+    let has_bg = has_inherited_bg || contains_ascii_ci(raw, "background-color:")
+    let out = std.bytes.Bytes.new()
+    for part in raw.split(";") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let colon_opt: Option<u64> = try { .Some(trimmed.find(":")?) } catch { NotFound => .None }
+        let .Some(cpos) = colon_opt else {
+            continue
+        }
+        let prop = std.text.ascii_lower_str(trimmed[0..cpos].trim())
+        let val = trimmed[(cpos + 1)..trimmed.len()].trim()
+        let allowed = match prop {
+            "color" | "background-color" => is_safe_termy_color(val)
+            "font-weight" | "font-style" | "text-decoration" | "text-decoration-style" => is_safe_termy_keyword(val)
+            _ => false
+        }
+        if allowed {
+            if !out.is_empty() {
+                out.push_byte(';')
+            }
+            out.push_str(prop)
+            out.push_byte(':')
+            if prop == "color" && !has_bg {
+                out.push_str(lift_termy_fg_color(val))
+            } else {
+                out.push_str(val)
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn collect_termy_text(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes.Bytes, depth: u64) {
+    if depth > 64 {
+        return
+    }
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    let n = tree.nodes[idx]
+    match n.kind {
+        bloodpdf.NodeKind.Comment => return
+        bloodpdf.NodeKind.Text => {
+            dom_push_node_text(tree, idx, mut out)
+            return
+        }
+        bloodpdf.NodeKind.Element => {
+            let tid = n.tag_id.to_u64()
+            if tid < tree.tag_pool.len() && is_dropped_tag(tree.tag_pool[tid]) {
+                return
+            }
+        }
+        _ => {}
+    }
+    let cid = n.first_child
+    while cid != bloodpdf.DOM_NONE {
+        collect_termy_text(tree, cid, mut out, depth + 1)
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        cid = tree.nodes[cidx].next_sibling
+    }
+}
+
+priv fn extract_termy_bg_color(safe_style: str) -> str {
+    for part in safe_style.split(";") {
+        let t = part.trim()
+        if matches_ascii_at(t, 0, "background-color:") {
+            return t[17..t.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn extract_termy_attr_value(tag_inner: str, find_style: bool) -> Option<str> {
+    let n = tag_inner.len()
+    let i = 0u64
+    let needle = if find_style { "style" } else { "color" }
+    let nlen = needle.len()
+    while i < n && !is_ascii_ws(tag_inner.byte(i)) {
+        i += 1
+    }
+    let in_q = 0u8
+    while i < n {
+        let c = tag_inner.byte(i)
+        if in_q != 0u8 {
+            if c == in_q {
+                in_q = 0u8
+            }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            in_q = c
+            i += 1
+            continue
+        }
+        if i > 0 && i + nlen < n && is_ascii_ws(tag_inner.byte(i - 1)) && matches_ascii_at(tag_inner, i, needle) {
+            let j = i + nlen
+            while j < n && is_ascii_ws(tag_inner.byte(j)) {
+                j += 1
+            }
+            if j < n && tag_inner.byte(j) == '=' {
+                j += 1
+                while j < n && is_ascii_ws(tag_inner.byte(j)) {
+                    j += 1
+                }
+                if j >= n {
+                    return .None
+                }
+                let q = tag_inner.byte(j)
+                if q == '"' || q == '\'' {
+                    j += 1
+                    let vstart = j
+                    while j < n && tag_inner.byte(j) != q {
+                        j += 1
+                    }
+                    return .Some(tag_inner[vstart..j].clone())
+                }
+                let vstart = j
+                while j < n && !is_ascii_ws(tag_inner.byte(j)) && tag_inner.byte(j) != '/' {
+                    j += 1
+                }
+                return .Some(tag_inner[vstart..j].clone())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
+    let n = raw.len()
+    let i = 0u64
+    let run_start = 0u64
+    let open_stack: Vec<TermyTag> = []
+    let bg_stack: Vec<Option<str>> = []
+
+    while i < n {
+        if raw.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let close_opt: Option<u64> = .None
+        let limit = if i + MAX_TERMY_TAG_SCAN < n { i + MAX_TERMY_TAG_SCAN } else { n }
+        let k = i + 1
+        let in_q = 0u8
+        while k < limit {
+            let ck = raw.byte(k)
+            if in_q != 0u8 {
+                if ck == in_q {
+                    in_q = 0u8
+                }
+            } else if ck == '"' || ck == '\'' {
+                in_q = ck
+            } else if ck == '>' {
+                close_opt = .Some(k)
+                break
+            } else if ck == '<' {
+                break
+            }
+            k += 1
+        }
+        let .Some(end_gt) = close_opt else {
+            i += 1
+            continue
+        }
+        let inner = raw[(i + 1)..end_gt].trim()
+        let handled = false
+
+        if inner.starts_with("/") {
+            let close_tag: Option<TermyTag> = if eq_ascii_ci(inner, "/font") || eq_ascii_ci(inner, "/span") {
+                .Some(.Span)
+            } else if eq_ascii_ci(inner, "/u") {
+                .Some(.U)
+            } else if eq_ascii_ci(inner, "/b") {
+                .Some(.B)
+            } else if eq_ascii_ci(inner, "/i") {
+                .Some(.I)
+            } else {
+                .None
+            }
+            if close_tag is .Some(ct) {
+                handled = true
+                if i > run_start {
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
+                }
+                if !open_stack.is_empty() && open_stack[open_stack.len() - 1] == ct {
+                    let _ = try { open_stack.pop()? } catch { NotFound => TermyTag.Span }
+                    if ct == .Span && !bg_stack.is_empty() {
+                        let _ = try { bg_stack.pop()? } catch { NotFound => .None }
+                    }
+                    out.push_str(TermyTag.close_str(ct))
+                }
+            }
+        } else if !inner.is_empty() {
+            let t_end = 0u64
+            while t_end < inner.len() && !is_ascii_ws(inner.byte(t_end)) {
+                t_end += 1
+            }
+            let tname = inner[0..t_end]
+            let at_limit = open_stack.len() >= MAX_TERMY_DEPTH
+            if eq_ascii_ci(tname, "u") {
+                handled = true
+                if i > run_start {
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
+                }
+                if !at_limit {
+                    open_stack.push(.U)
+                    let inherited_bg_present = !bg_stack.is_empty() && (bg_stack[bg_stack.len() - 1] is .Some(_))
+                    let safe_st = if extract_termy_attr_value(inner, true) is .Some(st) { sanitize_termy_style(st, inherited_bg_present) } else { "" }
+                    if !safe_st.is_empty() {
+                        out.push_str("<u style=\"")
+                        out.push_str(safe_st)
+                        out.push_str("\">")
+                    } else {
+                        out.push_str("<u>")
+                    }
+                }
+            } else if eq_ascii_ci(tname, "b") {
+                handled = true
+                if i > run_start {
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
+                }
+                if !at_limit {
+                    open_stack.push(.B)
+                    out.push_str("<b>")
+                }
+            } else if eq_ascii_ci(tname, "i") {
+                handled = true
+                if i > run_start {
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
+                }
+                if !at_limit {
+                    open_stack.push(.I)
+                    out.push_str("<i>")
+                }
+            } else if eq_ascii_ci(tname, "font") {
+                handled = true
+                if i > run_start {
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
+                }
+                if !at_limit {
+                    let inherited_bg: Option<str> = if !bg_stack.is_empty() { bg_stack[bg_stack.len() - 1].clone() } else { .None }
+                    open_stack.push(.Span)
+                    bg_stack.push(inherited_bg.clone())
+                    if extract_termy_attr_value(inner, false) is .Some(col) && is_safe_termy_color(col) {
+                        out.push_str("<span style=\"")
+                        if inherited_bg is .Some(bg) {
+                            out.push_str("background-color:")
+                            out.push_str(bg)
+                            out.push_byte(';')
+                        }
+                        let fg = if inherited_bg is .Some(_) {
+                            col.trim().clone()
+                        } else {
+                            lift_termy_fg_color(col.trim())
+                        }
+                        out.push_str("color:")
+                        out.push_str(fg)
+                        out.push_str("\">")
+                    } else {
+                        out.push_str("<span>")
+                    }
+                }
+            } else if eq_ascii_ci(tname, "span") {
+                handled = true
+                if i > run_start {
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
+                }
+                if !at_limit {
+                    let inherited_bg: Option<str> = if !bg_stack.is_empty() { bg_stack[bg_stack.len() - 1].clone() } else { .None }
+                    let safe_st = if extract_termy_attr_value(inner, true) is .Some(st) { sanitize_termy_style(st, inherited_bg is .Some(_)) } else { "" }
+                    let own_bg = extract_termy_bg_color(safe_st)
+                    let eff_bg: Option<str> = if !own_bg.is_empty() { .Some(own_bg) } else { inherited_bg }
+                    open_stack.push(.Span)
+                    bg_stack.push(eff_bg)
+                    if !safe_st.is_empty() {
+                        out.push_str("<span style=\"")
+                        out.push_str(safe_st)
+                        out.push_str("\">")
+                    } else {
+                        out.push_str("<span>")
+                    }
+                }
+            }
+        }
+
+        if handled {
+            i = end_gt + 1
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+
+    if run_start < n {
+        push_escaped_html_text_rich(mut out, raw[run_start..n])
+    }
+    while !open_stack.is_empty() {
+        let tag = try { open_stack.pop()? } catch { NotFound => break }
+        out.push_str(TermyTag.close_str(tag))
+    }
+}
+
+/// Emits a Termynal (`<div class="termy">`) DOM subtree as a styled macOS terminal window
+/// (`● ● ●  bash`) wrapping `<pre><code>...` with safe inline styling and vector emojis.
+/// Returns `true` when non-empty content was emitted.
+pub fn emit_termy_block(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes.Bytes) -> bool {
+    let tbuf = std.bytes.Bytes.new()
+    collect_termy_text(tree, node_id, mut tbuf, 0)
+    let termy_raw = std.bytes.Bytes.into_str_lossy(move tbuf).trim()
+    if termy_raw.is_empty() {
+        return false
+    }
+    let cleaned = if termy_raw.contains("\r") {
+        termy_raw.replace("\r", "")
+    } else {
+        termy_raw
+    }
+    let decoded_quotes = if cleaned.contains("&") {
+        cleaned
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&quot;", "\"")
+    } else {
+        cleaned
+    }
+    out.push_str("<div class=\"termy dtp-termy\"><div class=\"dtp-termy-bar\"><span class=\"dtp-termy-dots\"><svg viewBox=\"0 0 46 12\" width=\"36\" height=\"9\"><circle cx=\"6\" cy=\"6\" r=\"4.2\" fill=\"#e15b64\"/><circle cx=\"21\" cy=\"6\" r=\"4.2\" fill=\"#f5c23b\"/><circle cx=\"36\" cy=\"6\" r=\"4.2\" fill=\"#43c747\"/></svg></span><span class=\"dtp-termy-title\">bash</span><span class=\"dtp-termy-spacer\"></span></div><pre><code>")
+    emit_safe_termy_html(mut out, decoded_quotes)
+    out.push_str("</code></pre></div>")
+    true
+}

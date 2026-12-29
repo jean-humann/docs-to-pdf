@@ -1,0 +1,508 @@
+namespace docs_to_pdf
+
+/// ASCII whitespace predicate (space, tab, LF, CR, FF).
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+/// ASCII hexadecimal digit predicate (`0-9`, `a-f`, `A-F`).
+pub fn is_ascii_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// ASCII CSS identifier character predicate (`a-z`, `A-Z`, `0-9`, `-`, `_`).
+pub fn is_css_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_'
+}
+
+/// Zero-allocation ASCII case-insensitive string equality.
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 'A' && ba <= 'Z' { ba + 32u8 } else { ba }
+        let lb = if bb >= 'A' && bb <= 'Z' { bb + 32u8 } else { bb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be lowercase ASCII).
+pub fn contains_ascii_ci(haystack: str, needle_lower: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle_lower.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let first_lo = needle_lower.byte(0)
+    let first_hi = if first_lo >= 'a' && first_lo <= 'z' { first_lo - 32u8 } else { first_lo }
+    let last = hlen - nlen
+    let p = 0u64
+    while p <= last {
+        let b = haystack.byte(p)
+        if b == first_lo || b == first_hi {
+            let ok = for k in 1..nlen {
+                let c = haystack.byte(p + k)
+                let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+                if lc != needle_lower.byte(k) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                return true
+            }
+        }
+        p += 1
+    }
+    false
+}
+
+/// Lowercase ASCII slug: keep [a-z0-9], collapse runs of other characters to '-',
+/// trim leading/trailing dashes, and cap at `max_len` bytes.
+pub fn slugify(value: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if value.len() < max_len { value.len() } else { max_len })
+    let prev_dash = true
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        let is_alnum = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')
+        if is_alnum {
+            if out.len() < max_len {
+                out.push_byte(lower)
+                prev_dash = false
+            }
+        } else if !prev_dash && out.len() < max_len {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let raw = std.bytes.Bytes.into_str_lossy(move out)
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '-' {
+        end -= 1
+    }
+    if end == raw.len() {
+        return raw
+    }
+    raw[0..end].clone()
+}
+
+/// Resolves a potentially relative `href` against an already-parsed base `std.url.Url`.
+pub fn resolve_url_with_base(base: std.url.Url, href: str) -> Option<std.url.Url> {
+    let trimmed = href.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let resolved = try {
+        std.url.Url.resolve(base, trimmed)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(resolved)
+}
+
+/// Resolves a potentially relative `href` against `base_url`.
+pub fn resolve_url(base_url: str, href: str) -> Option<str> {
+    let trimmed = href.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let resolved = try {
+        std.url.resolve(base_url, trimmed)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(resolved.href())
+}
+
+/// Strips embedded `user:pass@` credentials from an HTTP(S) URL for safe logging,
+/// error reporting, warnings, and PDF hyperlink emission.
+pub fn redact_url(raw_url: str) -> str {
+    let scheme_end = try {
+        raw_url.find("://")?
+    } catch {
+        NotFound => return raw_url.clone()
+    }
+    let auth_start = scheme_end + 3
+    let n = raw_url.len()
+    let authority_end = n
+    let at_pos = n
+    let i = auth_start
+    while i < n {
+        let b = raw_url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            authority_end = i
+            break
+        }
+        if b == '@' {
+            at_pos = i
+        }
+        i += 1
+    }
+    if at_pos >= authority_end {
+        return raw_url.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_str(raw_url[0..auth_start])
+    out.push_str(raw_url[(at_pos + 1)..n])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Strips any `#fragment` from a URL string.
+pub fn strip_fragment(url: str) -> str {
+    let idx = try {
+        url.find("#")?
+    } catch {
+        NotFound => return url.clone()
+    }
+    url[0..idx].clone()
+}
+
+/// Extracts the fragment (without `#`), or `""` if none.
+pub fn extract_fragment(href: str) -> str {
+    let idx = try {
+        href.find("#")?
+    } catch {
+        NotFound => return ""
+    }
+    href[(idx + 1)..href.len()].clone()
+}
+
+/// Returns the pathname component of a URL (or `""` on parse error).
+pub fn url_pathname(url: str) -> str {
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => return ""
+    }
+    parsed.path.clone()
+}
+
+/// Canonical page key for same-site HTTP(S) documentation links (issue #336)
+/// using a pre-parsed `base` URL (zero repeated base parsing).
+pub fn normalize_page_key_with_base(href: str, base: std.url.Url, base_origin: str) -> Option<str> {
+    let trimmed = href.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let target = try {
+        std.url.Url.resolve(base, trimmed)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if target.scheme != "http" && target.scheme != "https" {
+        return .None
+    }
+    if target.origin() != base_origin {
+        return .None
+    }
+    .Some(canonicalize_path(target.path))
+}
+
+/// Canonical page key for same-site HTTP(S) documentation links (issue #336).
+/// Returns `None` for bare `#fragments`, cross-origin URLs, or non-http(s) schemes.
+pub fn normalize_page_key(href: str, base_url: str) -> Option<str> {
+    let trimmed = href.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let base = try {
+        std.url.parse(base_url)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let base_origin = base.origin()
+    normalize_page_key_with_base(trimmed, base, base_origin)
+}
+
+/// Canonicalizes a documentation path: lowercased, strips `.html`, `/index`, trailing `/`.
+pub fn canonicalize_path(raw_path: str) -> str {
+    let p = std.text.ascii_lower_str(raw_path)
+    let end = p.len()
+    if end >= 5 && p[(end - 5)..end] == ".html" {
+        end -= 5
+    }
+    if end >= 6 && p[(end - 6)..end] == "/index" {
+        end -= 6
+    }
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return "/"
+    }
+    if end == p.len() {
+        return p
+    }
+    p[0..end].clone()
+}
+
+/// Safe element-id prefix from a canonical page key (`/docs/intro` -> `docs-intro`, `/` -> `root`).
+pub fn build_page_slug(page_key: str) -> str {
+    let s = slugify(page_key, 40)
+    if s.is_empty() {
+        return "root"
+    }
+    s
+}
+
+/// Returns the origin (`scheme://host[:port]`) of an HTTP(S) URL, or `""` on error.
+pub fn url_origin(url: str) -> str {
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => return ""
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return ""
+    }
+    parsed.origin()
+}
+
+/// Returns true if a URL targets loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_origin(url: str) -> bool {
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => return false
+    }
+    let h = std.text.ascii_lower_str(parsed.host)
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "127.0.0.1"
+        || h.starts_with("127.")
+        || h == "[::1]"
+        || h == "::1"
+}
+
+/// Returns true for link-local / cloud metadata / unspecified hosts that must NEVER
+/// be fetched even when private-network mode is enabled for localhost/LAN docs.
+pub fn is_blocked_metadata_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host)
+    if h.is_empty() {
+        return true
+    }
+    if h == "0.0.0.0"
+        || h == "[::]"
+        || h == "::"
+        || h == "[::0]"
+        || h == "::0"
+        || h == "metadata.google.internal"
+        || h.ends_with(".metadata.google.internal")
+    {
+        return true
+    }
+    if h.starts_with("169.254.") {
+        return true
+    }
+    // Strip IPv6 brackets for prefix checks (link-local fe80::/10 & IPv4-mapped metadata/unspecified)
+    let stripped = if h.starts_with("[") {
+        let end = if h.ends_with("]") && h.len() > 1 { h.len() - 1 } else { h.len() }
+        h[1..end]
+    } else {
+        h[0..h.len()]
+    }
+    if stripped.starts_with("::ffff:169.254.")
+        || stripped.starts_with("::ffff:a9fe:")
+        || stripped == "::ffff:0.0.0.0"
+        || stripped == "::ffff:0:0"
+        || stripped == "fd00:ec2::254"
+    {
+        return true
+    }
+    if stripped.len() >= 3 && stripped.byte(0) == 'f' && stripped.byte(1) == 'e' {
+        let c2 = stripped.byte(2)
+        if c2 == '8' || c2 == '9' || c2 == 'a' || c2 == 'b' {
+            return true
+        }
+    }
+    false
+}
+
+/// UTF-8 safe byte-by-byte ASCII case-insensitive match of `needle_lower` at byte offset `pos`.
+/// Never slices `s`, so it can never panic on multi-byte UTF-8 codepoints.
+pub fn matches_ascii_at(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    for k in 0..nlen {
+        let b = s.byte(pos + k)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != needle_lower.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Percent-decodes a URL pathname (`%20` -> space, UTF-8 sequences preserved).
+pub fn percent_decode_path(raw: str) -> str {
+    if !raw.contains("%") {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        if raw.byte(i) == '%' && i + 2 < n {
+            match (hex_nibble(raw.byte(i + 1)), hex_nibble(raw.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+                _ => {}
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_rfc1918_172(h: str) -> bool {
+    if !h.starts_with("172.") {
+        return false
+    }
+    let rest = h[4..h.len()]
+    let dot = try { rest.find(".")? } catch { NotFound => return false }
+    let octet = try {
+        std.num.parse_u64(rest[0..dot])?
+    } catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    octet >= 16 && octet <= 31
+}
+
+/// Returns `(needs_allow_http, needs_allow_private_ips)` for a list of seed URLs
+/// so the HTTP reactor stays fail-closed for public HTTPS sites.
+pub fn transport_policy_for_urls(urls: [str]) -> (bool, bool) {
+    let allow_http = false
+    let allow_private = false
+    for u in urls {
+        let parsed = try {
+            std.url.parse(u)?
+        } catch {
+            std.Malformed { .. } => continue
+        }
+        if is_blocked_metadata_host(parsed.host) {
+            continue
+        }
+        if parsed.scheme == "http" {
+            allow_http = true
+        }
+        let h = std.text.ascii_lower_str(parsed.host)
+        let is_single_label = !h.is_empty() && !h.contains(".") && !h.contains(":")
+        if h == "localhost"
+            || h.ends_with(".localhost")
+            || h == "127.0.0.1"
+            || h == "[::1]"
+            || h == "::1"
+            || h.starts_with("127.")
+            || h.starts_with("10.")
+            || h.starts_with("192.168.")
+            || is_rfc1918_172(h)
+            || h.starts_with("[fc")
+            || h.starts_with("[fd")
+            || (h.contains(":") && (h.starts_with("fc") || h.starts_with("fd")))
+            || h.ends_with(".local")
+            || is_single_label
+        {
+            allow_private = true
+        }
+    }
+    (allow_http, allow_private)
+}
+
+/// Whether an asset URL should be fetched (filters out data:, mailto:, javascript:, pdfs,
+/// fragments, and link-local/cloud metadata endpoints).
+pub fn is_fetchable_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return false
+    }
+    let is_http = matches_ascii_at(trimmed, 0, "http://") || matches_ascii_at(trimmed, 0, "https://")
+    if !is_http {
+        return false
+    }
+    let clean = strip_fragment(trimmed)
+    let q_idx = try { clean.find("?")? } catch { NotFound => clean.len() }
+    if q_idx >= 4 && matches_ascii_at(clean, q_idx - 4, ".pdf") {
+        return false
+    }
+    let parsed = try {
+        std.url.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => return false
+    }
+    if is_blocked_metadata_host(parsed.host) {
+        return false
+    }
+    true
+}
+
+/// Returns true when two HTTP(S) URLs share the exact same origin (scheme + host + port).
+pub fn is_same_origin(url_a: str, url_b: str) -> bool {
+    let a = try { std.url.parse(url_a)? } catch { std.Malformed { .. } => return false }
+    let b = try { std.url.parse(url_b)? } catch { std.Malformed { .. } => return false }
+    if (a.scheme != "http" && a.scheme != "https") || (b.scheme != "http" && b.scheme != "https") {
+        return false
+    }
+    a.origin() == b.origin()
+}
+
+/// Returns true if a string looks like an HTTP(S) URL rather than a local file path.
+pub fn is_http_url(s: str) -> bool {
+    let trimmed = s.trim()
+    matches_ascii_at(trimmed, 0, "http://") || matches_ascii_at(trimmed, 0, "https://")
+}
+
+/// Infers a MIME type from a URL or file path extension.
+pub fn mime_from_path(path_or_url: str) -> str {
+    let clean = strip_fragment(path_or_url)
+    let q_idx = try {
+        clean.find("?")?
+    } catch {
+        NotFound => clean.len()
+    }
+    if q_idx >= 4 && matches_ascii_at(clean, q_idx - 4, ".png") { return "image/png" }
+    if (q_idx >= 4 && matches_ascii_at(clean, q_idx - 4, ".jpg"))
+        || (q_idx >= 5 && matches_ascii_at(clean, q_idx - 5, ".jpeg"))
+    {
+        return "image/jpeg"
+    }
+    if q_idx >= 4 && matches_ascii_at(clean, q_idx - 4, ".svg") { return "image/svg+xml" }
+    if q_idx >= 4 && matches_ascii_at(clean, q_idx - 4, ".gif") { return "image/gif" }
+    if q_idx >= 5 && matches_ascii_at(clean, q_idx - 5, ".webp") { return "image/webp" }
+    if q_idx >= 4 && matches_ascii_at(clean, q_idx - 4, ".css") { return "text/css" }
+    if (q_idx >= 5 && matches_ascii_at(clean, q_idx - 5, ".html"))
+        || (q_idx >= 4 && matches_ascii_at(clean, q_idx - 4, ".htm"))
+    {
+        return "text/html"
+    }
+    if q_idx >= 4 && matches_ascii_at(clean, q_idx - 4, ".ttf") { return "font/ttf" }
+    "application/octet-stream"
+}

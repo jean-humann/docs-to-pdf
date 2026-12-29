@@ -1,0 +1,1183 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Documentation Site Crawler & Concurrent Asset Hydrator
+// Supports live HTTP(S) crawling (with parallel seed prefetch + single-wave
+// asset hydration) and zero-server --docsDir filesystem crawling (O(1) DOM RAM).
+// ============================================================================
+
+priv const MAX_WAVE2_IMAGES: u64 = 2_000
+priv const MAX_WAVE2_CSS: u64 = 64
+priv const MAX_WAVE2_IFRAMES: u64 = 128
+priv const MAX_INLINED_ASSET_BYTES: u64 = 256 * 1024 * 1024
+priv const MAX_SITE_CSS_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_INLINED_IFRAME_BYTES: u64 = 32 * 1024 * 1024
+priv const MAX_INLINE_STYLE_BLOCKS: u64 = 128
+priv const MAX_INLINE_STYLE_BYTES: u64 = 512 * 1024
+priv const HTTP_BATCH_CONCURRENCY: u64 = 16
+priv const MAX_SIDEBAR_PREFETCH_WAVE: u64 = 32
+
+pub struct CrawledPage {
+    pub url: str
+    pub title: str
+    pub content_html: str
+}
+
+pub struct CrawlResult {
+    pub pages: Vec<CrawledPage>
+    pub site_css: str
+    pub html_attrs: str
+    pub body_attrs: str
+    pub cover_image_html: str
+    pub pages_visited: u64
+    pub pages_kept: u64
+    pub assets_inlined: u64
+    pub warnings: Vec<str>
+}
+
+priv fn canonical_visit_key(url: str) -> str {
+    let clean = strip_fragment(url)
+    // Fast path for synthetic `http://docs.local/...` URLs without full RFC 3986 parse
+    if clean.starts_with("http://docs.local") {
+        let rest = clean[17..clean.len()]
+        if rest.is_empty() {
+            return "http://docs.local/"
+        }
+        if rest.byte(0) == '/' {
+            let q_idx = try { rest.find("?")? } catch { NotFound => rest.len() }
+            let path = canonicalize_path(rest[0..q_idx].clone())
+            if q_idx + 1 < rest.len() {
+                let q = rest[(q_idx + 1)..rest.len()]
+                return "http://docs.local$path?$q"
+            }
+            return "http://docs.local$path"
+        }
+    }
+    let parsed = try {
+        std.url.parse(clean)?
+    } catch {
+        std.Malformed { .. } => return clean
+    }
+    let origin = parsed.origin()
+    let path = canonicalize_path(parsed.path)
+    if parsed.query is .Some(q) && !q.is_empty() {
+        return "$origin$path?$q"
+    }
+    "$origin$path"
+}
+
+pub struct PageScope {
+    pub page_url: str
+    pub raw_url: str
+    pub seed_url: str
+    pub seed_path_prefix: str
+}
+
+priv fn is_url_allowed_for_seed(scope: PageScope, cfg: Config) -> bool {
+    let page_url = scope.page_url
+    let raw_url = scope.raw_url
+    let seed_url = scope.seed_url
+    let seed_path_prefix = scope.seed_path_prefix
+    let pathname = url_pathname(page_url)
+    let canon_page = canonicalize_path(pathname)
+    let canon_raw = if raw_url == page_url { canon_page.clone() } else { canonicalize_path(url_pathname(raw_url)) }
+    let page_origin = url_origin(page_url)
+    let raw_origin = if raw_url == page_url { page_origin.clone() } else { url_origin(raw_url) }
+
+    for ex in cfg.exclude_urls {
+        let ex_clean = strip_fragment(ex)
+        if ex == page_url || ex_clean == page_url || ex == raw_url || ex_clean == raw_url {
+            return false
+        }
+        if is_http_url(ex_clean) {
+            let ex_origin = url_origin(ex_clean)
+            let ex_canon = canonicalize_path(url_pathname(ex_clean))
+            if (ex_origin == page_origin && ex_canon == canon_page)
+                || (ex_origin == raw_origin && ex_canon == canon_raw)
+            {
+                return false
+            }
+        } else if ex_clean.starts_with("/") {
+            let ex_canon = canonicalize_path(ex_clean)
+            if ex_canon == canon_page || ex_canon == canon_raw {
+                return false
+            }
+        }
+    }
+    for ex_path in cfg.exclude_paths {
+        if !ex_path.is_empty() && (pathname.contains(ex_path) || canon_page.contains(ex_path)) {
+            return false
+        }
+    }
+    if cfg.restrict_paths && !seed_path_prefix.is_empty() {
+        if !seed_url.is_empty() {
+            let seed_origin = url_origin(seed_url)
+            if !seed_origin.is_empty() && page_origin != seed_origin {
+                return false
+            }
+        }
+        let canon_seed = canonicalize_path(seed_path_prefix)
+        if canon_seed != "/" {
+            let exact = canon_page == canon_seed || canon_raw == canon_seed
+            let under = canon_page.starts_with("$canon_seed/") || canon_raw.starts_with("$canon_seed/")
+            if !exact && !under {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Checks whether a crawled page should be kept given exclusion & scope filters
+/// (enforcing origin parity on `--restrictPaths` when `seed_url` is provided).
+pub fn is_page_kept_for_seed(
+    scope: PageScope,
+    tree: bloodpdf.DomTree,
+    cfg: Config,
+) -> bool {
+    if !is_url_allowed_for_seed(scope, cfg) {
+        return false
+    }
+    if !cfg.filter_keyword.is_empty() && !match_filter_keyword(tree, cfg.filter_keyword) {
+        return false
+    }
+    true
+}
+
+priv fn resolve_content_root(
+    tree: bloodpdf.DomTree,
+    compiled_content: CompiledSelectorSet,
+    selector_label: str,
+    page_label: str,
+    mut warnings: Vec<str>,
+) -> u32 {
+    match query_first_compiled(tree, tree.root, compiled_content) {
+        .Some(id) => id
+        .None => {
+            warnings.push("contentSelector '$selector_label' did not match on '$page_label'; falling back to <body>")
+            bloodpdf.dom_find_body(tree)
+        }
+    }
+}
+
+priv struct InlineStyleCollector {
+    blocks: Vec<str>
+    seen: Set<str>
+    bytes: u64
+}
+
+priv fn InlineStyleCollector.new() -> InlineStyleCollector {
+    InlineStyleCollector {
+        blocks: []
+        seen: Set.new<str>()
+        bytes: 0
+    }
+}
+
+priv fn InlineStyleCollector.add_all(mut col: InlineStyleCollector, inline_styles: [str]) {
+    for raw_style in inline_styles {
+        if !col.seen.contains(raw_style)
+            && col.blocks.len() < MAX_INLINE_STYLE_BLOCKS
+            && col.bytes + raw_style.len() <= MAX_INLINE_STYLE_BYTES
+        {
+            col.seen.insert(raw_style.clone())
+            col.bytes += raw_style.len() + 1
+            col.blocks.push(raw_style.clone())
+        }
+    }
+}
+
+priv struct RawCrawledEntry {
+    url: str
+    doc_base: str
+    title: str
+    tree: bloodpdf.DomTree
+    content_root: u32
+}
+
+/// Extracts light-compatible CSS `@import` stylesheet URLs resolved against `css_base_url`,
+/// skipping `@import` inside comments, dark/print media queries, and pure webfont CDNs.
+priv fn extract_css_import_urls(css: str, css_base_url: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    if !contains_ascii_ci(css, "@import") {
+        return urls
+    }
+    let n = css.len()
+    let i = 0u64
+    while i + 7 < n && urls.len() < 16 {
+        let b = css.byte(i)
+        if b == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            i = skip_css_comment(css, i, n)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            i = skip_css_string(css, i, n)
+            continue
+        }
+        if b == '@' && matches_ascii_at(css, i, "@import") {
+            let p = i + 7
+            while p < n && is_ascii_ws(css.byte(p)) {
+                p += 1
+            }
+            let semi = p
+            while semi < n && css.byte(semi) != ';' {
+                let c = css.byte(semi)
+                if c == '"' || c == '\'' {
+                    semi = skip_css_string(css, semi, n)
+                    continue
+                }
+                semi += 1
+            }
+            let stmt = css[p..semi].trim()
+            let raw_url = ""
+            let rest_start = 0u64
+            if matches_ascii_at(stmt, 0, "url(") {
+                let q = 4u64
+                while q < stmt.len() && is_ascii_ws(stmt.byte(q)) { q += 1 }
+                if q < stmt.len() && (stmt.byte(q) == '"' || stmt.byte(q) == '\'') {
+                    let quote = stmt.byte(q)
+                    let ustart = q + 1
+                    let uend = ustart
+                    while uend < stmt.len() && stmt.byte(uend) != quote { uend += 1 }
+                    raw_url = stmt[ustart..uend].trim()
+                    rest_start = uend
+                    while rest_start < stmt.len() && stmt.byte(rest_start) != ')' { rest_start += 1 }
+                    if rest_start < stmt.len() { rest_start += 1 }
+                } else {
+                    let ustart = q
+                    let uend = ustart
+                    while uend < stmt.len() && stmt.byte(uend) != ')' { uend += 1 }
+                    raw_url = stmt[ustart..uend].trim()
+                    rest_start = if uend < stmt.len() { uend + 1 } else { uend }
+                }
+            } else if !stmt.is_empty() && (stmt.byte(0) == '"' || stmt.byte(0) == '\'') {
+                let quote = stmt.byte(0)
+                let uend = 1u64
+                while uend < stmt.len() && stmt.byte(uend) != quote { uend += 1 }
+                raw_url = stmt[1..uend].trim()
+                rest_start = if uend < stmt.len() { uend + 1 } else { uend }
+            }
+            let media_tail = if rest_start < stmt.len() { stmt[rest_start..stmt.len()].trim() } else { "" }
+            let skip_media = contains_ascii_ci(media_tail, "dark")
+                || contains_ascii_ci(media_tail, "print")
+                || contains_ascii_ci(media_tail, "speech")
+            let skip_webfont = contains_ascii_ci(raw_url, "fonts.googleapis.com")
+                || contains_ascii_ci(raw_url, "fonts.bunny.net")
+                || contains_ascii_ci(raw_url, "use.typekit.net")
+            if !raw_url.is_empty() && !skip_media && !skip_webfont && !matches_ascii_at(raw_url, 0, "data:") {
+                if resolve_url(css_base_url, raw_url) is .Some(resolved) {
+                    urls.push(resolved)
+                }
+            }
+            i = if semi < n { semi + 1 } else { n }
+            continue
+        }
+        i += 1
+    }
+    urls
+}
+
+/// Crawls documentation pages starting from `cfg.initial_doc_urls` over HTTP/HTTPS:
+/// - Prefetches all unique seed URLs concurrently in Wave 1 (zero body clones via `Map.remove`).
+/// - Follows same-origin `cfg.pagination_selector` with canonicalized cycle detection & graceful 404 recovery.
+/// - Hydrates all images, optional site CSS (including `@import` chains up to depth 3), optional
+///   same-origin iframes, and optional remote/data cover image concurrently in Wave 2, releasing
+///   each raw HTTP body and page `DomTree` incrementally.
+pub fn crawl_http(cfg: Config) -> CrawlResult
+    needs { http.Client, std.sys.Stdio }
+    fails { DtpError }
+{
+    let auth_header = make_basic_auth_header(cfg.http_auth_user, cfg.http_auth_password)
+    let allowed_auth_origins = Set.new<str>()
+    for seed in cfg.initial_doc_urls {
+        let orig = url_origin(seed)
+        if !orig.is_empty() {
+            allowed_auth_origins.insert(orig)
+        }
+    }
+    let compiled_excludes = compile_selectors(cfg.exclude_selectors.view_of())
+    let compiled_content = compile_selectors([cfg.content_selector.clone()])
+    let compiled_pagination = compile_selectors([cfg.pagination_selector.clone()])
+    let visited = Set.new<str>()
+    let raw_entries: Vec<Option<RawCrawledEntry>> = []
+    let all_image_urls: Vec<str> = []
+    let img_url_to_batch_idx = Map.new<str, u64>()
+    let seen_images = Set.new<str>()
+    let all_css_urls: Vec<str> = []
+    let seen_css = Set.new<str>()
+    let inline_styles = InlineStyleCollector.new()
+    let theme_html_attrs = ""
+    let theme_body_attrs = ""
+    let captured_theme_attrs = false
+    let all_iframe_urls: Vec<str> = []
+    let seen_iframes = Set.new<str>()
+    let warnings: Vec<str> = []
+    let pages_visited = 0u64
+
+    // Wave 1: Prefetch all unique seed URLs concurrently (up to max_pages), moved via Map.remove
+    let unique_seeds: Vec<str> = []
+    let prefetched_keys = Set.new<str>()
+    for seed in cfg.initial_doc_urls {
+        let clean = strip_fragment(seed)
+        let key = canonical_visit_key(clean)
+        if !prefetched_keys.contains(key) && unique_seeds.len() < cfg.max_pages {
+            prefetched_keys.insert(key)
+            unique_seeds.push(clean)
+        }
+    }
+    let seed_map = Map.new<str, Result<FetchedAsset, DtpError>>()
+    if unique_seeds.len() > 1 {
+        let batch_res = fetch_http_batch_results(
+            unique_seeds.view_of(),
+            cfg.timeout_ms,
+            auth_header,
+            allowed_auth_origins,
+            HTTP_BATCH_CONCURRENCY,
+        )
+        while !batch_res.is_empty() {
+            let r = try { batch_res.pop()? } catch { NotFound => break }
+            let seed_idx = batch_res.len()
+            if seed_idx < unique_seeds.len() {
+                seed_map.insert(canonical_visit_key(unique_seeds[seed_idx]), move r)
+            }
+        }
+    } else {
+        // Single seed was not batch-prefetched yet
+        prefetched_keys.clear()
+    }
+
+    let hit_max_pages = false
+    for seed in cfg.initial_doc_urls {
+        if hit_max_pages {
+            break
+        }
+        let seed_path = url_pathname(seed)
+        let is_seed_step = true
+        let current: Option<str> = .Some(strip_fragment(seed))
+
+        while current is .Some(url) {
+            if pages_visited >= cfg.max_pages {
+                warnings.push("reached --maxPages limit (${cfg.max_pages}); stopping crawl")
+                hit_max_pages = true
+                break
+            }
+            let visit_key = canonical_visit_key(url)
+            if !visited.insert(visit_key.clone()) {
+                if cfg.debug {
+                    std.sys.Stdio.eprintln("  skip visited: ${redact_url(url)}")
+                }
+                break
+            }
+            pages_visited += 1
+
+            if cfg.debug {
+                std.sys.Stdio.eprintln("  crawl [$pages_visited]: ${redact_url(url)}")
+            }
+
+            let fetched_res: Result<FetchedAsset, DtpError> = match seed_map.remove(visit_key) {
+                .Some(prefetched) => prefetched
+                .None => try {
+                    .Ok(fetch_http(url, cfg.timeout_ms, auth_header, allowed_auth_origins)?)
+                } catch {
+                    err => .Err(err)
+                }
+            }
+
+            let fetched = match fetched_res {
+                .Ok(a) => a
+                .Err(err) => {
+                    if is_seed_step && raw_entries.is_empty() {
+                        fail err
+                    }
+                    warnings.push("stopping chain after fetch failure: ${DtpError.describe(err)}")
+                    break
+                }
+            }
+            is_seed_step = false
+
+            let effective_url = strip_fragment(fetched.url)
+            if effective_url != url {
+                visited.insert(canonical_visit_key(effective_url))
+            }
+            let html_text = std.text.from_utf8_lossy(fetched.body.view_of())
+            let tree = bloodpdf.parse_html(html_text)
+            let doc_base = extract_document_base_url(tree, effective_url)
+
+            let raw_next = find_next_url_compiled(tree, compiled_pagination, doc_base)
+            let next_opt: Option<str> = match raw_next {
+                .Some(nu) => {
+                    if is_fetchable_url(nu) && is_same_origin(nu, effective_url) {
+                        .Some(nu)
+                    } else {
+                        warnings.push("ignored cross-origin or non-HTTP pagination link: ${redact_url(nu)}")
+                        .None
+                    }
+                }
+                .None => .None
+            }
+
+            // Speculative parallel sidebar prefetch: when the next pagination page isn't cached yet,
+            // batch-fetch it alongside upcoming same-origin sidebar links in ONE concurrent wave
+            // while keeping strict pagination traversal order and honoring --maxPages & scope filters.
+            if next_opt is .Some(next_url) && pages_visited < cfg.max_pages {
+                let next_key = canonical_visit_key(next_url)
+                if !visited.contains(next_key) && !prefetched_keys.contains(next_key) {
+                    let remaining = cfg.max_pages - pages_visited
+                    let wave_cap = if remaining < MAX_SIDEBAR_PREFETCH_WAVE { remaining } else { MAX_SIDEBAR_PREFETCH_WAVE }
+                    if wave_cap >= 2 {
+                        let prefetch_urls: Vec<str> = [next_url.clone()]
+                        let wave_seen = Set.new<str>()
+                        wave_seen.insert(next_key.clone())
+                        let sidebar_urls = extract_sidebar_urls(tree, doc_base, effective_url, wave_cap + 8)
+                        for su in sidebar_urls {
+                            if prefetch_urls.len() >= wave_cap {
+                                break
+                            }
+                            let sk = canonical_visit_key(su)
+                            if !visited.contains(sk)
+                                && !prefetched_keys.contains(sk)
+                                && wave_seen.insert(sk)
+                                && is_url_allowed_for_seed(
+                                    PageScope {
+                                        page_url: su.clone()
+                                        raw_url: su.clone()
+                                        seed_url: seed.clone()
+                                        seed_path_prefix: seed_path.clone()
+                                    },
+                                    cfg,
+                                )
+                            {
+                                prefetch_urls.push(su.clone())
+                            }
+                        }
+                        if prefetch_urls.len() >= 2 {
+                            for pu in prefetch_urls {
+                                prefetched_keys.insert(canonical_visit_key(pu))
+                            }
+                            if cfg.debug {
+                                std.sys.Stdio.eprintln("  sidebar prefetch wave: ${prefetch_urls.len()} pages")
+                            }
+                            let pf_res = fetch_http_batch_results(
+                                prefetch_urls.view_of(),
+                                cfg.timeout_ms,
+                                auth_header,
+                                allowed_auth_origins,
+                                HTTP_BATCH_CONCURRENCY,
+                            )
+                            while !pf_res.is_empty() {
+                                let r = try { pf_res.pop()? } catch { NotFound => break }
+                                let pf_idx = pf_res.len()
+                                if pf_idx < prefetch_urls.len() {
+                                    seed_map.insert(canonical_visit_key(prefetch_urls[pf_idx]), move r)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_page_kept_for_seed(
+                PageScope {
+                    page_url: effective_url.clone()
+                    raw_url: url.clone()
+                    seed_url: seed.clone()
+                    seed_path_prefix: seed_path.clone()
+                },
+                tree,
+                cfg,
+            ) {
+                let title = extract_page_title(tree)
+                let content_root = resolve_content_root(
+                    tree,
+                    compiled_content,
+                    cfg.content_selector,
+                    redact_url(effective_url),
+                    mut warnings,
+                )
+
+                let assets = collect_page_assets(tree, content_root, compiled_excludes, effective_url, cfg.extract_iframes)
+                for img_u in assets.image_urls {
+                    if is_fetchable_url(img_u) && all_image_urls.len() < MAX_WAVE2_IMAGES && seen_images.insert(img_u.clone()) {
+                        all_image_urls.push(img_u.clone())
+                    }
+                }
+
+                if cfg.include_site_css {
+                    if !captured_theme_attrs {
+                        let ta = extract_page_theme_attrs(tree)
+                        theme_html_attrs = ta.html_attrs
+                        theme_body_attrs = ta.body_attrs
+                        captured_theme_attrs = true
+                    }
+                    let page_styles = extract_page_styles(tree, doc_base)
+                    for cu in page_styles.stylesheet_urls {
+                        if is_fetchable_url(cu) && all_css_urls.len() < MAX_WAVE2_CSS && seen_css.insert(cu.clone()) {
+                            all_css_urls.push(cu.clone())
+                        }
+                    }
+                    InlineStyleCollector.add_all(mut inline_styles, page_styles.inline_styles.view_of())
+                }
+
+                if cfg.extract_iframes {
+                    for iu in assets.iframe_urls {
+                        if all_iframe_urls.len() < MAX_WAVE2_IFRAMES && seen_iframes.insert(iu.clone()) {
+                            all_iframe_urls.push(iu.clone())
+                        }
+                    }
+                }
+
+                raw_entries.push(.Some(RawCrawledEntry {
+                    url: effective_url
+                    doc_base
+                    title
+                    tree: move tree
+                    content_root
+                }))
+            }
+
+            current = next_opt
+        }
+    }
+
+    // Release any remaining Wave 1 seed buffers before Wave 2
+    seed_map.clear()
+
+    // Wave 2: Unified concurrent batch fetch for images, site CSS, same-origin iframes & remote cover image
+    let batch_urls: Vec<str> = []
+    let img_start = 0u64
+    for u in all_image_urls {
+        img_url_to_batch_idx.insert(u.clone(), batch_urls.len())
+        batch_urls.push(u.clone())
+    }
+    let img_end = batch_urls.len()
+
+    let css_start = batch_urls.len()
+    for u in all_css_urls {
+        batch_urls.push(u.clone())
+    }
+    let css_end = batch_urls.len()
+
+    let iframe_start = batch_urls.len()
+    for u in all_iframe_urls {
+        batch_urls.push(u.clone())
+    }
+    let iframe_end = batch_urls.len()
+
+    let cover_idx: Option<u64> = if !cfg.cover_image.is_empty()
+        && !matches_ascii_at(cfg.cover_image, 0, "data:")
+        && is_http_url(cfg.cover_image)
+    {
+        if img_url_to_batch_idx.lookup(cfg.cover_image) is .Some(existing_idx) {
+            .Some(existing_idx)
+        } else if is_fetchable_url(cfg.cover_image) {
+            let idx = batch_urls.len()
+            batch_urls.push(cfg.cover_image.clone())
+            .Some(idx)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let fetched_batch = if !batch_urls.is_empty() {
+        fetch_http_batch(batch_urls.view_of(), cfg.timeout_ms, auth_header, allowed_auth_origins, HTTP_BATCH_CONCURRENCY)
+    } else {
+        []
+    }
+
+    let inlined_assets = Map.new<str, str>()
+    let assets_inlined = 0u64
+    let cumulative_asset_bytes = 0u64
+    for i in img_start..img_end {
+        if fetched_batch[i] is .Some(asset) {
+            if cumulative_asset_bytes >= MAX_INLINED_ASSET_BYTES {
+                warnings.push("reached cumulative inlined asset byte cap (256 MB); skipping remaining images")
+                break
+            }
+            if encode_image_payload(asset.body.view_of(), asset.content_type, batch_urls[i]) is .Some(payload) {
+                cumulative_asset_bytes += payload.len()
+                inlined_assets.insert(batch_urls[i].clone(), payload)
+                assets_inlined += 1
+            } else {
+                warnings.push("image format unsupported (expected PNG/JPEG/WebP/GIF/BMP/QOI/SVG): ${redact_url(batch_urls[i])}")
+            }
+        }
+        // Release raw image bytes incrementally as each slot is encoded
+        fetched_batch[i] = .None
+    }
+
+    let site_css_chunks: Vec<(str, str)> = []
+    let site_css_bytes = 0u64
+    let pending_imports: Vec<str> = []
+    for i in css_start..css_end {
+        if fetched_batch[i] is .Some(asset) {
+            if site_css_bytes + asset.body.len() + 1 > MAX_SITE_CSS_BYTES {
+                warnings.push("reached cumulative site CSS byte cap (16 MB); skipping remaining stylesheets")
+                break
+            }
+            let css_text = std.text.from_utf8_lossy(asset.body.view_of())
+            let css_url = if asset.url.is_empty() { batch_urls[i].clone() } else { asset.url.clone() }
+            for imp in extract_css_import_urls(css_text, css_url) {
+                if is_fetchable_url(imp) && seen_css.len() < MAX_WAVE2_CSS && seen_css.insert(imp.clone()) {
+                    pending_imports.push(imp.clone())
+                }
+            }
+            site_css_bytes += css_text.len() + 1
+            site_css_chunks.push((css_url, move css_text))
+        }
+        fetched_batch[i] = .None
+    }
+
+    // Follow up to 3 levels of CSS `@import` chains concurrently
+    let import_depth = 0u64
+    let imported_chunks: Vec<str> = []
+    while !pending_imports.is_empty() && import_depth < 3 && site_css_bytes < MAX_SITE_CSS_BYTES {
+        import_depth += 1
+        let imp_batch = fetch_http_batch(
+            pending_imports.view_of(), cfg.timeout_ms, auth_header, allowed_auth_origins, HTTP_BATCH_CONCURRENCY,
+        )
+        let next_imports: Vec<str> = []
+        for ii in 0..imp_batch.len() {
+            if imp_batch[ii] is .Some(asset) {
+                if site_css_bytes + asset.body.len() + 1 <= MAX_SITE_CSS_BYTES {
+                    let css_text = std.text.from_utf8_lossy(asset.body.view_of())
+                    let css_url = if asset.url.is_empty() { pending_imports[ii].clone() } else { asset.url.clone() }
+                    for imp in extract_css_import_urls(css_text, css_url) {
+                        if is_fetchable_url(imp) && seen_css.len() < MAX_WAVE2_CSS && seen_css.insert(imp.clone()) {
+                            next_imports.push(imp.clone())
+                        }
+                    }
+                    site_css_bytes += css_text.len() + 1
+                    imported_chunks.push(move css_text)
+                }
+            }
+        }
+        pending_imports = move next_imports
+    }
+
+    let site_css_buf = std.bytes.Bytes.with_capacity(site_css_bytes + inline_styles.bytes + 64)
+    for ic in imported_chunks {
+        site_css_buf.push_str(ic)
+        site_css_buf.push_byte('\n')
+    }
+    for (_, chunk) in site_css_chunks {
+        site_css_buf.push_str(chunk)
+        site_css_buf.push_byte('\n')
+    }
+    for blk in inline_styles.blocks {
+        if site_css_bytes + blk.len() + 1 > MAX_SITE_CSS_BYTES {
+            break
+        }
+        site_css_buf.push_str(blk)
+        site_css_buf.push_byte('\n')
+        site_css_bytes += blk.len() + 1
+    }
+
+    let inlined_iframes = Map.new<str, str>()
+    let cumulative_iframe_bytes = 0u64
+    for i in iframe_start..iframe_end {
+        if fetched_batch[i] is .Some(asset) {
+            if cumulative_iframe_bytes + asset.body.len() > MAX_INLINED_IFRAME_BYTES {
+                warnings.push("reached cumulative inlined iframe byte cap (32 MB); skipping remaining iframes")
+                break
+            }
+            if is_same_origin(batch_urls[i], asset.url) {
+                cumulative_iframe_bytes += asset.body.len()
+                inlined_iframes.insert(batch_urls[i].clone(), std.text.from_utf8_lossy(asset.body.view_of()))
+            } else {
+                warnings.push("skipped cross-origin iframe redirect: ${redact_url(batch_urls[i])}")
+            }
+        }
+        fetched_batch[i] = .None
+    }
+
+    let cover_image_html = if cover_idx is .Some(ci) {
+        if inlined_assets.lookup(cfg.cover_image) is .Some(cached_payload) {
+            render_cover_image_tag(cached_payload)
+        } else if fetched_batch[ci] is .Some(asset) {
+            if encode_image_payload(asset.body.view_of(), asset.content_type, cfg.cover_image) is .Some(payload) {
+                render_cover_image_tag(payload)
+            } else {
+                warnings.push("cover image format unsupported: ${redact_url(cfg.cover_image)}")
+                ""
+            }
+        } else {
+            warnings.push("cover image skipped: fetch failed for '${redact_url(cfg.cover_image)}'")
+            ""
+        }
+    } else if !cfg.cover_image.is_empty() && matches_ascii_at(cfg.cover_image, 0, "data:") {
+        if decode_svg_data_uri(cfg.cover_image) is .Some(svg) {
+            render_cover_image_tag(svg)
+        } else {
+            render_cover_image_tag(cfg.cover_image)
+        }
+    } else {
+        ""
+    }
+
+    fetched_batch.clear()
+
+    // Serialize extracted DOM subtrees directly from cached DomTrees, releasing each DomTree immediately
+    let pages: Vec<CrawledPage> = []
+    let svg_cache = Map.new<str, str>()
+    for i in 0..raw_entries.len() {
+        let entry_opt = std.mem.replace(mut raw_entries[i], .None)
+        let .Some(entry) = entry_opt else {
+            continue
+        }
+        let ser_opts = SerializeOptions {
+            open_details: cfg.open_detail
+            extract_iframes: cfg.extract_iframes
+            page_url: entry.url.clone()
+            link_base_url: cfg.base_url.clone()
+            unwrap_unstyled_tokens: !cfg.include_site_css
+        }
+        let serialized = serialize_subtree_cached(
+            entry.tree,
+            entry.content_root,
+            compiled_excludes,
+            ser_opts,
+            entry.doc_base,
+            inlined_assets,
+            inlined_iframes,
+            mut svg_cache,
+        )
+        pages.push(CrawledPage {
+            url: move entry.url
+            title: move entry.title
+            content_html: serialized
+        })
+    }
+
+    let kept_count = pages.len()
+    CrawlResult {
+        pages: move pages
+        site_css: std.bytes.Bytes.into_str_lossy(move site_css_buf)
+        html_attrs: theme_html_attrs
+        body_attrs: theme_body_attrs
+        cover_image_html
+        pages_visited
+        pages_kept: kept_count
+        assets_inlined
+        warnings: move warnings
+    }
+}
+
+priv fn extract_base_path(base_url: str) -> str {
+    if base_url.is_empty() {
+        return ""
+    }
+    if is_http_url(base_url) {
+        return url_pathname(base_url)
+    }
+    base_url.clone()
+}
+
+/// Crawls a local static build directory directly via `std.sys.Fs` (ZERO HTTP server,
+/// O(1) DOM memory by stream-serializing each page immediately, negative-cached assets).
+pub fn crawl_local_dir(cfg: Config) -> CrawlResult
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { DtpError }
+{
+    let synthetic_origin = "http://docs.local"
+    let synthetic_prefix = "http://docs.local/"
+    let base_path = extract_base_path(cfg.base_url)
+    let local_root = LocalDocRoot.open(cfg.docs_dir, base_path)
+
+    let seed_urls: Vec<str> = []
+    if !cfg.initial_doc_urls.is_empty() {
+        for rel_seed in cfg.initial_doc_urls {
+            let trimmed = rel_seed.trim()
+            if trimmed.starts_with("/") {
+                seed_urls.push("$synthetic_origin$trimmed")
+            } else {
+                seed_urls.push("$synthetic_origin/$trimmed")
+            }
+        }
+    } else {
+        seed_urls.push(discover_local_seed_url(cfg.docs_dir, cfg.base_url, synthetic_origin))
+    }
+
+    let compiled_excludes = compile_selectors(cfg.exclude_selectors.view_of())
+    let compiled_content = compile_selectors([cfg.content_selector.clone()])
+    let compiled_pagination = compile_selectors([cfg.pagination_selector.clone()])
+    let visited = Set.new<str>()
+    let pages: Vec<CrawledPage> = []
+    let inlined_assets = Map.new<str, str>()
+    let seen_images = Set.new<str>()
+    let inlined_iframes = Map.new<str, str>()
+    let seen_iframes = Set.new<str>()
+    let seen_css = Set.new<str>()
+    let svg_cache = Map.new<str, str>()
+    let inline_styles = InlineStyleCollector.new()
+    let site_css_bytes = 0u64
+    let theme_html_attrs = ""
+    let theme_body_attrs = ""
+    let captured_theme_attrs = false
+    let site_css_buf = std.bytes.Bytes.new()
+    let warnings: Vec<str> = []
+    let pages_visited = 0u64
+    let assets_inlined = 0u64
+    let cumulative_asset_bytes = 0u64
+    let cumulative_iframe_bytes = 0u64
+    let warned_asset_cap = false
+    let warned_css_cap = false
+    let warned_iframe_cap = false
+
+    let hit_max_pages = false
+    for seed_url in seed_urls {
+        if hit_max_pages {
+            break
+        }
+        let seed_path = url_pathname(seed_url)
+        let is_seed_step = true
+        let current: Option<str> = .Some(strip_fragment(seed_url))
+
+        while current is .Some(url) {
+            if pages_visited >= cfg.max_pages {
+                warnings.push("reached --maxPages limit (${cfg.max_pages}); stopping crawl")
+                hit_max_pages = true
+                break
+            }
+            let visit_key = canonical_visit_key(url)
+            if !visited.insert(visit_key) {
+                break
+            }
+            pages_visited += 1
+
+            if cfg.debug {
+                std.sys.Stdio.eprintln("  local crawl [$pages_visited]: $url")
+            }
+
+            let fetched_res: Result<FetchedAsset, DtpError> = try {
+                .Ok(read_local_doc_resolved(local_root, url)?)
+            } catch {
+                err => .Err(err)
+            }
+            let fetched = match fetched_res {
+                .Ok(a) => a
+                .Err(err) => {
+                    if is_seed_step && pages.is_empty() {
+                        fail err
+                    }
+                    warnings.push("stopping local chain after missing page: ${DtpError.describe(err)}")
+                    break
+                }
+            }
+            is_seed_step = false
+
+            let html_text = std.text.from_utf8_lossy(fetched.body.view_of())
+            let tree = bloodpdf.parse_html(html_text)
+            let doc_base = extract_document_base_url(tree, url)
+            let raw_next = find_next_url_compiled(tree, compiled_pagination, doc_base)
+            let next_opt: Option<str> = match raw_next {
+                .Some(nu) => if nu.starts_with(synthetic_prefix) || nu == synthetic_origin { .Some(nu) } else { .None }
+                .None => .None
+            }
+
+            if is_page_kept_for_seed(
+                PageScope {
+                    page_url: url.clone()
+                    raw_url: url.clone()
+                    seed_url: seed_url.clone()
+                    seed_path_prefix: seed_path.clone()
+                },
+                tree,
+                cfg,
+            ) {
+                let title = extract_page_title(tree)
+                let content_root = resolve_content_root(
+                    tree,
+                    compiled_content,
+                    cfg.content_selector,
+                    url,
+                    mut warnings,
+                )
+
+                let assets = collect_page_assets(tree, content_root, compiled_excludes, url, cfg.extract_iframes)
+                for img_u in assets.image_urls {
+                    if seen_images.len() < MAX_WAVE2_IMAGES
+                        && (img_u.starts_with(synthetic_prefix) || img_u == synthetic_origin)
+                        && seen_images.insert(img_u.clone())
+                    {
+                        if cumulative_asset_bytes >= MAX_INLINED_ASSET_BYTES {
+                            if !warned_asset_cap {
+                                warnings.push("reached cumulative inlined asset byte cap (256 MB); skipping remaining images")
+                                warned_asset_cap = true
+                            }
+                            continue
+                        }
+                        let asset_opt: Option<FetchedAsset> = try {
+                            .Some(read_local_doc_resolved(local_root, img_u)?)
+                        } catch {
+                            err => {
+                                warnings.push("local asset skipped: ${DtpError.describe(err)}")
+                                .None
+                            }
+                        }
+                        if asset_opt is .Some(asset) {
+                            if encode_image_payload(asset.body.view_of(), asset.content_type, img_u) is .Some(payload) {
+                                cumulative_asset_bytes += payload.len()
+                                inlined_assets.insert(img_u.clone(), payload)
+                                assets_inlined += 1
+                            } else {
+                                warnings.push("local image format unsupported (expected PNG/JPEG/WebP/GIF/BMP/QOI/SVG): $img_u")
+                            }
+                        }
+                    }
+                }
+
+                if cfg.include_site_css {
+                    if !captured_theme_attrs {
+                        let ta = extract_page_theme_attrs(tree)
+                        theme_html_attrs = ta.html_attrs
+                        theme_body_attrs = ta.body_attrs
+                        captured_theme_attrs = true
+                    }
+                    let page_styles = extract_page_styles(tree, doc_base)
+                    for cu in page_styles.stylesheet_urls {
+                        if (cu.starts_with(synthetic_prefix) || cu == synthetic_origin)
+                            && seen_css.len() < MAX_WAVE2_CSS
+                            && seen_css.insert(cu.clone())
+                        {
+                            let css_opt: Option<FetchedAsset> = try {
+                                .Some(read_local_doc_resolved(local_root, cu)?)
+                            } catch {
+                                err => {
+                                    warnings.push("local stylesheet skipped: ${DtpError.describe(err)}")
+                                    .None
+                                }
+                            }
+                            if css_opt is .Some(asset) {
+                                if site_css_bytes + asset.body.len() + 1 > MAX_SITE_CSS_BYTES {
+                                    if !warned_css_cap {
+                                        warnings.push("reached cumulative site CSS byte cap (16 MB); skipping remaining stylesheets")
+                                        warned_css_cap = true
+                                    }
+                                    continue
+                                }
+                                let css_text = std.text.from_utf8_lossy(asset.body.view_of())
+                                // Follow up to 2 levels of local `@import` stylesheets
+                                let imp_queue = extract_css_import_urls(css_text, cu)
+                                let imp_depth = 0u64
+                                while !imp_queue.is_empty() && imp_depth < 2 {
+                                    imp_depth += 1
+                                    let next_q: Vec<str> = []
+                                    for iu in imp_queue {
+                                        if (iu.starts_with(synthetic_prefix) || iu == synthetic_origin)
+                                            && seen_css.len() < MAX_WAVE2_CSS
+                                            && seen_css.insert(iu.clone())
+                                        {
+                                            let imp_opt: Option<FetchedAsset> = try {
+                                                .Some(read_local_doc_resolved(local_root, iu)?)
+                                            } catch {
+                                                err => {
+                                                    warnings.push("local @import stylesheet skipped: ${DtpError.describe(err)}")
+                                                    .None
+                                                }
+                                            }
+                                            if imp_opt is .Some(iasset) && site_css_bytes + iasset.body.len() + 1 <= MAX_SITE_CSS_BYTES {
+                                                let itext = std.text.from_utf8_lossy(iasset.body.view_of())
+                                                for sub in extract_css_import_urls(itext, iu) {
+                                                    next_q.push(sub.clone())
+                                                }
+                                                site_css_buf.push_str(itext)
+                                                site_css_buf.push_byte('\n')
+                                                site_css_bytes += itext.len() + 1
+                                            }
+                                        }
+                                    }
+                                    imp_queue = move next_q
+                                }
+                                site_css_buf.push_str(css_text)
+                                site_css_buf.push_byte('\n')
+                                site_css_bytes += css_text.len() + 1
+                            }
+                        }
+                    }
+                    InlineStyleCollector.add_all(mut inline_styles, page_styles.inline_styles.view_of())
+                }
+
+                if cfg.extract_iframes {
+                    for iu in assets.iframe_urls {
+                        if (iu.starts_with(synthetic_prefix) || iu == synthetic_origin)
+                            && seen_iframes.len() < MAX_WAVE2_IFRAMES
+                            && seen_iframes.insert(iu.clone())
+                        {
+                            if cumulative_iframe_bytes >= MAX_INLINED_IFRAME_BYTES {
+                                if !warned_iframe_cap {
+                                    warnings.push("reached cumulative inlined iframe byte cap (32 MB); skipping remaining iframes")
+                                    warned_iframe_cap = true
+                                }
+                                continue
+                            }
+                            let iframe_opt: Option<FetchedAsset> = try {
+                                .Some(read_local_doc_resolved(local_root, iu)?)
+                            } catch {
+                                err => {
+                                    warnings.push("local iframe skipped: ${DtpError.describe(err)}")
+                                    .None
+                                }
+                            }
+                            if iframe_opt is .Some(asset) {
+                                if cumulative_iframe_bytes + asset.body.len() > MAX_INLINED_IFRAME_BYTES {
+                                    if !warned_iframe_cap {
+                                        warnings.push("reached cumulative inlined iframe byte cap (32 MB); skipping remaining iframes")
+                                        warned_iframe_cap = true
+                                    }
+                                    continue
+                                }
+                                cumulative_iframe_bytes += asset.body.len()
+                                inlined_iframes.insert(iu.clone(), std.text.from_utf8_lossy(asset.body.view_of()))
+                            }
+                        }
+                    }
+                }
+
+                // Stream-serialize immediately and drop DomTree right away (O(1) DOM RAM!)
+                let ser_opts = SerializeOptions {
+                    open_details: cfg.open_detail
+                    extract_iframes: cfg.extract_iframes
+                    page_url: url.clone()
+                    link_base_url: cfg.base_url.clone()
+                    unwrap_unstyled_tokens: !cfg.include_site_css
+                }
+                let serialized = serialize_subtree_cached(
+                    tree,
+                    content_root,
+                    compiled_excludes,
+                    ser_opts,
+                    doc_base,
+                    inlined_assets,
+                    inlined_iframes,
+                    mut svg_cache,
+                )
+                pages.push(CrawledPage {
+                    url: url.clone()
+                    title
+                    content_html: serialized
+                })
+            }
+
+            current = next_opt
+        }
+    }
+
+    for blk in inline_styles.blocks {
+        if site_css_bytes + blk.len() + 1 > MAX_SITE_CSS_BYTES {
+            break
+        }
+        site_css_buf.push_str(blk)
+        site_css_buf.push_byte('\n')
+        site_css_bytes += blk.len() + 1
+    }
+
+    let cover_image_html = load_cover_image_local(cfg, inlined_assets, mut warnings)
+
+    let kept_count = pages.len()
+    CrawlResult {
+        pages: move pages
+        site_css: std.bytes.Bytes.into_str_lossy(move site_css_buf)
+        html_attrs: theme_html_attrs
+        body_attrs: theme_body_attrs
+        cover_image_html
+        pages_visited
+        pages_kept: kept_count
+        assets_inlined
+        warnings: move warnings
+    }
+}
+
+priv fn discover_local_seed_url(docs_dir: str, base_url: str, origin: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<(str, str)> = []
+    if !base_url.is_empty() {
+        let bp = extract_base_path(base_url)
+        if sanitize_local_rel_path(bp) is .Ok(rel_bp) && !rel_bp.is_empty() {
+            candidates.push(("$rel_bp/index.html", "$origin/$rel_bp"))
+            candidates.push(("$rel_bp.html", "$origin/$rel_bp"))
+        }
+    }
+    candidates.push(("docs/intro/index.html", "$origin/docs/intro"))
+    candidates.push(("docs/intro.html", "$origin/docs/intro"))
+    candidates.push(("docs/index.html", "$origin/docs"))
+    candidates.push(("index.html", "$origin/"))
+
+    for pair in candidates {
+        let (rel, url) = pair
+        let full = std.path.join(docs_dir, rel)
+        let ok = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            return url.clone()
+        }
+    }
+    "$origin/docs"
+}
+
+priv fn render_cover_image_tag(payload: str) -> str {
+    if payload.trim().starts_with("<svg") {
+        return "<div class=\"dtp-cover-logo dtp-cover-svg\">$payload</div>"
+    }
+    let escaped = escape_html_attr(payload)
+    "<div class=\"dtp-cover-logo\"><img src=\"$escaped\" alt=\"Cover\" /></div>"
+}
+
+pub fn load_cover_image_local(cfg: Config, inlined_assets: Map<str, str>, mut warnings: Vec<str>) -> str needs { std.sys.Fs } {
+    if cfg.cover_image.is_empty() {
+        return ""
+    }
+    if matches_ascii_at(cfg.cover_image, 0, "data:") {
+        if decode_svg_data_uri(cfg.cover_image) is .Some(svg) {
+            return render_cover_image_tag(svg)
+        }
+        return render_cover_image_tag(cfg.cover_image)
+    }
+
+    if !cfg.docs_dir.is_empty() {
+        let synthetic_key = if cfg.cover_image.starts_with("/") {
+            "http://docs.local${cfg.cover_image}"
+        } else {
+            "http://docs.local/${cfg.cover_image}"
+        }
+        if inlined_assets.lookup(synthetic_key) is .Some(cached_payload) {
+            return render_cover_image_tag(cached_payload)
+        }
+    }
+
+    let candidates: Vec<str> = []
+    if !cfg.docs_dir.is_empty() {
+        match sanitize_local_rel_path(cfg.cover_image) {
+            .Ok(rel) => {
+                if !rel.is_empty() {
+                    candidates.push(std.path.join(cfg.docs_dir, rel))
+                }
+            }
+            .Err(_) => {
+                warnings.push("cover image rejected (invalid or traversal path under --docsDir): ${cfg.cover_image}")
+                return ""
+            }
+        }
+        if !cfg.cover_image.contains("..") {
+            candidates.push(cfg.cover_image.clone())
+        }
+    } else {
+        candidates.push(cfg.cover_image.clone())
+    }
+
+    for path in candidates {
+        let raw_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(path, 32 * 1024 * 1024)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if raw_opt is .Some(raw) {
+            if encode_image_payload(raw.view_of(), mime_from_path(path), path) is .Some(payload) {
+                return render_cover_image_tag(payload)
+            }
+            warnings.push("cover image format unsupported: $path")
+            return ""
+        }
+    }
+    warnings.push("cover image not found: ${cfg.cover_image}")
+    ""
+}

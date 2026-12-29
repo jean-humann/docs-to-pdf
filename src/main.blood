@@ -1,0 +1,305 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// CLI Entrypoint — Pure-Blood docs-to-pdf v2.0.0
+// ============================================================================
+
+@derive(std.Json)
+pub struct RunTelemetry {
+    pub version: str
+    pub engine: str
+    pub output_path: str
+    pub pages_crawled: u64
+    pub pages_kept: u64
+    pub toc_headings: u64
+    pub internal_links_rewritten: u64
+    pub assets_inlined: u64
+    pub pdf_pages: u32
+    pub pdf_bytes: u64
+    pub crawl_ms: u64
+    pub assemble_ms: u64
+    pub render_ms: u64
+    pub total_ms: u64
+    pub warnings: Vec<str>
+}
+
+priv fn sat_elapsed_ms(end_ns: u64, start_ns: u64) -> u64 {
+    if end_ns > start_ns { (end_ns - start_ns) / 1_000_000 } else { 0 }
+}
+
+priv fn read_nonempty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let val: Option<str> = try {
+        .Some(std.os.env(name)?)
+    } catch {
+        NotFound => .None
+    }
+    match val {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+priv fn apply_auth_env_fallback(mut cfg: Config) needs { std.sys.Env } {
+    if cfg.http_auth_user.is_empty() {
+        if read_nonempty_env("DOCS_TO_PDF_HTTP_AUTH_USER") is .Some(u) {
+            cfg.http_auth_user = u
+        }
+    }
+    if cfg.http_auth_password.is_empty() {
+        if read_nonempty_env("DOCS_TO_PDF_HTTP_AUTH_PASSWORD") is .Some(p) {
+            cfg.http_auth_password = p
+        }
+    }
+}
+
+priv fn load_fonts_with_fallback_warning(
+    cfg: Config,
+    demand: FontDemand,
+    mut all_warnings: Vec<str>,
+) -> Vec<bloodpdf.FontInput>
+    needs { std.sys.Fs }
+    fails { DtpError }
+{
+    let fonts = load_fonts(cfg.font_specs.view_of(), demand)?
+    if fonts.is_empty() && cfg.font_specs.is_empty() {
+        all_warnings.push("no system TrueType fonts found; falling back to built-in WinAnsi PDF fonts (pass --font to embed UTF-8 TTFs)")
+    }
+    fonts
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cfg = match parse_cli_args(args.view_of()) {
+            .Ok(c) => c
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("docs-to-pdf: error: $msg")
+                return 2u8
+            }
+        }
+
+        if cfg.show_version {
+            std.sys.Stdio.write_out(std.bytes.of_str("docs-to-pdf $VERSION (Blood + bloodpdf ${bloodpdf.BLOODPDF_VERSION})\n"))?
+            return 0u8
+        }
+        if cfg.show_help {
+            std.sys.Stdio.write_out(std.bytes.of_str(usage_text()))?
+            return 0u8
+        }
+
+        apply_auth_env_fallback(mut cfg)
+
+        if cfg.debug {
+            let has_auth = !cfg.http_auth_user.is_empty() || !cfg.http_auth_password.is_empty()
+            let auth_desc = if has_auth { "***" } else { "none" }
+            std.sys.Stdio.eprintln(
+                "docs-to-pdf v$VERSION | mode=${cfg.subcommand} | selector='${cfg.content_selector}' | auth=$auth_desc"
+            )
+        }
+
+        let t_start = std.perf.now_ns()
+
+        // Step 1: Crawl (local --docsDir directly via Fs, or live HTTP/HTTPS via pkg/http)
+        let crawl = if !cfg.docs_dir.is_empty() {
+            try {
+                crawl_local_dir(cfg)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("docs-to-pdf: ${DtpError.describe(err)}")
+                    return 1u8
+                }
+            }
+        } else {
+            let (allow_http, allow_private) = transport_policy_for_urls(cfg.initial_doc_urls.view_of())
+            let reactor_cfg = http.ClientReactorConfig {
+                allow_http
+                allow_private_ips: allow_private
+                max_idle_per_host: 16u64
+                max_idle_total: 32u64
+            }
+            let retry_cfg = http.RetryConfig.backoff(http.BackoffOptions {
+                attempts: 3u64
+                base_ms: 150u64
+                max_delay_ms: 3_000u64
+                deadline_ms: .Some(cfg.timeout_ms)
+                seed: 42u64
+                max_retry_after_ms: 5_000u64
+                jitter: true
+                retry_non_idempotent: false
+                respect_retry_after: true
+            })
+            let dns_cache = http.HostCache.new(http.HostCacheConfig {
+                ttl_ns: 300_000_000_000u64
+            })?
+            let crawl_res: Result<CrawlResult, DtpError> = provide {
+                std.tasks.PoolTasks,
+                http.DnsLookup,
+                http.HostLookup.FromCache(dns_cache),
+                http.Client.Reactor(reactor_cfg),
+                http.Client.Decompress(32 * 1024 * 1024),
+                http.Client.Retry(move retry_cfg),
+                http.Client.Redirects(http.RedirectConfig { max_redirects: 10u32 }),
+            } {
+                try {
+                    .Ok(crawl_http(cfg)?)
+                } catch {
+                    err => .Err(err)
+                }
+            }
+            dns_cache.close()
+            http.HostCache.release(move dns_cache)
+            match crawl_res {
+                .Ok(c) => c
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("docs-to-pdf: ${DtpError.describe(err)}")
+                    return 1u8
+                }
+            }
+        }
+        let t_after_crawl = std.perf.now_ns()
+
+        if crawl.pages.is_empty() {
+            std.sys.Stdio.eprintln("docs-to-pdf: error: no documentation pages matched the configured URLs and filters")
+            return 1u8
+        }
+
+        // Load local filesystem cover image when crawling over HTTP (keeps crawl_http free of std.sys.Fs)
+        if crawl.cover_image_html.is_empty()
+            && !cfg.cover_image.is_empty()
+            && !is_http_url(cfg.cover_image)
+            && !matches_ascii_at(cfg.cover_image, 0, "data:")
+        {
+            let empty_assets = Map.new<str, str>()
+            crawl.cover_image_html = load_cover_image_local(cfg, empty_assets, mut crawl.warnings)
+        }
+
+        // Step 2 & 3: Assemble Cover + TOC + internal PDF links & render deterministic PDF 1.7
+        // Small docs (<= 48 KiB raw) take the zero-copy in-memory fast path; larger docs stream
+        // end-to-end page-by-page into `bloodpdf.StreamingRenderer` without materializing a
+        // monolithic assembled HTML string in RAM.
+        let all_warnings = crawl.warnings.clone()
+        let pages_visited = crawl.pages_visited
+        let pages_kept = crawl.pages_kept
+        let assets_inlined = crawl.assets_inlined
+        let est_crawl_bytes = crawl.site_css.len()
+        for p in crawl.pages {
+            est_crawl_bytes += p.content_html.len()
+        }
+
+        let toc_count = 0u64
+        let links_rewritten = 0u64
+        let page_count = 0u32
+        let pdf_len = 0u64
+        let t_after_assemble = t_after_crawl
+        let t_before_render = t_after_crawl
+        let t_after_render = t_after_crawl
+
+        if est_crawl_bytes <= 48_000u64 {
+            let assembled = assemble_document(move crawl, cfg)
+            t_after_assemble = std.perf.now_ns()
+
+            if !cfg.dump_html_path.is_empty() {
+                let _ = try {
+                    std.sys.Fs.write_atomic(cfg.dump_html_path, std.bytes.of_str(assembled.html).view_of())?
+                } catch {
+                    std.sys.IoError { path, .. } => {
+                        all_warnings.push("failed to dump HTML to '$path'")
+                    }
+                }
+            }
+
+            let fonts = try {
+                load_fonts_with_fallback_warning(cfg, assembled.font_demand, mut all_warnings)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("docs-to-pdf: ${DtpError.describe(err)}")
+                    return 1u8
+                }
+            }
+
+            toc_count = assembled.toc_entries.len()
+            links_rewritten = assembled.internal_links_rewritten
+            t_before_render = std.perf.now_ns()
+            let rendered = try {
+                render_pdf_to_file(move assembled, cfg, move fonts, cfg.output_pdf_filename)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("docs-to-pdf: ${DtpError.describe(err)}")
+                    return 1u8
+                }
+            }
+            t_after_render = std.perf.now_ns()
+            for w in move rendered.warnings {
+                all_warnings.push(move w)
+            }
+            page_count = rendered.page_count
+            pdf_len = rendered.pdf_bytes
+        } else {
+            let prepared = prepare_document(move crawl, cfg)
+            t_after_assemble = std.perf.now_ns()
+
+            let fonts = try {
+                load_fonts_with_fallback_warning(cfg, prepared.font_demand, mut all_warnings)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("docs-to-pdf: ${DtpError.describe(err)}")
+                    return 1u8
+                }
+            }
+
+            toc_count = prepared.toc_entries.len()
+            t_before_render = std.perf.now_ns()
+            let rendered = try {
+                render_prepared_to_file(move prepared, cfg, move fonts, cfg.output_pdf_filename, cfg.dump_html_path)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("docs-to-pdf: ${DtpError.describe(err)}")
+                    return 1u8
+                }
+            }
+            t_after_render = std.perf.now_ns()
+            for w in move rendered.warnings {
+                all_warnings.push(move w)
+            }
+            links_rewritten = rendered.internal_links_rewritten
+            page_count = rendered.page_count
+            pdf_len = rendered.pdf_bytes
+        }
+
+        let crawl_ms = sat_elapsed_ms(t_after_crawl, t_start)
+        let assemble_ms = sat_elapsed_ms(t_after_assemble, t_after_crawl)
+        let render_ms = sat_elapsed_ms(t_after_render, t_before_render)
+        let total_ms = sat_elapsed_ms(t_after_render, t_start)
+
+        if cfg.json_output {
+            let telemetry = RunTelemetry {
+                version: VERSION
+                engine: "bloodpdf ${bloodpdf.BLOODPDF_VERSION}"
+                output_path: cfg.output_pdf_filename.clone()
+                pages_crawled: pages_visited
+                pages_kept
+                toc_headings: toc_count
+                internal_links_rewritten: links_rewritten
+                assets_inlined
+                pdf_pages: page_count
+                pdf_bytes: pdf_len
+                crawl_ms
+                assemble_ms
+                render_ms
+                total_ms
+                warnings: move all_warnings
+            }
+            let json_str = std.json.encode(telemetry)
+            std.sys.Stdio.write_out(std.bytes.of_str("$json_str\n"))?
+        } else {
+            let summary = "Generated ${cfg.output_pdf_filename} ($page_count PDF pages, $pdf_len bytes) from $pages_kept doc pages in ${total_ms}ms (crawl ${crawl_ms}ms, render ${render_ms}ms)\n"
+            std.sys.Stdio.write_out(std.bytes.of_str(summary))?
+            if cfg.debug {
+                for w in all_warnings {
+                    std.sys.Stdio.eprintln("  warning: $w")
+                }
+            }
+        }
+        0u8
+    }
+}

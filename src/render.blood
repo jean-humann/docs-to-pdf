@@ -1,0 +1,396 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Pure Zero-Copy & Streaming Rendering Bridge -> bloodpdf v1.2.3
+// (caps: [] in core render_pdf; O(1) atomic chunk streaming in render_pdf_to_file)
+// ============================================================================
+
+priv const STREAM_CHUNK_BYTES: u64 = 65536u64
+
+priv fn build_render_options(move title: str, cfg: Config, move fonts: Vec<bloodpdf.FontInput>) -> bloodpdf.RenderOptions {
+    let (w, h) = PaperFormat.dimensions_pt(cfg.paper_format)
+    let opts = bloodpdf.RenderOptions.default()
+    opts.page_width = w
+    opts.page_height = h
+    opts.landscape = cfg.landscape
+    opts.margin_top = cfg.margins.top
+    opts.margin_right = cfg.margins.right
+    opts.margin_bottom = cfg.margins.bottom
+    opts.margin_left = cfg.margins.left
+    opts.title = move title
+    opts.author = "docs-to-pdf $VERSION (Blood + bloodpdf)"
+    opts.fonts = move fonts
+    opts.compress = true
+    opts
+}
+
+/// Zero-copy pure in-memory render (`caps: []`) via `bloodpdf.render_html_to_pdf_owned`.
+/// Moves both `doc.html` and `fonts` into `bloodpdf` without cloning HTML or TTF buffers.
+pub fn render_pdf(move doc: AssembledDocument, cfg: Config, move fonts: Vec<bloodpdf.FontInput>) -> bloodpdf.RenderResult {
+    let opts = build_render_options(move doc.title, cfg, move fonts)
+    bloodpdf.render_html_to_pdf_owned(move doc.html, move opts)
+}
+
+pub struct StreamedRenderResult {
+    pub page_count: u32
+    pub pdf_bytes: u64
+    pub warnings: Vec<str>
+}
+
+priv fn flush_renderer_chunk(
+    mut renderer: bloodpdf.StreamingRenderer,
+    fd: std.os.Fd,
+    mut pdf_bytes: u64,
+) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    let chunk = renderer.take_output_chunk()
+    if chunk.is_empty() {
+        return .Ok(())
+    }
+    pdf_bytes += chunk.len()
+    try {
+        std.sys.Fs.write_all(fd, chunk.view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, .. } => .Err("failed to write PDF '$path'")
+    }
+}
+
+priv fn cleanup_temp_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn finish_and_commit_streamed_pdf(
+    mut renderer: bloodpdf.StreamingRenderer,
+    move fd: std.os.Fd,
+    mut pdf_bytes: u64,
+    initial_write_err: str,
+    tmp_path: str,
+    out_path: str,
+) -> (u32, u64)
+    needs { std.sys.Fs }
+    fails { DtpError }
+{
+    let write_err = initial_write_err.clone()
+    if write_err.is_empty() {
+        while renderer.finish_step() {
+            if renderer.output_len() > 0u64 {
+                if flush_renderer_chunk(mut renderer, fd, mut pdf_bytes) is .Err(m) {
+                    write_err = m
+                    break
+                }
+            }
+        }
+    }
+    if write_err.is_empty() && renderer.output_len() > 0u64 {
+        if flush_renderer_chunk(mut renderer, fd, mut pdf_bytes) is .Err(m) {
+            write_err = m
+        }
+    }
+
+    let close_err = try {
+        std.sys.Fs.close(move fd)?
+        ""
+    } catch {
+        std.sys.IoError { path, .. } => "failed to close PDF '$path'"
+    }
+
+    if !write_err.is_empty() {
+        let _ = cleanup_temp_file(tmp_path)
+        fail DtpError.IoFailed { path: out_path.clone(), message: write_err }
+    }
+    if !close_err.is_empty() {
+        let _ = cleanup_temp_file(tmp_path)
+        fail DtpError.IoFailed { path: out_path.clone(), message: close_err }
+    }
+    if pdf_bytes == 0u64 {
+        let _ = cleanup_temp_file(tmp_path)
+        fail DtpError.IoFailed { path: out_path.clone(), message: "bloodpdf produced empty PDF output" }
+    }
+
+    let _ = try {
+        std.sys.Fs.rename(tmp_path, out_path)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            let _ = cleanup_temp_file(tmp_path)
+            fail DtpError.IoFailed { path, message: "failed to atomically replace PDF '$out_path'" }
+        }
+    }
+
+    (renderer.page_count(), pdf_bytes)
+}
+
+/// Streams `doc.html` into `out_path` atomically.
+/// - For small documents (`<= 64 KiB` HTML), uses zero-copy `render_pdf` + `Fs.write_atomic`.
+/// - For larger documents (`> 64 KiB` HTML), feeds 64 KiB UTF-8-aligned chunks into
+///   `bloodpdf.StreamingRenderer`, releases `doc.html` before finalization, streams PDF chunks
+///   straight to a temp file, and atomically renames it into `out_path` (`O(1)` streaming RAM).
+pub fn render_pdf_to_file(
+    move doc: AssembledDocument,
+    cfg: Config,
+    move fonts: Vec<bloodpdf.FontInput>,
+    out_path: str,
+) -> StreamedRenderResult
+    needs { std.sys.Fs }
+    fails { DtpError }
+{
+    if doc.html.len() <= STREAM_CHUNK_BYTES {
+        let rendered = render_pdf(move doc, cfg, move fonts)
+        if rendered.pdf_bytes.is_empty() {
+            fail DtpError.IoFailed { path: out_path.clone(), message: "bloodpdf produced empty PDF output" }
+        }
+        let pdf_bytes = rendered.pdf_bytes.len()
+        let _ = try {
+            std.sys.Fs.write_atomic(out_path, rendered.pdf_bytes.view_of())?
+        } catch {
+            std.sys.IoError { path, .. } => fail DtpError.IoFailed {
+                path
+                message: "failed to write PDF '$out_path'"
+            }
+        }
+        return StreamedRenderResult {
+            page_count: rendered.page_count
+            pdf_bytes
+            warnings: move rendered.warnings
+        }
+    }
+
+    let opts = build_render_options(move doc.title, cfg, move fonts)
+    let (pid, seq) = std.sys.Fs.temp_seed(out_path)
+    let tmp_path = "${out_path}.tmp.${pid}.${seq}"
+
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { path, .. } => fail DtpError.IoFailed {
+            path
+            message: "failed to open output PDF '$out_path'"
+        }
+    }
+
+    let renderer = bloodpdf.StreamingRenderer.new(move opts)
+    let pdf_bytes = 0u64
+    let write_err = ""
+
+    let html = move doc.html
+    let n = html.len()
+    let pos = 0u64
+    while pos < n && write_err.is_empty() {
+        let end = if pos + STREAM_CHUNK_BYTES < n { pos + STREAM_CHUNK_BYTES } else { n }
+        while end < n && (html.byte(end) & 0xC0u8) == 0x80u8 {
+            end += 1u64
+        }
+        let sub: view str = html[pos..end]
+        let chunk = std.bytes.of_str(sub)
+        renderer.push_html_chunk(chunk.view_of())
+        if renderer.output_len() >= STREAM_CHUNK_BYTES {
+            if flush_renderer_chunk(mut renderer, fd, mut pdf_bytes) is .Err(m) {
+                write_err = m
+                break
+            }
+        }
+        pos = end
+    }
+    // Release the assembled HTML buffer before pagination/PDF finalization
+    html = ""
+
+    let (page_count, final_bytes) = finish_and_commit_streamed_pdf(
+        mut renderer, move fd, mut pdf_bytes, write_err, tmp_path, out_path,
+    )?
+
+    let warnings: Vec<str> = []
+    for w in renderer.warnings() {
+        warnings.push(w.clone())
+    }
+    StreamedRenderResult {
+        page_count
+        pdf_bytes: final_bytes
+        warnings: move warnings
+    }
+}
+
+pub struct PreparedRenderResult {
+    pub page_count: u32
+    pub pdf_bytes: u64
+    pub internal_links_rewritten: u64
+    pub warnings: Vec<str>
+}
+
+priv fn push_bytes_chunked(
+    mut buf: std.bytes.Bytes,
+    mut renderer: bloodpdf.StreamingRenderer,
+    pdf_fd: std.os.Fd,
+    mut pdf_bytes: u64,
+    dump_fd_opt: Option<std.os.Fd>,
+    mut dump_failed: bool,
+) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    let raw = buf.view_of()
+    let n = raw.len
+    if n == 0u64 {
+        return .Ok(())
+    }
+    if !dump_failed {
+        if dump_fd_opt is .Some(dfd) {
+            let ok = try {
+                std.sys.Fs.write_all(dfd, raw)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !ok {
+                dump_failed = true
+            }
+        }
+    }
+    let pos = 0u64
+    while pos < n {
+        let end = if pos + STREAM_CHUNK_BYTES < n { pos + STREAM_CHUNK_BYTES } else { n }
+        while end < n && (raw[end] & 0xC0u8) == 0x80u8 {
+            end += 1u64
+        }
+        renderer.push_html_chunk(raw[pos..end])
+        if renderer.output_len() >= STREAM_CHUNK_BYTES {
+            flush_renderer_chunk(mut renderer, pdf_fd, mut pdf_bytes)?
+        }
+        pos = end
+    }
+    buf.clear()
+    .Ok(())
+}
+
+/// End-to-end streaming Pass-2 assembly + `bloodpdf.StreamingRenderer` PDF emission:
+/// never allocates a monolithic `assembled.html` buffer in RAM, frees each page's `DomTree`
+/// immediately after streaming its `<section>`, optionally tees chunks to `dump_html_path`,
+/// and atomically replaces `out_path`.
+pub fn render_prepared_to_file(
+    move prep: PreparedDocument,
+    cfg: Config,
+    move fonts: Vec<bloodpdf.FontInput>,
+    out_path: str,
+    dump_html_path: str,
+) -> PreparedRenderResult
+    needs { std.sys.Fs }
+    fails { DtpError }
+{
+    let opts = build_render_options(prep.title.clone(), cfg, move fonts)
+    let (pid, seq) = std.sys.Fs.temp_seed(out_path)
+    let tmp_path = "${out_path}.tmp.${pid}.${seq}"
+
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { path, .. } => fail DtpError.IoFailed {
+            path
+            message: "failed to open output PDF '$out_path'"
+        }
+    }
+
+    let extra_warnings: Vec<str> = []
+    let dump_tmp_path = if !dump_html_path.is_empty() {
+        let (dpid, dseq) = std.sys.Fs.temp_seed(dump_html_path)
+        "${dump_html_path}.tmp.${dpid}.${dseq}"
+    } else {
+        ""
+    }
+    let dump_fd_opt: Option<std.os.Fd> = if !dump_tmp_path.is_empty() {
+        try {
+            .Some(std.sys.Fs.open(dump_tmp_path, std.sys.OpenHow.Truncate)?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                extra_warnings.push("failed to dump HTML to '$path'")
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    let dump_failed = false
+
+    let renderer = bloodpdf.StreamingRenderer.new(move opts)
+    let pdf_bytes = 0u64
+    let write_err = ""
+    let total_rewritten = 0u64
+
+    let chunk_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES + 16_384u64)
+    write_prepared_preamble(mut prep, cfg, mut chunk_buf)
+    if push_bytes_chunked(mut chunk_buf, mut renderer, fd, mut pdf_bytes, dump_fd_opt, mut dump_failed) is .Err(m) {
+        write_err = m
+    }
+
+    // Reallocate small reusable page chunk buffer if site CSS made preamble buffer huge
+    if chunk_buf.cap() > 512 * 1024 {
+        chunk_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES + 16_384u64)
+    }
+
+    let n_pages = prepared_page_count(prep)
+    let i = 0u64
+    while i < n_pages && write_err.is_empty() {
+        total_rewritten += stream_prepared_page(mut prep, i, cfg, mut chunk_buf)
+        if chunk_buf.len() >= STREAM_CHUNK_BYTES {
+            if push_bytes_chunked(mut chunk_buf, mut renderer, fd, mut pdf_bytes, dump_fd_opt, mut dump_failed) is .Err(m) {
+                write_err = m
+                break
+            }
+        }
+        i += 1
+    }
+    clear_prepared_pages(mut prep)
+
+    if write_err.is_empty() {
+        chunk_buf.push_str("</main>\n</body>\n</html>\n")
+        if push_bytes_chunked(mut chunk_buf, mut renderer, fd, mut pdf_bytes, dump_fd_opt, mut dump_failed) is .Err(m) {
+            write_err = m
+        }
+    }
+    chunk_buf = std.bytes.Bytes.new()
+
+    match move dump_fd_opt {
+        .Some(dfd) => {
+            let closed_ok = try {
+                std.sys.Fs.close(move dfd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if closed_ok && !dump_failed {
+                let renamed_ok = try {
+                    std.sys.Fs.rename(dump_tmp_path, dump_html_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !renamed_ok {
+                    let _ = cleanup_temp_file(dump_tmp_path)
+                    extra_warnings.push("failed to dump HTML to '$dump_html_path'")
+                }
+            } else {
+                let _ = cleanup_temp_file(dump_tmp_path)
+                extra_warnings.push("failed to dump HTML to '$dump_html_path'")
+            }
+        }
+        .None => {}
+    }
+
+    let (page_count, final_bytes) = finish_and_commit_streamed_pdf(
+        mut renderer, move fd, mut pdf_bytes, write_err, tmp_path, out_path,
+    )?
+
+    let warnings: Vec<str> = move extra_warnings
+    for w in renderer.warnings() {
+        warnings.push(w.clone())
+    }
+    PreparedRenderResult {
+        page_count
+        pdf_bytes: final_bytes
+        internal_links_rewritten: total_rewritten
+        warnings: move warnings
+    }
+}

@@ -1,0 +1,1420 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Pure Document Assembler (caps: [])
+// Builds Cover, Table of Contents, deterministic heading IDs, cross-page
+// internal PDF jump links (#336), CSS usage tree-shaking sets, and exact
+// demand-driven TrueType font hints.
+// ============================================================================
+
+pub struct TocEntry {
+    pub level: u8
+    pub id: str
+    pub text: str
+    pub html: str
+}
+
+priv struct PageAnchorEntry {
+    page_top_id: str
+    headings: Map<str, str>
+}
+
+@derive(Copy)
+pub struct FontDemand {
+    pub need_mono: bool
+    pub need_italic: bool
+    pub need_bold_italic: bool
+    pub need_mono_italic: bool
+}
+
+pub fn FontDemand.default() -> FontDemand {
+    FontDemand {
+        need_mono: false
+        need_italic: false
+        need_bold_italic: false
+        need_mono_italic: false
+    }
+}
+
+pub struct AssembledDocument {
+    pub html: str
+    pub title: str
+    pub toc_entries: Vec<TocEntry>
+    pub internal_links_rewritten: u64
+    pub font_demand: FontDemand
+}
+
+priv struct IndexedPage {
+    url: str
+    page_key: str
+    page_top_id: str
+    tree: bloodpdf.DomTree
+    body_id: u32
+    id_overrides: Map<u32, str>
+}
+
+priv struct PageIndexMeta {
+    url: str
+    key: str
+    slug: str
+    top_id: str
+}
+
+priv struct HrefRewriteCtx {
+    page_url: str
+    current_page_key: str
+    base_url: str
+    has_http_base: bool
+    is_synthetic_local: bool
+    rewrite_cross_page: bool
+    parsed_base_opt: Option<std.url.Url>
+    base_origin: str
+}
+
+priv fn heading_level_from_tag(tag: str) -> u8 {
+    if tag.len() != 2 {
+        return 0u8
+    }
+    let b0 = tag.byte(0)
+    if b0 != 'h' && b0 != 'H' {
+        return 0u8
+    }
+    let b1 = tag.byte(1)
+    if b1 >= '1' && b1 <= '6' {
+        return b1 - '0'
+    }
+    0u8
+}
+
+/// Serializes an element subtree verbatim without any ID/href override lookups
+/// (used for inline `<svg>` vector elements and TOC vector emojis).
+priv fn reserialize_raw_element(
+    tree: bloodpdf.DomTree,
+    node_id: u32,
+    mut out: std.bytes.Bytes,
+    depth: u64,
+) {
+    if depth > 64 {
+        return
+    }
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    let n = tree.nodes[idx]
+    if n.kind == bloodpdf.NodeKind.Comment {
+        return
+    }
+    if n.kind == bloodpdf.NodeKind.Text {
+        let s = n.data_start.to_u64()
+        let e = s + n.data_len.to_u64()
+        if e <= tree.text_buf.len() {
+            push_escaped_html_raw(mut out, tree.text_buf[s..e])
+        }
+        return
+    }
+    let tid = n.tag_id.to_u64()
+    let tag: view str = if tid < tree.tag_pool.len() { tree.tag_pool[tid] } else { "" }
+    out.push_byte('<')
+    out.push_str(tag)
+    let astart = n.data_start.to_u64()
+    let aend = astart + n.data_len.to_u64()
+    let ai = astart
+    while ai < aend && ai < tree.attrs.len() {
+        let a = tree.attrs[ai]
+        let nid = a.name_id.to_u64()
+        if nid < tree.tag_pool.len() {
+            out.push_byte(' ')
+            out.push_str(tree.tag_pool[nid])
+            out.push_str("=\"")
+            if a.val_len > 0u32 {
+                let vs = a.val_start.to_u64()
+                let ve = vs + a.val_len.to_u64()
+                if ve <= tree.text_buf.len() {
+                    push_escaped_html_attr(mut out, tree.text_buf[vs..ve])
+                }
+            }
+            out.push_byte('"')
+        }
+        ai += 1
+    }
+    out.push_byte('>')
+    if !n.is_svg && is_void_tag(tag) {
+        return
+    }
+    let cid = n.first_child
+    while cid != bloodpdf.DOM_NONE {
+        reserialize_raw_element(tree, cid, mut out, depth + 1)
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        cid = tree.nodes[cidx].next_sibling
+    }
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_byte('>')
+}
+
+/// Serializes the inner contents of a heading for TOC display, preserving inline
+/// `<svg class="dtp-emoji">` vector icons and inline `<code>`, while unwrapping `<a>` tags
+/// so TOC links never nest `<a>` inside `<a>`.
+priv fn serialize_heading_inner_for_toc(
+    tree: bloodpdf.DomTree,
+    node_id: u32,
+    mut out: std.bytes.Bytes,
+    depth: u64,
+) {
+    if depth > 32 {
+        return
+    }
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    let n = tree.nodes[idx]
+    if n.kind == bloodpdf.NodeKind.Comment {
+        return
+    }
+    if n.kind == bloodpdf.NodeKind.Text {
+        let s = n.data_start.to_u64()
+        let e = s + n.data_len.to_u64()
+        if e <= tree.text_buf.len() {
+            push_escaped_html_raw(mut out, tree.text_buf[s..e])
+        }
+        return
+    }
+    if n.kind == bloodpdf.NodeKind.Element {
+        if dom_tag_eq(tree, idx, "svg") {
+            reserialize_raw_element(tree, node_id, mut out, 0)
+            return
+        }
+        if dom_tag_eq(tree, idx, "code") {
+            out.push_str("<code>")
+            let cid = n.first_child
+            while cid != bloodpdf.DOM_NONE {
+                serialize_heading_inner_for_toc(tree, cid, mut out, depth + 1)
+                let cidx = cid.to_u64()
+                if cidx >= tree.nodes.len() {
+                    break
+                }
+                cid = tree.nodes[cidx].next_sibling
+            }
+            out.push_str("</code>")
+            return
+        }
+    }
+    let cid = n.first_child
+    while cid != bloodpdf.DOM_NONE {
+        serialize_heading_inner_for_toc(tree, cid, mut out, depth + 1)
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        cid = tree.nodes[cidx].next_sibling
+    }
+}
+
+priv fn record_heading_alias(mut heading_map: Map<str, str>, alias: str, new_id: str) {
+    if alias.is_empty() {
+        return
+    }
+    if !heading_map.contains(alias) {
+        heading_map.insert(alias.clone(), new_id.clone())
+    }
+    let lower = std.text.ascii_lower_str(alias)
+    if lower != alias && !heading_map.contains(lower) {
+        heading_map.insert(lower, new_id.clone())
+    }
+}
+
+priv fn lookup_heading_fragment(headings: Map<str, str>, frag: str) -> Option<str> {
+    if frag.is_empty() {
+        return .None
+    }
+    if headings.get_view(frag) is .Some(target) {
+        return .Some(target.to_owned())
+    }
+    if frag.contains("%") {
+        let decoded = percent_decode_path(frag)
+        if decoded != frag {
+            if headings.get_view(decoded) is .Some(target) {
+                return .Some(target.to_owned())
+            }
+        }
+        let lower_dec = std.text.ascii_lower_str(decoded)
+        if headings.get_view(lower_dec) is .Some(target) {
+            return .Some(target.to_owned())
+        }
+        let slug_dec = slugify(decoded, 40)
+        if !slug_dec.is_empty() {
+            if headings.get_view(slug_dec) is .Some(target) {
+                return .Some(target.to_owned())
+            }
+        }
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(frag)
+    if lower != frag {
+        if headings.get_view(lower) is .Some(target) {
+            return .Some(target.to_owned())
+        }
+    }
+    let slug = slugify(frag, 40)
+    if !slug.is_empty() {
+        if headings.get_view(slug) is .Some(target) {
+            return .Some(target.to_owned())
+        }
+    }
+    .None
+}
+
+/// Seeds `filter` with wrapper/cover/TOC tags and root `<html>`/`<body>` classes so
+/// site CSS tree-shaking preserves every rule that can match the assembled document.
+priv fn seed_usage_filter_from_root_attrs(mut filter: CssUsageFilter, attrs_frag: str) {
+    let n = attrs_frag.len()
+    let i = 0u64
+    while i + 7 < n {
+        if (attrs_frag.byte(i) == 'c' || attrs_frag.byte(i) == 'C')
+            && matches_ascii_at(attrs_frag, i, "class=\"")
+            && (i == 0 || is_ascii_ws(attrs_frag.byte(i - 1)))
+        {
+            let vstart = i + 7
+            let vend = vstart
+            while vend < n && attrs_frag.byte(vend) != '"' {
+                vend += 1
+            }
+            if vend <= n && vend > vstart {
+                for tok in std.text.split_whitespace(attrs_frag[vstart..vend]) {
+                    if !filter.classes.contains(tok) {
+                        filter.classes.insert(tok.clone())
+                    }
+                }
+            }
+            i = vend
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn create_document_usage_filter(html_attrs: str, body_attrs: str) -> CssUsageFilter {
+    let f = CssUsageFilter {
+        active: true
+        classes: Set.new<str>()
+        ids: Set.new<str>()
+        tags: Set.new<str>()
+    }
+    let base_tags: Vec<str> = [
+        "html", "body", "main", "section", "nav", "div", "span", "svg",
+        "ul", "li", "a", "p", "h1", "h2", "h3", "img", "pre", "code",
+        "details", "summary",
+    ]
+    for t in base_tags {
+        f.tags.insert(t.clone())
+    }
+    let base_classes: Vec<str> = [
+        "pdf-cover", "toc-page", "toc-header", "toc-item",
+        "toc-item-1", "toc-item-2", "toc-item-3", "toc-item-4",
+    ]
+    for c in base_classes {
+        f.classes.insert(c.clone())
+    }
+    seed_usage_filter_from_root_attrs(mut f, html_attrs)
+    seed_usage_filter_from_root_attrs(mut f, body_attrs)
+    f
+}
+
+/// Parses a single page's HTML ONCE into a `DomTree`, assigns deterministic page-namespaced
+/// heading IDs (`{page_slug}--{slug}-{idx}`), indexes heading + parent Sphinx `<section id>`
+/// anchors, collects TOC entries, populates the CSS usage filter, and tracks exact font demand.
+priv fn parse_and_index_page(
+    page_html: str,
+    move meta: PageIndexMeta,
+    mut heading_counter: u64,
+    mut toc: Vec<TocEntry>,
+    mut demand: FontDemand,
+    mut usage: CssUsageFilter,
+) -> (IndexedPage, Map<str, str>) {
+    let tree = bloodpdf.parse_html(page_html)
+    let body_id = bloodpdf.dom_find_body(tree)
+    let heading_map = Map.new<str, str>()
+    let id_overrides = Map.new<u32, str>()
+
+    // Stack item: (node_id, enclosing_section_id, in_bold, in_mono, in_italic)
+    let stack: Vec<(u32, Option<u32>, bool, bool, bool)> = [(body_id, .None, false, false, false)]
+    while !stack.is_empty() {
+        let (id, section_node_opt, in_bold, in_mono, in_italic) = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        let n = tree.nodes[idx]
+        let child_section_opt = section_node_opt
+        let child_bold = in_bold
+        let child_mono = in_mono
+        let child_italic = in_italic
+
+        if n.kind == bloodpdf.NodeKind.Element {
+            let tid = n.tag_id.to_u64()
+            let tag: view str = if tid < tree.tag_pool.len() { tree.tag_pool[tid] } else { "" }
+
+            // Record DOM usage for CSS tree-shaking (only when site CSS mode is active)
+            if usage.active {
+                let tag_l = std.text.ascii_lower_str(tag.to_owned())
+                if !tag_l.is_empty() && !usage.tags.contains(tag_l) {
+                    usage.tags.insert(tag_l)
+                }
+                let astart = n.data_start.to_u64()
+                let aend = astart + n.data_len.to_u64()
+                let ai = astart
+                while ai < aend && ai < tree.attrs.len() {
+                    let a = tree.attrs[ai]
+                    ai += 1
+                    let nid = a.name_id.to_u64()
+                    if nid >= tree.tag_pool.len() || a.val_len == 0u32 {
+                        continue
+                    }
+                    let aname = tree.tag_pool[nid]
+                    let vs = a.val_start.to_u64()
+                    let ve = vs + a.val_len.to_u64()
+                    if ve > tree.text_buf.len() {
+                        continue
+                    }
+                    if eq_ascii_ci(aname, "class") {
+                        let cval = tree.text_buf[vs..ve]
+                        let cn = cval.len()
+                        let cp = 0u64
+                        while cp < cn {
+                            while cp < cn && is_ascii_ws(cval.byte(cp)) {
+                                cp += 1
+                            }
+                            let cstart = cp
+                            while cp < cn && !is_ascii_ws(cval.byte(cp)) {
+                                cp += 1
+                            }
+                            if cp > cstart {
+                                let tok = cval[cstart..cp]
+                                if !usage.classes.contains(tok) {
+                                    usage.classes.insert(tok.clone())
+                                }
+                                if !demand.need_mono && eq_ascii_ci(tok, "font-mono") {
+                                    demand.need_mono = true
+                                    child_mono = true
+                                }
+                            }
+                        }
+                    } else if eq_ascii_ci(aname, "id") {
+                        let idv = tree.text_buf[vs..ve].trim()
+                        if !idv.is_empty() && !usage.ids.contains(idv) {
+                            usage.ids.insert(idv)
+                        }
+                    }
+                }
+            }
+
+            let is_mono_tag = eq_ascii_ci(tag, "code")
+                || eq_ascii_ci(tag, "pre")
+                || eq_ascii_ci(tag, "kbd")
+                || eq_ascii_ci(tag, "samp")
+                || eq_ascii_ci(tag, "tt")
+            if is_mono_tag {
+                demand.need_mono = true
+                child_mono = true
+                if in_italic {
+                    demand.need_mono_italic = true
+                }
+            }
+            let lvl = heading_level_from_tag(tag)
+            let is_bold_tag = (lvl >= 1u8 && lvl <= 6u8)
+                || eq_ascii_ci(tag, "strong")
+                || eq_ascii_ci(tag, "b")
+                || eq_ascii_ci(tag, "th")
+                || eq_ascii_ci(tag, "dt")
+            if is_bold_tag {
+                child_bold = true
+                if in_italic {
+                    demand.need_bold_italic = true
+                }
+            }
+            let is_italic_tag = eq_ascii_ci(tag, "em")
+                || eq_ascii_ci(tag, "i")
+                || eq_ascii_ci(tag, "cite")
+                || eq_ascii_ci(tag, "var")
+                || eq_ascii_ci(tag, "dfn")
+            let style_italic = if !is_italic_tag {
+                if bloodpdf.DomTree.node_get_attr(tree, id, "style") is .Some(st) {
+                    contains_ascii_ci(st, "italic") || contains_ascii_ci(st, "oblique")
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if is_italic_tag || style_italic {
+                demand.need_italic = true
+                child_italic = true
+                if child_bold {
+                    demand.need_bold_italic = true
+                }
+                if child_mono {
+                    demand.need_mono_italic = true
+                }
+            }
+
+            if eq_ascii_ci(tag, "section") {
+                if bloodpdf.DomTree.node_get_attr(tree, id, "id") is .Some(sid) && !sid.trim().is_empty() {
+                    child_section_opt = .Some(id)
+                }
+            } else if eq_ascii_ci(tag, "div") {
+                if bloodpdf.DomTree.node_get_attr(tree, id, "id") is .Some(sid)
+                    && !sid.trim().is_empty()
+                    && bloodpdf.DomTree.node_get_attr(tree, id, "class") is .Some(cls)
+                    && contains_ascii_ci(cls, "section")
+                {
+                    child_section_opt = .Some(id)
+                }
+            } else if lvl >= 1u8 && lvl <= 6u8 {
+                let text = collapse_whitespace(sanitize_pdf_text(bloodpdf.dom_text_content(tree, id)))
+                if !text.is_empty() {
+                    let orig_id = bloodpdf.DomTree.node_get_attr(tree, id, "id") ?? ""
+                    let section_id = if section_node_opt is .Some(sec_id) {
+                        (bloodpdf.DomTree.node_get_attr(tree, sec_id, "id") ?? "").trim()
+                    } else {
+                        ""
+                    }
+                    let base_slug = if !orig_id.is_empty() {
+                        slugify(orig_id, 40)
+                    } else if !section_id.is_empty() {
+                        slugify(section_id, 40)
+                    } else {
+                        slugify(text, 40)
+                    }
+                    let safe_slug = if base_slug.is_empty() { "section" } else { base_slug }
+                    let new_id = "${meta.slug}--${safe_slug}-${heading_counter}"
+                    heading_counter += 1
+
+                    id_overrides.insert(id, new_id.clone())
+                    if usage.active && !usage.ids.contains(new_id) {
+                        usage.ids.insert(new_id.clone())
+                    }
+                    record_heading_alias(mut heading_map, orig_id, new_id)
+                    if !section_id.is_empty() {
+                        record_heading_alias(mut heading_map, section_id, new_id)
+                    }
+                    let text_slug = slugify(text, 40)
+                    record_heading_alias(mut heading_map, text_slug, new_id)
+
+                    if lvl <= 4u8 {
+                        let toc_inner_buf = std.bytes.Bytes.new()
+                        let cid = n.first_child
+                        while cid != bloodpdf.DOM_NONE {
+                            serialize_heading_inner_for_toc(tree, cid, mut toc_inner_buf, 0)
+                            let cidx = cid.to_u64()
+                            if cidx >= tree.nodes.len() {
+                                break
+                            }
+                            cid = tree.nodes[cidx].next_sibling
+                        }
+                        let rich_html = std.bytes.Bytes.into_str_lossy(move toc_inner_buf).trim()
+                        toc.push(TocEntry {
+                            level: lvl
+                            id: new_id
+                            text: text.clone()
+                            html: if rich_html.is_empty() { escape_html_raw_only(text) } else { rich_html }
+                        })
+                    }
+                }
+            }
+        }
+        let start_len = stack.len()
+        let cid = n.first_child
+        while cid != bloodpdf.DOM_NONE {
+            stack.push((cid, child_section_opt, child_bold, child_mono, child_italic))
+            let cidx = cid.to_u64()
+            if cidx >= tree.nodes.len() {
+                break
+            }
+            cid = tree.nodes[cidx].next_sibling
+        }
+        let end_len = stack.len()
+        if end_len > start_len + 1 {
+            let lo = start_len
+            let hi = end_len - 1
+            while lo < hi {
+                let tmp = stack[lo]
+                stack[lo] = stack[hi]
+                stack[hi] = tmp
+                lo += 1
+                hi -= 1
+            }
+        }
+    }
+
+    (
+        IndexedPage {
+            url: move meta.url
+            page_key: move meta.key
+            page_top_id: move meta.top_id
+            tree: move tree
+            body_id: body_id
+            id_overrides: move id_overrides
+        },
+        heading_map,
+    )
+}
+
+/// Computes an `<a href>` rewrite on-the-fly during Pass 2 serialization (fused with
+/// `reserialize_with_overrides`, eliminating a separate DFS + `Map<u32, str>` per page).
+priv fn rewrite_anchor_href_inline(
+    raw_href: str,
+    ctx: HrefRewriteCtx,
+    anchor_map: Map<str, PageAnchorEntry>,
+    mut rewritten: u64,
+) -> Option<str> {
+    let trimmed = raw_href.trim()
+    if trimmed.starts_with("#") && trimmed.len() > 1 {
+        let frag = trimmed[1..trimmed.len()]
+        if anchor_map.get_view(ctx.current_page_key) is .Some(cur_entry) {
+            if lookup_heading_fragment(cur_entry.headings, frag) is .Some(target) {
+                rewritten += 1
+                return .Some("#$target")
+            }
+        }
+        return .None
+    }
+    if trimmed.is_empty()
+        || matches_ascii_at(trimmed, 0, "mailto:")
+        || matches_ascii_at(trimmed, 0, "tel:")
+    {
+        return .None
+    }
+    let resolved_key = if ctx.parsed_base_opt is .Some(pb) {
+        normalize_page_key_with_base(trimmed, pb, ctx.base_origin)
+    } else {
+        normalize_page_key(trimmed, ctx.page_url)
+    }
+    if resolved_key is .Some(page_key) {
+        let is_same_page = page_key == ctx.current_page_key
+        if (ctx.rewrite_cross_page || is_same_page)
+            && anchor_map.get_view(page_key) is .Some(entry)
+        {
+            let frag = extract_fragment(trimmed)
+            if !frag.is_empty() {
+                if lookup_heading_fragment(entry.headings, frag) is .Some(target) {
+                    rewritten += 1
+                    return .Some("#$target")
+                } else if ctx.rewrite_cross_page {
+                    rewritten += 1
+                    return .Some("#${entry.page_top_id}")
+                }
+            } else if ctx.rewrite_cross_page {
+                rewritten += 1
+                return .Some("#${entry.page_top_id}")
+            }
+        } else if ctx.has_http_base {
+            let path_and_frag = strip_origin_prefix(trimmed)
+            if resolve_url(ctx.base_url, path_and_frag) is .Some(remapped) {
+                return .Some(remapped)
+            }
+        } else if ctx.is_synthetic_local && trimmed.starts_with("http://docs.local") {
+            return .Some(strip_origin_prefix(trimmed))
+        }
+    }
+    .None
+}
+
+priv fn strip_origin_prefix(url: str) -> str {
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => return url.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(url.len())
+    out.push_str(parsed.path)
+    if parsed.query is .Some(q) && !q.is_empty() {
+        out.push_byte('?')
+        out.push_str(q)
+    }
+    let frag = extract_fragment(url)
+    if !frag.is_empty() {
+        out.push_byte('#')
+        out.push_str(frag)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Used ONLY in default publication mode (when `--includeSiteCss` is off and no site CSS is loaded).
+priv fn detect_default_admonition_kind(tag: str, cls_opt: Option<str>) -> str {
+    let is_div = eq_ascii_ci(tag, "div")
+    let is_details = !is_div && eq_ascii_ci(tag, "details")
+    if !is_div && !is_details {
+        return ""
+    }
+    let has_admon_cls = false
+    let found_kind = ""
+    if cls_opt is .Some(cls) {
+        for tok in std.text.split_whitespace(cls) {
+            if eq_ascii_ci(tok, "admonition") {
+                has_admon_cls = true
+            } else if found_kind.is_empty() && is_default_admonition_kind_token(tok) {
+                found_kind = std.text.ascii_lower_str(tok)
+            }
+        }
+    }
+    if is_div {
+        if has_admon_cls {
+            return if found_kind.is_empty() { "note" } else { found_kind }
+        }
+        return ""
+    }
+    if !found_kind.is_empty() {
+        return found_kind
+    }
+    if has_admon_cls {
+        return "note"
+    }
+    ""
+}
+
+/// Streams an HTML `class="..."` attribute value into `out`, encoding any non-CSS3-ident class
+/// tokens (e.g. Tailwind `x:flex`, `2xl:grid-cols-2`, `start-0.5`) via `push_encoded_css_class_token`
+/// when `encode_classes` is enabled.
+priv fn push_html_class_attr_value(mut out: std.bytes.Bytes, raw: str, encode_classes: bool) {
+    if !encode_classes {
+        push_escaped_html_attr(mut out, raw)
+        return
+    }
+    let n = raw.len()
+    let pos = 0u64
+    let emitted = 0u64
+    while pos < n {
+        while pos < n && is_ascii_ws(raw.byte(pos)) {
+            pos += 1
+        }
+        let start = pos
+        while pos < n && !is_ascii_ws(raw.byte(pos)) {
+            pos += 1
+        }
+        if pos > start {
+            if emitted > 0 {
+                out.push_byte(' ')
+            }
+            let tok = raw[start..pos]
+            if needs_css_class_encoding(tok) {
+                push_encoded_css_class_token(mut out, tok)
+            } else {
+                push_escaped_html_attr(mut out, tok)
+            }
+            emitted += 1
+        }
+    }
+}
+
+/// Rewrites any `class="..."` attribute inside a pre-serialized opening-tag attribute fragment
+/// (such as `<html ...>` or `<body ...>`) when escaped CSS class lowering is active.
+priv fn push_encoded_tag_attrs(mut out: std.bytes.Bytes, attrs_frag: str, encode_classes: bool) {
+    if !encode_classes || !contains_ascii_ci(attrs_frag, "class=") {
+        out.push_str(attrs_frag)
+        return
+    }
+    let n = attrs_frag.len()
+    let i = 0u64
+    let run_start = 0u64
+    while i + 7 < n {
+        if (attrs_frag.byte(i) == 'c' || attrs_frag.byte(i) == 'C')
+            && matches_ascii_at(attrs_frag, i, "class=\"")
+            && (i == 0 || is_ascii_ws(attrs_frag.byte(i - 1)))
+        {
+            let vstart = i + 7
+            let vend = vstart
+            while vend < n && attrs_frag.byte(vend) != '"' {
+                vend += 1
+            }
+            if vend < n {
+                out.push_str(attrs_frag[run_start..vstart])
+                push_html_class_attr_value(mut out, attrs_frag[vstart..vend], true)
+                i = vend
+                run_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if run_start < n {
+        out.push_str(attrs_frag[run_start..n])
+    }
+}
+
+priv fn is_non_emoji_svg(tree: bloodpdf.DomTree, node_id: u32, idx: u64) -> bool {
+    if !dom_tag_eq(tree, idx, "svg") {
+        return false
+    }
+    match bloodpdf.DomTree.node_get_attr(tree, node_id, "class") {
+        .Some(c) => !has_class_token(c, "dtp-emoji")
+        .None => true
+    }
+}
+
+/// Returns true if `node_id` already contains a real icon `<svg>` (ignoring inline `dtp-emoji`
+/// vector emojis so admonition titles with emojis still receive their `::before` icon).
+priv fn element_has_svg_child(tree: bloodpdf.DomTree, node_id: u32) -> bool {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    let cid = tree.nodes[idx].first_child
+    while cid != bloodpdf.DOM_NONE {
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        let cn = tree.nodes[cidx]
+        if cn.kind == bloodpdf.NodeKind.Element {
+            if is_non_emoji_svg(tree, cid, cidx) {
+                return true
+            }
+            let gcid = cn.first_child
+            while gcid != bloodpdf.DOM_NONE {
+                let gcidx = gcid.to_u64()
+                if gcidx >= tree.nodes.len() {
+                    break
+                }
+                if tree.nodes[gcidx].kind == bloodpdf.NodeKind.Element && is_non_emoji_svg(tree, gcid, gcidx) {
+                    return true
+                }
+                gcid = tree.nodes[gcidx].next_sibling
+            }
+        }
+        cid = cn.next_sibling
+    }
+    false
+}
+
+priv fn push_extra_dtp_classes(mut out: std.bytes.Bytes, rewrite_summary: bool, has_before: bool, has_after: bool) -> bool {
+    let wrote = false
+    if rewrite_summary {
+        out.push_str("dtp-summary")
+        wrote = true
+    }
+    if has_before {
+        if wrote { out.push_byte(' ') }
+        out.push_str("dtp-has-before-icon")
+        wrote = true
+    }
+    if has_after {
+        if wrote { out.push_byte(' ') }
+        out.push_str("dtp-has-after-icon")
+        wrote = true
+    }
+    wrote
+}
+
+priv fn reserialize_with_overrides(
+    tree: bloodpdf.DomTree,
+    node_id: u32,
+    id_overrides: Map<u32, str>,
+    href_ctx: HrefRewriteCtx,
+    anchor_map: Map<str, PageAnchorEntry>,
+    mut rewritten_links: u64,
+    mut css_engine: CssPseudoEngine,
+    parent_admon_kind: str,
+    in_code: bool,
+    mut out: std.bytes.Bytes,
+    depth: u64,
+) {
+    if depth > 128 {
+        return
+    }
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    let n = tree.nodes[idx]
+    if n.kind == bloodpdf.NodeKind.Comment {
+        return
+    }
+    if n.kind == bloodpdf.NodeKind.Text {
+        let s = n.data_start.to_u64()
+        let e = s + n.data_len.to_u64()
+        if e <= tree.text_buf.len() {
+            push_escaped_html_raw(mut out, tree.text_buf[s..e])
+        }
+        return
+    }
+    if n.kind == bloodpdf.NodeKind.Document {
+        let cid = n.first_child
+        while cid != bloodpdf.DOM_NONE {
+            reserialize_with_overrides(
+                tree, cid, id_overrides, href_ctx, anchor_map, mut rewritten_links,
+                mut css_engine, "", in_code, mut out, depth + 1,
+            )
+            let cidx = cid.to_u64()
+            if cidx >= tree.nodes.len() {
+                break
+            }
+            cid = tree.nodes[cidx].next_sibling
+        }
+        return
+    }
+
+    // Fast short-circuit for inline <svg> subtrees (no heading IDs, anchor rewrites, or CSS pseudo icons)
+    if n.is_svg {
+        reserialize_raw_element(tree, node_id, mut out, 0)
+        return
+    }
+
+    let tid = n.tag_id.to_u64()
+    let tag: view str = if tid < tree.tag_pool.len() { tree.tag_pool[tid] } else { "" }
+    let is_anchor = tag == "a" || tag == "A"
+    let child_in_code = in_code || eq_ascii_ci(tag, "pre") || eq_ascii_ci(tag, "code")
+
+    let override_id: Option<str> = if !id_overrides.is_empty() && heading_level_from_tag(tag) > 0u8 {
+        match id_overrides.get_view(node_id) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    // Universal CSS `::before` & `::after` icon materialization (site CSS mode) or default admonition fallback
+    let injected_prefix = ""
+    let injected_suffix = ""
+    let rewrite_summary_to_div = false
+    let child_admon_kind = ""
+    if !in_code {
+        if css_engine.has_site_css {
+            if css_engine.has_any_rules {
+                let cls_opt = bloodpdf.DomTree.node_get_attr(tree, node_id, "class")
+                if CssPseudoEngine.materialize_before_icon(mut css_engine, tree, node_id, tag, cls_opt) is .Some(icon_html) {
+                    if !element_has_svg_child(tree, node_id) {
+                        injected_prefix = icon_html
+                        if eq_ascii_ci(tag, "summary") {
+                            rewrite_summary_to_div = true
+                        }
+                    }
+                }
+                if css_engine.has_after_rules {
+                    if CssPseudoEngine.materialize_after_icon(mut css_engine, tree, node_id, tag, cls_opt) is .Some(after_html) {
+                        injected_suffix = after_html
+                    }
+                }
+            }
+        } else {
+            let is_div = eq_ascii_ci(tag, "div")
+            let is_details = !is_div && eq_ascii_ci(tag, "details")
+            let is_p = !is_div && !is_details && eq_ascii_ci(tag, "p")
+            let is_summary = !is_div && !is_details && !is_p && eq_ascii_ci(tag, "summary")
+            let cls_opt: Option<str> = if is_div || is_details || is_p || is_summary {
+                bloodpdf.DomTree.node_get_attr(tree, node_id, "class")
+            } else {
+                .None
+            }
+            if is_div || is_details {
+                child_admon_kind = detect_default_admonition_kind(tag, cls_opt)
+            }
+            if !parent_admon_kind.is_empty() {
+                let is_admon_title = is_summary
+                    || (is_p && match cls_opt {
+                        .Some(c) => has_class_token(c, "admonition-title")
+                        .None => false
+                    })
+                if is_admon_title && !element_has_svg_child(tree, node_id) {
+                    if builtin_default_admonition_icon_html(parent_admon_kind) is .Some(icon_html) {
+                        injected_prefix = icon_html
+                        if is_summary {
+                            rewrite_summary_to_div = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let emit_tag: view str = if rewrite_summary_to_div { "div" } else { tag }
+    let encode_cls = css_engine.has_escaped_classes
+    let has_before = !injected_prefix.is_empty()
+    let has_after = !injected_suffix.is_empty()
+
+    out.push_byte('<')
+    out.push_str(emit_tag)
+    let wrote_id = false
+    let wrote_class = false
+    let astart = n.data_start.to_u64()
+    let aend = astart + n.data_len.to_u64()
+    let ai = astart
+    while ai < aend && ai < tree.attrs.len() {
+        let a = tree.attrs[ai]
+        let nid = a.name_id.to_u64()
+        if nid < tree.tag_pool.len() {
+            let aname = tree.tag_pool[nid]
+            out.push_byte(' ')
+            out.push_str(aname)
+            out.push_str("=\"")
+            if override_id is .Some(new_id) && eq_ascii_ci(aname, "id") {
+                push_escaped_html_attr(mut out, new_id)
+                wrote_id = true
+            } else if is_anchor && eq_ascii_ci(aname, "href") && a.val_len > 0u32 {
+                let vs = a.val_start.to_u64()
+                let ve = vs + a.val_len.to_u64()
+                if ve <= tree.text_buf.len() {
+                    let raw_href = tree.text_buf[vs..ve]
+                    match rewrite_anchor_href_inline(raw_href, href_ctx, anchor_map, mut rewritten_links) {
+                        .Some(new_href) => push_escaped_html_attr(mut out, new_href)
+                        .None => push_escaped_html_attr(mut out, raw_href)
+                    }
+                }
+            } else if eq_ascii_ci(aname, "class") {
+                let wrote_extra = push_extra_dtp_classes(mut out, rewrite_summary_to_div, has_before, has_after)
+                if a.val_len > 0u32 {
+                    let vs = a.val_start.to_u64()
+                    let ve = vs + a.val_len.to_u64()
+                    if ve <= tree.text_buf.len() {
+                        if wrote_extra {
+                            out.push_byte(' ')
+                        }
+                        push_html_class_attr_value(mut out, tree.text_buf[vs..ve], encode_cls)
+                    }
+                }
+                wrote_class = true
+            } else if eq_ascii_ci(aname, "style") && a.val_len > 0u32 {
+                let vs = a.val_start.to_u64()
+                let ve = vs + a.val_len.to_u64()
+                if ve <= tree.text_buf.len() {
+                    let raw_st: view str = tree.text_buf[vs..ve]
+                    if raw_st.len() >= 5
+                        && (raw_st.contains("(") || raw_st.contains("#") || contains_ascii_ci(raw_st, "--shiki-light:"))
+                    {
+                        let lowered = lower_inline_style_value(raw_st.to_owned(), css_engine.root_vars)
+                        push_escaped_html_attr(mut out, lowered)
+                    } else {
+                        push_escaped_html_attr(mut out, raw_st)
+                    }
+                }
+            } else if a.val_len > 0u32 {
+                let vs = a.val_start.to_u64()
+                let ve = vs + a.val_len.to_u64()
+                if ve <= tree.text_buf.len() {
+                    push_escaped_html_attr(mut out, tree.text_buf[vs..ve])
+                }
+            }
+            out.push_byte('"')
+        }
+        ai += 1
+    }
+    if !wrote_class && (rewrite_summary_to_div || has_before || has_after) {
+        out.push_str(" class=\"")
+        let _ = push_extra_dtp_classes(mut out, rewrite_summary_to_div, has_before, has_after)
+        out.push_byte('"')
+    }
+    if !wrote_id {
+        if override_id is .Some(new_id) {
+            out.push_str(" id=\"")
+            push_escaped_html_attr(mut out, new_id)
+            out.push_byte('"')
+        }
+    }
+    out.push_byte('>')
+
+    if is_void_tag(emit_tag) {
+        return
+    }
+    if has_before {
+        out.push_str(injected_prefix)
+    }
+
+    let cid = n.first_child
+    while cid != bloodpdf.DOM_NONE {
+        reserialize_with_overrides(
+            tree,
+            cid,
+            id_overrides,
+            href_ctx,
+            anchor_map,
+            mut rewritten_links,
+            mut css_engine,
+            child_admon_kind,
+            child_in_code,
+            mut out,
+            depth + 1,
+        )
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        cid = tree.nodes[cidx].next_sibling
+    }
+
+    if has_after {
+        out.push_str(injected_suffix)
+    }
+    out.push_str("</")
+    out.push_str(emit_tag)
+    out.push_byte('>')
+}
+
+priv struct DocumentHeadArgs {
+    doc_title: str
+    site_css: str
+    html_attrs: str
+    body_attrs: str
+    page_css: str
+    user_css_style: str
+}
+
+pub struct PreparedDocument {
+    pub title: str
+    pub site_css: str
+    pub html_attrs: str
+    pub body_attrs: str
+    pub cover_html: str
+    pub toc_html: str
+    pub page_css: str
+    pub toc_entries: Vec<TocEntry>
+    pub font_demand: FontDemand
+    pub est_total_bytes: u64
+    anchor_map: Map<str, PageAnchorEntry>
+    indexed_pages: Vec<Option<IndexedPage>>
+    css_engine: CssPseudoEngine
+    usage_filter: CssUsageFilter
+}
+
+priv fn write_document_head(
+    mut html_buf: std.bytes.Bytes,
+    args: DocumentHeadArgs,
+    mut css_engine: CssPseudoEngine,
+    usage_filter: CssUsageFilter,
+) {
+    let site_style_buf = if !args.site_css.is_empty() {
+        std.bytes.Bytes.with_capacity(args.site_css.len() / 2 + 1024)
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let accent = "#2563eb"
+    if !args.site_css.is_empty() {
+        accent = push_sanitized_site_css_filtered(mut site_style_buf, args.site_css, mut css_engine, usage_filter)
+    }
+
+    html_buf.push_str("<!DOCTYPE html>\n<html")
+    if !args.site_css.is_empty() && !args.html_attrs.is_empty() {
+        push_encoded_tag_attrs(mut html_buf, args.html_attrs, css_engine.has_escaped_classes)
+    } else {
+        html_buf.push_str(" lang=\"en\" data-theme=\"light\"")
+    }
+    html_buf.push_str(">\n<head>\n<meta charset=\"utf-8\">\n<title>")
+    push_escaped_html_text(mut html_buf, args.doc_title)
+    html_buf.push_str("</title>\n")
+    if !args.site_css.is_empty() {
+        html_buf.push_str("<style>\n")
+        html_buf.push_bytes(site_style_buf.view_of())
+        html_buf.push_str("\n</style>\n<style>\n")
+        html_buf.push_str(site_css_print_hardening_css(accent))
+    } else {
+        html_buf.push_str("<style>\n")
+        html_buf.push_str(default_print_css("#2563eb"))
+    }
+    if !args.page_css.is_empty() {
+        html_buf.push_str("\n")
+        push_escaped_style_slice(mut html_buf, args.page_css, 0, args.page_css.len())
+    }
+    if !args.user_css_style.is_empty() {
+        html_buf.push_str("\n/* User --cssStyle */\n")
+        push_escaped_style_slice(mut html_buf, args.user_css_style, 0, args.user_css_style.len())
+    }
+    html_buf.push_str("\n</style>\n</head>\n<body")
+    if !args.site_css.is_empty() && !args.body_attrs.is_empty() {
+        push_encoded_tag_attrs(mut html_buf, args.body_attrs, css_engine.has_escaped_classes)
+    }
+    html_buf.push_str(">\n")
+}
+
+/// Runs Pass 1 of document assembly: parses each page ONCE, assigns deterministic heading IDs,
+/// builds the TOC, cross-page anchor map & CSS tree-shaking filter, tracks TrueType font demand,
+/// and releases each raw `crawl.pages[i].content_html` string incrementally as it is indexed.
+pub fn prepare_document(move crawl: CrawlResult, cfg: Config) -> PreparedDocument {
+    let doc_title = if !cfg.cover_title.is_empty() {
+        cfg.cover_title.clone()
+    } else if !crawl.pages.is_empty() && !crawl.pages[0].title.is_empty() {
+        crawl.pages[0].title.clone()
+    } else {
+        "Documentation"
+    }
+
+    let toc: Vec<TocEntry> = []
+    let anchor_map = Map.new<str, PageAnchorEntry>()
+    let indexed_pages: Vec<Option<IndexedPage>> = []
+    let heading_counter = 0u64
+    let est_pages_bytes = 0u64
+    let demand = FontDemand.default()
+    let usage_filter = if !crawl.site_css.is_empty() {
+        create_document_usage_filter(crawl.html_attrs, crawl.body_attrs)
+    } else {
+        CssUsageFilter.unfiltered()
+    }
+
+    // Pass 1: parse each page ONCE, releasing each raw HTML string immediately after indexing
+    for i in 0..crawl.pages.len() {
+        let page_url = crawl.pages[i].url.clone()
+        est_pages_bytes += crawl.pages[i].content_html.len() + 64
+        let page_key = canonicalize_path(url_pathname(page_url))
+        let page_slug = build_page_slug(page_key)
+        let page_top_id = "page-${page_slug}-${i}"
+
+        let (indexed, heading_map) = parse_and_index_page(
+            crawl.pages[i].content_html,
+            PageIndexMeta {
+                url: move page_url
+                key: page_key.clone()
+                slug: page_slug.clone()
+                top_id: page_top_id.clone()
+            },
+            mut heading_counter,
+            mut toc,
+            mut demand,
+            mut usage_filter,
+        )
+        crawl.pages[i].content_html = ""
+
+        if !anchor_map.contains(page_key) {
+            anchor_map.insert(page_key, PageAnchorEntry {
+                page_top_id: move page_top_id
+                headings: move heading_map
+            })
+        }
+        indexed_pages.push(.Some(move indexed))
+    }
+    crawl.pages.clear()
+
+    if !demand.need_italic {
+        if (!crawl.site_css.is_empty()
+            && (contains_ascii_ci(crawl.site_css, "italic") || contains_ascii_ci(crawl.site_css, "oblique")))
+            || (!cfg.css_style.is_empty()
+                && (contains_ascii_ci(cfg.css_style, "italic") || contains_ascii_ci(cfg.css_style, "oblique")))
+        {
+            demand.need_italic = true
+            if demand.need_mono {
+                demand.need_mono_italic = true
+            }
+        }
+    }
+
+    let cover_html = if cfg.disable_cover {
+        ""
+    } else {
+        build_cover_html(doc_title, cfg.cover_sub, crawl.cover_image_html)
+    }
+    let toc_html = if cfg.disable_toc || toc.is_empty() {
+        ""
+    } else {
+        build_toc_html(cfg.toc_title, toc.view_of())
+    }
+    let page_css = build_page_css(cfg, doc_title)
+    let est_total_bytes = est_pages_bytes + crawl.site_css.len() / 2 + cover_html.len() + toc_html.len() + 20_000
+
+    PreparedDocument {
+        title: doc_title
+        site_css: move crawl.site_css
+        html_attrs: move crawl.html_attrs
+        body_attrs: move crawl.body_attrs
+        cover_html: move cover_html
+        toc_html: move toc_html
+        page_css: move page_css
+        toc_entries: move toc
+        font_demand: demand
+        est_total_bytes
+        anchor_map: move anchor_map
+        indexed_pages: move indexed_pages
+        css_engine: CssPseudoEngine.empty()
+        usage_filter: move usage_filter
+    }
+}
+
+/// Streams `<head>`, cover, TOC, and `<main>` opening tag for `prep` into `buf`,
+/// releasing `prep`'s CSS/cover/TOC/usage-filter buffers immediately afterward.
+pub fn write_prepared_preamble(mut prep: PreparedDocument, cfg: Config, mut buf: std.bytes.Bytes) {
+    let site_css = move prep.site_css
+    prep.site_css = ""
+    let html_attrs = move prep.html_attrs
+    prep.html_attrs = ""
+    let body_attrs = move prep.body_attrs
+    prep.body_attrs = ""
+    let page_css = move prep.page_css
+    prep.page_css = ""
+    let usage = move prep.usage_filter
+    prep.usage_filter = CssUsageFilter.unfiltered()
+    write_document_head(
+        mut buf,
+        DocumentHeadArgs {
+            doc_title: prep.title.clone()
+            site_css: move site_css
+            html_attrs: move html_attrs
+            body_attrs: move body_attrs
+            page_css: move page_css
+            user_css_style: cfg.css_style.clone()
+        },
+        mut prep.css_engine,
+        usage,
+    )
+    if !prep.cover_html.is_empty() {
+        buf.push_str(prep.cover_html)
+        prep.cover_html = ""
+    }
+    if !prep.toc_html.is_empty() {
+        buf.push_str(prep.toc_html)
+        prep.toc_html = ""
+    }
+    buf.push_str("<main class=\"dtp-content\">\n")
+}
+
+/// Returns the number of indexed pages in `prep`.
+pub fn prepared_page_count(prep: PreparedDocument) -> u64 {
+    prep.indexed_pages.len()
+}
+
+/// Streams page `page_idx` into `buf` with heading ID, inline style, CSS pseudo-icon, and
+/// fused hyperlink overrides, then immediately releases that page's `DomTree` (`= .None`) so
+/// peak memory shrinks monotonically during streaming render.
+pub fn stream_prepared_page(
+    mut prep: PreparedDocument,
+    page_idx: u64,
+    cfg: Config,
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    if page_idx >= prep.indexed_pages.len() {
+        return 0u64
+    }
+    let page_opt = std.mem.replace(mut prep.indexed_pages[page_idx], .None)
+    let .Some(page) = page_opt else {
+        return 0u64
+    }
+
+    let parsed_base_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(page.url)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let base_origin = if parsed_base_opt is .Some(pb0) { pb0.origin() } else { "" }
+    let href_ctx = HrefRewriteCtx {
+        page_url: page.url.clone()
+        current_page_key: page.page_key.clone()
+        base_url: cfg.base_url.clone()
+        has_http_base: is_http_url(cfg.base_url)
+        is_synthetic_local: page.url.starts_with("http://docs.local")
+        rewrite_cross_page: !cfg.no_internal_links
+        parsed_base_opt: move parsed_base_opt
+        base_origin
+    }
+
+    let rewritten = 0u64
+    buf.push_str("<section class=\"dtp-doc-page\" id=\"")
+    push_escaped_html_attr(mut buf, page.page_top_id)
+    buf.push_str("\">\n")
+    let body_idx = page.body_id.to_u64()
+    if body_idx < page.tree.nodes.len() {
+        let cid = page.tree.nodes[body_idx].first_child
+        while cid != bloodpdf.DOM_NONE {
+            reserialize_with_overrides(
+                page.tree,
+                cid,
+                page.id_overrides,
+                href_ctx,
+                prep.anchor_map,
+                mut rewritten,
+                mut prep.css_engine,
+                "",
+                false,
+                mut buf,
+                0,
+            )
+            let cidx = cid.to_u64()
+            if cidx >= page.tree.nodes.len() {
+                break
+            }
+            cid = page.tree.nodes[cidx].next_sibling
+        }
+    }
+    buf.push_str("\n</section>\n")
+    rewritten
+}
+
+/// Releases all remaining page & anchor tables in `prep` prior to PDF finalization.
+pub fn clear_prepared_pages(mut prep: PreparedDocument) {
+    prep.indexed_pages.clear()
+    prep.anchor_map.clear()
+    prep.css_engine = CssPseudoEngine.empty()
+    prep.usage_filter = CssUsageFilter.unfiltered()
+}
+
+/// Builds the complete, self-contained HTML5 + CSS3 Paged Media document ready for `bloodpdf`.
+/// Takes ownership of `crawl` so source pages and raw CSS are freed immediately after assembly.
+pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocument {
+    let prep = prepare_document(move crawl, cfg)
+    let html_buf = std.bytes.Bytes.with_capacity(prep.est_total_bytes)
+    write_prepared_preamble(mut prep, cfg, mut html_buf)
+
+    let total_rewritten = 0u64
+    let n_pages = prepared_page_count(prep)
+    for i in 0..n_pages {
+        total_rewritten += stream_prepared_page(mut prep, i, cfg, mut html_buf)
+    }
+    clear_prepared_pages(mut prep)
+    html_buf.push_str("</main>\n</body>\n</html>\n")
+
+    AssembledDocument {
+        html: std.bytes.Bytes.into_str_lossy(move html_buf)
+        title: move prep.title
+        toc_entries: move prep.toc_entries
+        internal_links_rewritten: total_rewritten
+        font_demand: prep.font_demand
+    }
+}
+
+priv fn build_cover_html(title: str, subtitle: str, cover_image_html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<div class=\"pdf-cover dtp-cover\">\n")
+    out.push_str("  <div class=\"dtp-cover-rule\"></div>\n")
+    out.push_str("  <div class=\"dtp-cover-title\">")
+    push_escaped_html_text_rich(mut out, title)
+    out.push_str("</div>\n")
+    if !subtitle.is_empty() {
+        let sub_escaped = escape_html_text_rich(subtitle)
+            .replace("&lt;br/&gt;", "<br/>")
+            .replace("&lt;br /&gt;", "<br/>")
+            .replace("&lt;br&gt;", "<br/>")
+        out.push_str("  <div class=\"dtp-cover-sub\">")
+        out.push_str(sub_escaped)
+        out.push_str("</div>\n")
+    }
+    if !cover_image_html.is_empty() {
+        out.push_str("  ")
+        out.push_str(cover_image_html)
+        out.push_str("\n")
+    }
+    out.push_str("</div>\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn build_toc_html(toc_title: str, entries: [TocEntry]) -> str {
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 128 + 256)
+    out.push_str("<nav class=\"toc-page dtp-toc\">\n")
+    if !toc_title.is_empty() {
+        out.push_str("  <div class=\"toc-header dtp-toc-title\">")
+        push_escaped_html_text_rich(mut out, toc_title)
+        out.push_str("</div>\n")
+    }
+    out.push_str("  <ul class=\"dtp-toc-list\">\n")
+    for e in entries {
+        out.push_str("    <li class=\"toc-item toc-item-")
+        out.push_u64(e.level.to_u64())
+        out.push_str(" dtp-toc-item dtp-toc-l")
+        out.push_u64(e.level.to_u64())
+        out.push_str("\"><a href=\"#")
+        push_escaped_html_attr(mut out, e.id)
+        out.push_str("\">")
+        out.push_str(e.html)
+        out.push_str("</a></li>\n")
+    }
+    out.push_str("  </ul>\n</nav>\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}

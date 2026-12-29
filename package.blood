@@ -1,0 +1,20 @@
+Package {
+    name: "docs_to_pdf"
+    version: "2.0.0" // x-release-please-version
+    entry: "docs_to_pdf.main"
+    toolchain: "0.0.25"
+    // Note: .Process and .Random are transitively required by std pkg/http v0.0.25;
+    // docs_to_pdf itself spawns no subprocesses and keeps bloodpdf at caps: [].
+    caps: [.Stdio, .Env, .Fs, .Net, .Clock, .Random, .Scheduler, .Process]
+    deps: [
+        Dep { name: "bloodpdf", source: .Git { url: "https://github.com/ilyasakin/bloodpdf.git", tag: "v1.2.3", path: "core" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "mermaid", source: .Blood, caps: [] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

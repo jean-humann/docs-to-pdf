@@ -1,7 +1,7 @@
 {
   "name": "docs-to-pdf",
-  "version": "1.4.0",
-  "description": "Generate PDF from Docusaurus",
+  "version": "2.0.0",
+  "description": "Fast, zero-Chromium documentation to PDF 1.7 generator (Pure Blood + bloodpdf)",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jean-humann/docs-to-pdf.git"
@@ -10,76 +10,44 @@
     "url": "https://github.com/jean-humann/docs-to-pdf/issues"
   },
   "homepage": "https://github.com/jean-humann/docs-to-pdf",
-  "main": "lib/cli.js",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "docs-to-pdf": "bin/docs-to-pdf.js"
+  },
+  "files": [
+    "bin/docs-to-pdf.js",
+    "lib/",
+    "scripts/postinstall.js",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
-    "dev": "tsc --watch",
-    "build": "tsc",
-    "commitlint": "commitlint --from=HEAD~1",
-    "prepare": "husky",
-    "lint": "eslint \"*/**/*.{js,ts}\"",
-    "lint:fix": "eslint \"*/**/*.{js,ts}\" --fix",
-    "test": "jest --detectOpenHandles --forceExit"
+    "postinstall": "node ./scripts/postinstall.js",
+    "test": "node --test tests/npm/*.test.js",
+    "build:blood": "blood build --release -o docs-to-pdf",
+    "test:blood": "blood check && blood test && blood lint"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.17.0"
   },
-  "bin": "lib/cli.js",
   "keywords": [
     "pdf",
     "docusaurus",
-    "gitbook"
+    "vitepress",
+    "mkdocs",
+    "documentation",
+    "docs-to-pdf",
+    "blood",
+    "bloodpdf"
   ],
   "author": "Jean Humann <jean.humann@gmail.com> (https://github.com/jean-humann)",
-  "license": "MIT",
-  "dependencies": {
-    "chalk": "^4.1.2",
-    "commander": "^14.0.1",
-    "console-stamp": "^3.1.2",
-    "express": "^5.1.0",
-    "fs-extra": "^11.2.0",
-    "html-entities": "^2.5.2",
-    "pdf-lib": "^1.17.1",
-    "puppeteer": "^24.0.0",
-    "puppeteer-autoscroll-down": "^2.0.0",
-    "puppeteer-core": "^24.0.0",
-    "sanitize-html": "^2.17.0"
-  },
-  "devDependencies": {
-    "@commitlint/cli": "^20.1.0",
-    "@commitlint/config-conventional": "^20.0.0",
-    "@jest/globals": "^30.2.0",
-    "@tsconfig/node20": "^20.1.4",
-    "@types/express": "^5.0.0",
-    "@types/fs-extra": "^11.0.1",
-    "@types/jest": "^30.0.0",
-    "@types/node": "^24.9.1",
-    "@types/sanitize-html": "^2",
-    "@types/supertest": "^6.0.2",
-    "@typescript-eslint/eslint-plugin": "^8.18.2",
-    "@typescript-eslint/parser": "^8.18.2",
-    "commitlint": "^20.1.0",
-    "core-js": "^3.39.0",
-    "eslint": "^9.17.0",
-    "eslint-config-prettier": "^10.1.8",
-    "eslint-plugin-prettier": "^5.2.1",
-    "husky": "^9.1.7",
-    "jest": "^30.2.0",
-    "jest-environment-jsdom": "^30.2.0",
-    "jest-junit": "^16.0.0",
-    "lint-staged": "^16.2.6",
-    "prettier": "^3.4.2",
-    "supertest": "^7.0.0",
-    "ts-jest": "^29.4.5",
-    "ts-node": "^10.9.2",
-    "typescript": "^5.7.2"
-  },
-  "files": [
-    "lib/**/*",
-    "bin/**/*"
-  ],
-  "lint-staged": {
-    "*.{js,ts}": [
-      "./node_modules/.bin/eslint --fix"
-    ]
-  }
+  "license": "MIT"
 }

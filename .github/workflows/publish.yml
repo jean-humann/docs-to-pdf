@@ -1,46 +1,216 @@
-# This workflow will run tests using node and then publish a package to GitHub Packages when a release is created
-# For more information see: https://docs.github.com/en/actions/publishing-packages/publishing-nodejs-packages
-
 name: Publish
+
+permissions: {}
 
 on:
   release:
     types: [published]
-  # Allow re-publishing the current version manually (e.g. if a release-time
-  # publish failed). Publishes whatever version is in package.json on the ref.
   workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: 'Publish npm wrapper package'
+        type: boolean
+        default: true
+      publish_docker:
+        description: 'Build and push multi-arch Docker image'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Run verification & packaging checks without publishing'
+        type: boolean
+        default: true
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  publish-npm:
-    name: Publish npm packages
-    runs-on: ubuntu-latest
+  build-binaries:
+    name: Build Release Binary (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     permissions:
       contents: read
-      id-token: write # OIDC token for npm Trusted Publishing + provenance
+    env:
+      BLOOD_VERSION: '0.0.25'
+      BLOOD_CPU: 'generic'
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            artifact: docs-to-pdf-linux-x86_64
+            sha256: '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84'
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            artifact: docs-to-pdf-linux-arm64
+            sha256: '68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249'
+          - os: macos-14
+            target: macos-arm64
+            artifact: docs-to-pdf-macos-arm64
+            sha256: 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566'
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v6
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org/
-      - name: Install dependencies
-        run: yarn
-      - name: Build packages
-        run: yarn build
-      # npm Trusted Publishing (OIDC) requires npm >= 11.5.1; node 22 ships npm 10.
-      - name: Upgrade npm for OIDC trusted publishing
-        run: npm install -g npm@latest
-      - name: Publish packages
-        # Authentication is via the GitHub OIDC token + the npm Trusted Publisher
-        # configured for this repo/workflow - no NPM_TOKEN needed. --provenance
-        # generates a signed attestation linking the package to this repo + commit.
-        run: npm publish --provenance --access public
-  publish-docker:
-    name: Publish docker images
-    # Only on real releases; manual workflow_dispatch re-publishes npm only.
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ matrix.sha256 }}
+
+      - name: Cache Blood packages & build store
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.target }}.tar.gz"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.sha256 }}  /tmp/blood.tar.gz" | sha256sum -c -
+          else
+            echo "${{ matrix.sha256 }}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          fi
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          rm -f /tmp/blood.tar.gz
+
+      - name: Add Blood toolchain to PATH
+        run: echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Fetch dependencies, check, test, lint & build release binary
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          blood pkg fetch
+          blood check --frozen && blood test --frozen && blood lint --frozen
+          blood build --release --frozen -o "$ARTIFACT"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            strip -x "$ARTIFACT"
+          else
+            strip --strip-all "$ARTIFACT"
+          fi
+          chmod +x "$ARTIFACT"
+          ls -lh "$ARTIFACT"
+          "./$ARTIFACT" --vers
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          retention-days: 7
+
+  publish-release-assets:
+    name: Upload Binaries & SHA256SUMS to GitHub Release
+    needs: build-binaries
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download built binaries
+        uses: actions/download-artifact@v6
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          chmod +x docs-to-pdf-*
+          sha256sum docs-to-pdf-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach binaries and checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            dist/docs-to-pdf-* \
+            dist/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+  publish-npm:
+    name: Publish npm wrapper package (OIDC Trusted Publishing)
+    needs: [build-binaries, publish-release-assets]
+    if: >-
+      always() &&
+      needs.build-binaries.result == 'success' &&
+      (
+        (github.event_name == 'release' && needs.publish-release-assets.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_npm)
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Download linux-x86_64 binary for pre-publish smoke test
+        uses: actions/download-artifact@v6
+        with:
+          name: docs-to-pdf-linux-x86_64
+          path: .
+
+      - name: Verify version parity and GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          BIN_VERSION="$(chmod +x docs-to-pdf-linux-x86_64 && ./docs-to-pdf-linux-x86_64 --vers | awk '{print $2}')"
+          if [ "$BIN_VERSION" != "$PKG_VERSION" ]; then
+            echo "Version mismatch: binary=$BIN_VERSION package.json=$PKG_VERSION" >&2
+            exit 1
+          fi
+          if [ -n "$RELEASE_TAG" ] && [ "$RELEASE_TAG" != "v${PKG_VERSION}" ]; then
+            echo "Tag mismatch: release=$RELEASE_TAG expected=v${PKG_VERSION}" >&2
+            exit 1
+          fi
+          if [ "$DRY_RUN" != "true" ]; then
+            ASSETS="$(gh release view "v${PKG_VERSION}" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')"
+            for required in SHA256SUMS.txt docs-to-pdf-linux-x86_64 docs-to-pdf-linux-arm64 docs-to-pdf-macos-arm64; do
+              echo "$ASSETS" | grep -Fxq "$required" || {
+                echo "Missing required release asset $required on v${PKG_VERSION}" >&2
+                exit 1
+              }
+            done
+          fi
+
+      - name: Smoke-test npm wrapper
+        run: |
+          mv docs-to-pdf-linux-x86_64 docs-to-pdf
+          chmod +x docs-to-pdf
+          npm test
+          npm pack --dry-run
+          rm -f docs-to-pdf
+
+      - name: Publish docs-to-pdf npm package
+        if: github.event_name == 'release' || !inputs.dry_run
+        run: npm publish --provenance --access public
+
+  publish-docker:
+    name: Publish Docker image to GHCR
+    needs: build-binaries
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -48,44 +218,52 @@ jobs:
       REGISTRY: ghcr.io
       IMAGE_NAME: ${{ github.repository }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-      - name: Install dependencies
-        run: yarn
-      - name: Build packages
-        run: yarn build
-      - name: Pack packages for docker
-        run: docker/pack.sh ${{ matrix.os }}
-      - name: Login to GitHub Packages
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v6
+
+      - name: Download prebuilt Linux binaries (avoids QEMU recompilation)
+        uses: actions/download-artifact@v6
+        with:
+          pattern: docs-to-pdf-linux-*
+          path: dist-raw
+          merge-multiple: true
+
+      - name: Arrange prebuilt binaries by TARGETARCH
+        run: |
+          mkdir -p dist/amd64 dist/arm64
+          cp dist-raw/docs-to-pdf-linux-x86_64 dist/amd64/docs-to-pdf
+          cp dist-raw/docs-to-pdf-linux-arm64 dist/arm64/docs-to-pdf
+          chmod +x dist/amd64/docs-to-pdf dist/arm64/docs-to-pdf
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Login to GitHub Container Registry
+        if: github.event_name == 'release' || !inputs.dry_run
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Extract metadata (tags, labels) for Docker
+
+      - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=auto
           tags: |
-            type=semver,pattern={{version}},suffix=-node${{ matrix.node-version }}-${{ matrix.os }}
-            type=semver,pattern={{major}}.{{minor}},suffix=-node${{ matrix.node-version }}-${{ matrix.os }}
-            type=raw,value=latest-node${{ matrix.node-version }}-${{ matrix.os }}
-      - name: Publish Docker image
-        uses: docker/build-push-action@v6
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build & push multi-arch Docker image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
-          context: ./docker/${{ matrix.os }}
-          push: true
-          build-args: |
-            NODE_VERSION=${{ matrix.node-version }}
+          context: .
+          target: runtime-prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'release' || !inputs.dry_run }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-    strategy:
-      matrix:
-        os:
-          - alpine
-          - debian
-        node-version:
-          - 20
-          - 22
-          - 24
+          cache-from: type=gha,scope=docker-publish
+          cache-to: type=gha,mode=max,scope=docker-publish
