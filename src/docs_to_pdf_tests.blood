@@ -1,5 +1,10 @@
 namespace docs_to_pdf
 
+priv fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
+    let icons = CssIconRegistry.empty()
+    push_sanitized_site_css_with_icons(mut out, css, mut icons)
+}
+
 // ============================================================================
 // Comprehensive Unit & Offline End-to-End Tests
 // Zero network, zero Chromium — uses http.Client.Stub + std.sys.MemFs + bloodpdf
@@ -419,12 +424,14 @@ test "Site CSS sanitizer is comment-safe and quoted-string-safe around scrollbar
     assert !std.text.ascii_lower_str(clean).contains("</style")
 }
 
-test "MkDocs Material slate stripping, root accent preservation, and Termynal dark ANSI foreground lifting" {
-    let mkdocs_css = ":root{--md-primary-fg-color:#4051b5}[data-md-color-primary=blue-grey]{--md-primary-fg-color:#546d78}[data-md-color-scheme=slate]{--md-default-bg-color:#1e2129}"
+test "MkDocs Material slate stripping, @page margin stripping, root accent preservation, and Termynal dark ANSI foreground lifting" {
+    let mkdocs_css = "@page{margin:25mm}:root{--md-primary-fg-color:#4051b5}[data-md-color-primary=blue-grey]{--md-primary-fg-color:#546d78}[data-md-color-scheme=slate]{--md-default-bg-color:#1e2129}"
     let clean_buf = std.bytes.Bytes.new()
     let accent = push_sanitized_site_css(mut clean_buf, mkdocs_css)
     let clean = std.text.from_utf8_lossy(clean_buf.view_of())
     assert accent == "#4051b5"
+    assert !clean.contains("@page")
+    assert !clean.contains("25mm")
     assert !clean.contains("slate")
     assert !clean.contains("#1e2129")
 
@@ -1515,4 +1522,84 @@ test "End-to-end streaming render_prepared_to_file matches assemble_document + r
         let _ = try { std.sys.Fs.remove(out_pdf)?; true } catch { std.sys.IoError { .. } => false }
         let _ = try { std.sys.Fs.remove(out_html)?; true } catch { std.sys.IoError { .. } => false }
     }
+}
+
+test "CSS icon extractor & materializer renders VitePress [data-title], MkDocs admonitions, and Starlight terminal dots" {
+    let site_css = """
+    :root {
+      --vp-c-brand-1: #3451b2;
+      --md-admonition-icon--note: url('data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>');
+      --md-admonition-icon--tip: url('data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2L2 22h20z"/></svg>');
+    }
+    [data-title=npm]:before{content:"";--icon:url("data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' width='1em' height='1em' viewBox='0 0 32 32'%3E%3Cpath fill='%23c12127' d='M2 2h28v28H2'%2F%3E%3C%2Fsvg%3E")}
+    html.dark [data-title=npm]:before{content:"";--icon:url("data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' width='1em' height='1em' viewBox='0 0 32 32'%3E%3Cpath fill='%23ffffff' d='M2 2h28v28H2'%2F%3E%3C%2Fsvg%3E")}
+    [data-title=package\\.json]:before,[data-title=".vitepress/config.js"]:before{content:"";--icon:url("data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' width='1em' height='1em' viewBox='0 0 32 32'%3E%3Cpath fill='%2383cd29' d='M4 4h24v24H4'%2F%3E%3C%2Fsvg%3E")}
+    """
+
+    let page_html = """
+    <div class="vp-code-group">
+      <div class="tabs">
+        <label data-title="npm">npm</label>
+        <label data-title="package.json">package.json</label>
+        <label data-title=".vitepress/config.js">.vitepress/config.js</label>
+      </div>
+    </div>
+    <details open="open"><summary>AI coding agents</summary><p>Use uvx.</p></details>
+    <div class="admonition tip"><p class="admonition-title">Tip</p><p>Fast tip.</p></div>
+    <figure class="frame is-terminal"><figcaption class="header"><span class="title"></span></figcaption><pre><code>npm run dev</code></pre></figure>
+    """
+
+    let cfg = Config.default()
+    cfg.disable_cover = true
+    cfg.disable_toc = true
+    let doc = assemble_document(
+        CrawlResult {
+            pages: [CrawledPage { url: "https://docs.example.com/guide", title: "Guide", content_html: page_html }]
+            site_css: site_css
+            html_attrs: " lang=\"en\" data-theme=\"light\""
+            body_attrs: ""
+            cover_image_html: ""
+            pages_visited: 1
+            pages_kept: 1
+            assets_inlined: 0
+            warnings: []
+        },
+        cfg,
+    )
+
+    // VitePress light-mode SVG icons injected into [data-title] labels (dark #ffffff variant ignored)
+    assert doc.html.contains("<label data-title=\"npm\"><span class=\"dtp-css-icon\"><svg class=\"dtp-tab-svg\"")
+    assert doc.html.contains("fill=\"#c12127\"")
+    assert !doc.html.contains("<label data-title=\"npm\"><span class=\"dtp-css-icon\"><svg class=\"dtp-tab-svg\" width=\"11\" height=\"11\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><path fill=\"#ffffff\"")
+    assert doc.html.contains("<label data-title=\"package.json\"><span class=\"dtp-css-icon\"><svg class=\"dtp-tab-svg\"")
+    assert doc.html.contains("<label data-title=\".vitepress/config.js\"><span class=\"dtp-css-icon\"><svg class=\"dtp-tab-svg\"")
+
+    // MkDocs Material <details><summary> rewritten to <div class="dtp-summary"> with blue-tinted Lucide icon (no hardcoded ▼)
+    assert doc.html.contains("<div class=\"dtp-summary\"><span class=\"dtp-admon-icon\"><svg class=\"dtp-admon-svg\"")
+    assert doc.html.contains("stroke=\"#2563eb\"")
+    assert !doc.html.contains("<summary>AI coding agents</summary>")
+
+    // Classic uncolored MDI tip SVG gets emerald semantic fill injected
+    assert doc.html.contains("<p class=\"admonition-title\"><span class=\"dtp-admon-icon\"><svg class=\"dtp-admon-svg\"")
+    assert doc.html.contains("fill=\"#059669\"")
+
+    // Starlight Expressive Code terminal frame header gets 3 subtle macOS dots SVG
+    assert doc.html.contains("<figcaption class=\"header\"><span class=\"dtp-ec-dots\"><svg")
+}
+
+test "FastAPI Termynal emits macOS window header bar and crisp inline vector emojis" {
+    let html = "<div class=\"termy\"><pre><code>$ uv run fastapi dev\n  FastAPI  Starting development server 🚀\n  module   🐍 main.py</code></pre></div>"
+    let tree = bloodpdf.parse_html(html)
+    let termy_id = query_first(tree, tree.root, ".termy") ?? 0u32
+    let out = std.bytes.Bytes.new()
+    assert emit_termy_block(tree, termy_id, mut out)
+    let rendered = std.bytes.Bytes.into_str_lossy(move out)
+    assert rendered.contains("class=\"dtp-termy-bar\"")
+    assert rendered.contains("fill=\"#e15b64\"")
+    assert rendered.contains("fill=\"#f5c23b\"")
+    assert rendered.contains("fill=\"#43c747\"")
+    assert rendered.contains("<span class=\"dtp-termy-title\">bash</span>")
+    assert rendered.contains("class=\"dtp-emoji\"")
+    assert rendered.contains("Starting development server ")
+    assert rendered.contains("main.py")
 }

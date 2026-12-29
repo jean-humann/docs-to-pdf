@@ -274,7 +274,7 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
             if close_tag is .Some(ct) {
                 handled = true
                 if i > run_start {
-                    push_escaped_html_text(mut out, raw[run_start..i])
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
                 }
                 if !open_stack.is_empty() && open_stack[open_stack.len() - 1] == ct {
                     let _ = try { open_stack.pop()? } catch { NotFound => TermyTag.Span }
@@ -294,7 +294,7 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
             if eq_ascii_ci(tname, "u") {
                 handled = true
                 if i > run_start {
-                    push_escaped_html_text(mut out, raw[run_start..i])
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
                 }
                 if !at_limit {
                     open_stack.push(.U)
@@ -311,7 +311,7 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
             } else if eq_ascii_ci(tname, "b") {
                 handled = true
                 if i > run_start {
-                    push_escaped_html_text(mut out, raw[run_start..i])
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
                 }
                 if !at_limit {
                     open_stack.push(.B)
@@ -320,7 +320,7 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
             } else if eq_ascii_ci(tname, "i") {
                 handled = true
                 if i > run_start {
-                    push_escaped_html_text(mut out, raw[run_start..i])
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
                 }
                 if !at_limit {
                     open_stack.push(.I)
@@ -329,7 +329,7 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
             } else if eq_ascii_ci(tname, "font") {
                 handled = true
                 if i > run_start {
-                    push_escaped_html_text(mut out, raw[run_start..i])
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
                 }
                 if !at_limit {
                     let inherited_bg: Option<str> = if !bg_stack.is_empty() { bg_stack[bg_stack.len() - 1].clone() } else { .None }
@@ -357,7 +357,7 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
             } else if eq_ascii_ci(tname, "span") {
                 handled = true
                 if i > run_start {
-                    push_escaped_html_text(mut out, raw[run_start..i])
+                    push_escaped_html_text_rich(mut out, raw[run_start..i])
                 }
                 if !at_limit {
                     let inherited_bg: Option<str> = if !bg_stack.is_empty() { bg_stack[bg_stack.len() - 1].clone() } else { .None }
@@ -386,7 +386,7 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
     }
 
     if run_start < n {
-        push_escaped_html_text(mut out, raw[run_start..n])
+        push_escaped_html_text_rich(mut out, raw[run_start..n])
     }
     while !open_stack.is_empty() {
         let tag = try { open_stack.pop()? } catch { NotFound => break }
@@ -394,7 +394,8 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
     }
 }
 
-/// Emits a Termynal (`<div class="termy">`) DOM subtree as a styled `<div class="termy dtp-termy"><pre><code>...`.
+/// Emits a Termynal (`<div class="termy">`) DOM subtree as a styled macOS terminal window
+/// (`● ● ●  bash`) wrapping `<pre><code>...` with safe inline styling and vector emojis.
 /// Returns `true` when non-empty content was emitted.
 pub fn emit_termy_block(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes.Bytes) -> bool {
     let tbuf = std.bytes.Bytes.new()
@@ -416,7 +417,7 @@ pub fn emit_termy_block(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes
     } else {
         cleaned
     }
-    out.push_str("<div class=\"termy dtp-termy\"><pre><code>")
+    out.push_str("<div class=\"termy dtp-termy\"><div class=\"dtp-termy-bar\"><span class=\"dtp-termy-dots\"><svg viewBox=\"0 0 46 12\" width=\"36\" height=\"9\"><circle cx=\"6\" cy=\"6\" r=\"4.2\" fill=\"#e15b64\"/><circle cx=\"21\" cy=\"6\" r=\"4.2\" fill=\"#f5c23b\"/><circle cx=\"36\" cy=\"6\" r=\"4.2\" fill=\"#43c747\"/></svg></span><span class=\"dtp-termy-title\">bash</span><span class=\"dtp-termy-spacer\"></span></div><pre><code>")
     emit_safe_termy_html(mut out, decoded_quotes)
     out.push_str("</code></pre></div>")
     true

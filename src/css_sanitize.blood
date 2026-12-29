@@ -277,7 +277,7 @@ pub fn escape_style_rawtext(css: str) -> str {
 }
 
 /// Advances past a CSS `/* ... */` comment starting at `pos` (where `s[pos..pos+2] == "/*"`).
-priv fn skip_css_comment(s: str, pos: u64, end: u64) -> u64 {
+pub fn skip_css_comment(s: str, pos: u64, end: u64) -> u64 {
     let p = pos + 2
     while p + 1 < end && !(s.byte(p) == '*' && s.byte(p + 1) == '/') {
         p += 1
@@ -286,7 +286,7 @@ priv fn skip_css_comment(s: str, pos: u64, end: u64) -> u64 {
 }
 
 /// Advances past a quoted CSS string starting at `pos` (where `s[pos]` is `"` or `'`).
-priv fn skip_css_string(s: str, pos: u64, end: u64) -> u64 {
+pub fn skip_css_string(s: str, pos: u64, end: u64) -> u64 {
     let q = s.byte(pos)
     let p = pos + 1
     while p < end {
@@ -401,7 +401,7 @@ priv fn finalize_accent_color(found: Vec<str>) -> str {
 
 /// Zero-allocation ASCII case-insensitive substring check inside selector slice `hay[start..end]`,
 /// skipping CSS comments `/* ... */` so commented text never triggers a false positive.
-priv fn selector_contains_ascii_ci(hay: str, start: u64, end: u64, needle_lower: str) -> bool {
+pub fn selector_contains_ascii_ci(hay: str, start: u64, end: u64, needle_lower: str) -> bool {
     let nlen = needle_lower.len()
     if nlen == 0 || end <= start || (end - start) < nlen {
         return false
@@ -457,8 +457,8 @@ priv fn statement_is_at_import(hay: str, start: u64, end: u64) -> bool {
 }
 
 /// Checks if an at-rule header `hay[start..end]` is dead for static light-mode print
-/// (`@font-face`, `@keyframes`, `@-webkit-keyframes`, or `@media` targeting dark mode,
-/// reduced motion, or hover pointers).
+/// (`@font-face`, `@keyframes`, `@-webkit-keyframes`, site-authored `@page` overrides that
+/// would hijack `--pdfMargin`, or `@media` targeting dark mode, reduced motion, or hover pointers).
 priv fn at_rule_header_is_dead_for_print(hay: str, start: u64, end: u64) -> bool {
     let p = start
     while p < end {
@@ -477,6 +477,7 @@ priv fn at_rule_header_is_dead_for_print(hay: str, start: u64, end: u64) -> bool
         if matches_ascii_at(hay, p, "@font-face")
             || matches_ascii_at(hay, p, "@keyframes")
             || matches_ascii_at(hay, p, "@-webkit-keyframes")
+            || (matches_ascii_at(hay, p, "@page") && (p + 5 >= end || is_ascii_ws(hay.byte(p + 5)) || hay.byte(p + 5) == ':'))
         {
             return true
         }
@@ -767,7 +768,7 @@ priv fn decl_block_has_mask_image(css: str, start: u64, end: u64) -> bool {
 
 /// Returns true if a CSS selector slice `css[start..end]` targets `:before`, `::before`,
 /// `:after`, or `::after` pseudo-elements outside strings/comments.
-priv fn selector_targets_pseudo_content(css: str, start: u64, end: u64) -> bool {
+pub fn selector_targets_pseudo_content(css: str, start: u64, end: u64) -> bool {
     let i = start
     while i < end {
         let b = css.byte(i)
@@ -825,17 +826,24 @@ priv fn is_tailwind_heading_reset(css: str, sel_start: u64, sel_end: u64, decl_s
     false
 }
 
-/// Single-pass streaming site-CSS sanitizer & light-mode accent detector: strips dead print
-/// at-rules (`@font-face`, `@keyframes`, dark/hover/reduced-motion `@media`), non-print/interactive/
-/// dark selectors, unrenderable CSS `mask-image` icon pseudo-elements, comments, and external
-/// `@import ...;`; expands minified `list-style:outside` and `)var(` tokens; neutralizes `</style`
-/// into `out`; and returns the detected primary brand accent color (default `"#2563eb"`).
-pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
+/// Single-pass streaming site-CSS sanitizer, light-mode accent detector, and CSS icon
+/// extractor: strips dead print at-rules (`@font-face`, `@keyframes`, site `@page`, dark/hover/
+/// reduced-motion `@media`), non-print/interactive/dark selectors, unrenderable CSS `mask-image`
+/// icon pseudo-elements, comments, and external `@import ...;`; expands minified
+/// `list-style:outside` and `)var(` tokens; neutralizes `</style` into `out`; populates `icons`
+/// with any light-mode SVG data-URI icons (`[data-title=...]:before`, `--md-admonition-icon--*`);
+/// and returns the detected primary brand accent color (default `"#2563eb"`).
+pub fn push_sanitized_site_css_with_icons(
+    mut out: std.bytes.Bytes,
+    css: str,
+    mut icons: CssIconRegistry,
+) -> str {
     let n = css.len()
     if n == 0 {
         return "#2563eb"
     }
     let has_close_style = contains_ascii_ci(css, "</style")
+    let css_has_svg_icons = contains_ascii_ci(css, "image/svg+xml")
     let accent_found: Vec<str> = ["", "", "", "", "", "", "", "", ""]
     let dark_stack: Vec<bool> = []
     let dark_depth = 0u64
@@ -880,6 +888,7 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
             let has_nested = false
             let decl_needs_fixup = false
             let decl_has_custom_prop = false
+            let decl_has_url = false
             while j < n {
                 let c = css.byte(j)
                 if c == '/' && j + 1 < n && css.byte(j + 1) == '*' {
@@ -897,6 +906,9 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
                 if c == '-' && j + 1 < n && css.byte(j + 1) == '-' {
                     decl_has_custom_prop = true
                 }
+                if css_has_svg_icons && (c == 'u' || c == 'U') && j + 4 < n && matches_ascii_at(css, j, "url(") {
+                    decl_has_url = true
+                }
                 if c == '{' {
                     has_nested = true
                     break
@@ -908,6 +920,9 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
             }
 
             if !has_nested && j < n && css.byte(j) == '}' {
+                if css_has_svg_icons && decl_has_url && dark_depth == 0 {
+                    extract_css_icons_from_rule(mut icons, css, seg_start, i, i + 1, j)
+                }
                 let is_masked_pseudo = seen_colon
                     && selector_targets_pseudo_content(css, seg_start, i)
                     && decl_block_has_mask_image(css, i, j + 1)

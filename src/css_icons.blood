@@ -1,0 +1,534 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Pure-Blood CSS Icon Extractor & Materializer (caps: [])
+// Extracts inline vector `<svg>` icons declared in site stylesheets (VitePress
+// `[data-title=...]:before { --icon: url("data:image/svg+xml,...") }`, MkDocs
+// Material / Zensical `--md-admonition-icon--<kind>: url('data:image/svg+xml...')`)
+// during the single-pass CSS sanitization scan, and materializes them as real
+// vector `<svg>` elements during DOM streaming so bloodpdf renders crisp icons
+// with 100% fidelity and zero extra HTTP requests or CSS passes.
+// ============================================================================
+
+priv const MAX_CSS_DATA_TITLE_ICONS: u64 = 512
+priv const MAX_CSS_ADMONITION_ICONS: u64 = 64
+
+pub struct CssIconRegistry {
+    pub data_title_icons: Map<str, str>
+    pub admonition_icons: Map<str, str>
+    pub has_md_admonition_icons: bool
+}
+
+pub fn CssIconRegistry.empty() -> CssIconRegistry {
+    CssIconRegistry {
+        data_title_icons: Map.new<str, str>()
+        admonition_icons: Map.new<str, str>()
+        has_md_admonition_icons: false
+    }
+}
+
+/// Maps admonition/callout kind aliases to a canonical kind key.
+pub fn canonical_admonition_kind(raw_kind: str) -> str {
+    let k = std.text.ascii_lower_str(raw_kind.trim())
+    match k {
+        "note" | "seealso" | "see-also" => "note"
+        "abstract" | "summary" | "tldr" => "abstract"
+        "info" | "todo" => "info"
+        "tip" | "hint" | "important" => "tip"
+        "success" | "check" | "done" => "success"
+        "question" | "help" | "faq" => "question"
+        "warning" | "caution" | "attention" => "warning"
+        "failure" | "fail" | "missing" => "failure"
+        "danger" | "error" => "danger"
+        "bug" => "bug"
+        "example" => "example"
+        "quote" | "cite" => "quote"
+        _ => k
+    }
+}
+
+/// Returns the semantic light-mode accent hex color for a canonical admonition kind.
+pub fn admonition_accent_color(kind: str) -> str {
+    match canonical_admonition_kind(kind) {
+        "note" | "info" => "#2563eb"
+        "abstract" => "#0284c7"
+        "tip" | "success" => "#059669"
+        "question" => "#0d9488"
+        "warning" => "#d97706"
+        "failure" | "danger" | "bug" => "#dc2626"
+        "example" => "#7c3aed"
+        "quote" => "#64748b"
+        _ => "#2563eb"
+    }
+}
+
+/// Built-in crisp vector fallback SVG icons for admonitions (used for Sphinx and default mode
+/// when the site stylesheet does not ship `--md-admonition-icon--*` variables).
+priv fn builtin_admonition_svg(kind: str) -> Option<str> {
+    let canon = canonical_admonition_kind(kind)
+    let col = admonition_accent_color(canon)
+    match canon {
+        "note" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z\"/></svg>")
+        "info" | "abstract" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9.5\"/><line x1=\"12\" y1=\"16\" x2=\"12\" y2=\"12\"/><circle cx=\"12\" cy=\"8.2\" r=\"0.8\" fill=\"$col\"/></svg>")
+        "tip" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2a7 7 0 0 0-4 12.7V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.3A7 7 0 0 0 12 2Z\"/><line x1=\"9.5\" y1=\"21\" x2=\"14.5\" y2=\"21\"/></svg>")
+        "success" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9.5\"/><polyline points=\"8 12.5 10.8 15.3 16.5 9.2\"/></svg>")
+        "question" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9.5\"/><path d=\"M9.2 9.2a3 3 0 0 1 5.6 1.2c0 2-2.8 2.4-2.8 4.2\"/><circle cx=\"12\" cy=\"17.5\" r=\"0.8\" fill=\"$col\"/></svg>")
+        "warning" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"12,2.5 22,20.5 2,20.5\"/><line x1=\"12\" y1=\"9.5\" x2=\"12\" y2=\"14.5\"/><circle cx=\"12\" cy=\"17.5\" r=\"0.8\" fill=\"$col\"/></svg>")
+        "danger" | "failure" | "bug" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"13,2 4,14 11.5,14 10.5,22 20,10 12.5,10\"/></svg>")
+        "example" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"8\" y1=\"6\" x2=\"20\" y2=\"6\"/><line x1=\"8\" y1=\"12\" x2=\"20\" y2=\"12\"/><line x1=\"8\" y1=\"18\" x2=\"20\" y2=\"18\"/><circle cx=\"4.5\" cy=\"6\" r=\"1\" fill=\"$col\"/><circle cx=\"4.5\" cy=\"12\" r=\"1\" fill=\"$col\"/><circle cx=\"4.5\" cy=\"18\" r=\"1\" fill=\"$col\"/></svg>")
+        "quote" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"$col\"><path d=\"M5 7h5v6l-2.5 4H5.2l2-4H5V7zm9 0h5v6l-2.5 4h-2.3l2-4H14V7z\"/></svg>")
+        _ => .None
+    }
+}
+
+/// Looks up the inline vector SVG icon for an admonition kind (`"tip"`, `"note"`, `"warning"`, etc.),
+/// preferring the exact SVG extracted from the site's CSS before falling back to a crisp built-in vector.
+pub fn lookup_admonition_icon(reg: CssIconRegistry, kind: str, allow_fallback: bool) -> Option<str> {
+    let raw_lower = std.text.ascii_lower_str(kind.trim())
+    if !raw_lower.is_empty() {
+        if reg.admonition_icons.lookup(raw_lower) is .Some(svg) {
+            return .Some(svg)
+        }
+        let canon = canonical_admonition_kind(raw_lower)
+        if canon != raw_lower {
+            if reg.admonition_icons.lookup(canon) is .Some(svg) {
+                return .Some(svg)
+            }
+        }
+        if allow_fallback {
+            return builtin_admonition_svg(canon)
+        }
+    }
+    .None
+}
+
+/// Crisp vector SVG for Astro Starlight / Expressive Code `.frame.is-terminal > .header` 3 dots.
+pub fn expressive_code_terminal_dots_svg() -> str {
+    "<span class=\"dtp-ec-dots\"><svg viewBox=\"0 0 36 10\" width=\"27\" height=\"7.5\"><circle cx=\"5\" cy=\"5\" r=\"3.3\" fill=\"#cbd5e1\"/><circle cx=\"17\" cy=\"5\" r=\"3.3\" fill=\"#cbd5e1\"/><circle cx=\"29\" cy=\"5\" r=\"3.3\" fill=\"#cbd5e1\"/></svg></span>"
+}
+
+priv fn push_svg_tinted_rest(mut out: std.bytes.Bytes, svg: str, start: u64, end: u64, color: str) {
+    let i = start
+    let run_start = start
+    while i + 12 <= end {
+        let b = svg.byte(i)
+        if (b == 'c' || b == 'C') && matches_ascii_at(svg, i, "currentcolor") {
+            if i > run_start {
+                out.push_str(svg[run_start..i])
+            }
+            out.push_str(color)
+            i += 12
+            run_start = i
+            continue
+        }
+        i += 1
+    }
+    if run_start < end {
+        out.push_str(svg[run_start..end])
+    }
+}
+
+/// Normalizes a preprocessed `<svg ...>...</svg>` root tag to exact pixel `width`/`height`
+/// (preserving `viewBox` aspect ratio for non-square icons like `firebase.json`), adds `css_class`,
+/// and optionally tints monochrome mask icons (`tint_color`).
+priv fn normalize_icon_svg(svg: str, css_class: str, icon_h_px: u64, tint_color: Option<str>) -> str {
+    let n = svg.len()
+    let gt_opt = find_svg_tag_gt(svg, 0, n)
+    let .Some(gt) = gt_opt else {
+        return svg.clone()
+    }
+    if gt < 4 || !matches_ascii_at(svg, 0, "<svg") {
+        return svg.clone()
+    }
+    let self_close = svg.byte(gt - 1) == '/'
+    let inner_end = if self_close { gt - 1 } else { gt }
+    let attr_str = if inner_end > 4 { svg[4..inner_end].clone() } else { "" }
+    let attrs = parse_svg_tag_attrs(attr_str)
+
+    let icon_w_px = icon_h_px
+    let has_fill = false
+    let has_stroke = false
+    for a in attrs {
+        if a.name_lower == "viewbox" {
+            if parse_svg_viewbox(a.value) is .Some((_, _, vbw, vbh)) {
+                if vbh > 0.0 && vbw > 0.0 {
+                    let ratio = vbw / vbh
+                    let w_calc = (icon_h_px.to_f64() * ratio + 0.5).to_u64()
+                    let max_w = icon_h_px * 4
+                    icon_w_px = if w_calc < icon_h_px {
+                        icon_h_px
+                    } else if w_calc > max_w {
+                        max_w
+                    } else {
+                        w_calc
+                    }
+                }
+            }
+        } else if a.name_lower == "fill" {
+            has_fill = true
+        } else if a.name_lower == "stroke" {
+            has_stroke = true
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(svg.len() + 64)
+    out.push_str("<svg class=\"")
+    out.push_str(css_class)
+    out.push_str("\" width=\"")
+    out.push_u64(icon_w_px)
+    out.push_str("\" height=\"")
+    out.push_u64(icon_h_px)
+    out.push_byte('"')
+
+    for a in attrs {
+        if a.name_lower == "width" || a.name_lower == "height" || a.name_lower == "class" {
+            continue
+        }
+        out.push_byte(' ')
+        out.push_str(a.name)
+        out.push_str("=\"")
+        if tint_color is .Some(tc) && eq_ascii_ci(a.value.trim(), "currentcolor") {
+            push_escaped_html_attr(mut out, tc)
+        } else {
+            push_escaped_html_attr(mut out, a.value)
+        }
+        out.push_byte('"')
+    }
+    if tint_color is .Some(tc) && !has_fill && !has_stroke {
+        out.push_str(" fill=\"")
+        push_escaped_html_attr(mut out, tc)
+        out.push_byte('"')
+    }
+    if self_close {
+        out.push_str("/>")
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    out.push_byte('>')
+    if tint_color is .Some(tc) && contains_ascii_ci(svg[(gt + 1)..n], "currentcolor") {
+        push_svg_tinted_rest(mut out, svg, gt + 1, n, tc)
+    } else {
+        out.push_str(svg[(gt + 1)..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Extracts the inner URI of the first `url(...)` starting at or after `start` in `css[start..end]`,
+/// returning `(uri, next_pos_after_paren)`. Properly handles double-quoted, single-quoted, and
+/// unquoted `url(...)` values (including embedded `;charset=utf-8,` semicolons).
+priv fn extract_next_css_svg_data_url(css: str, start: u64, end: u64) -> Option<(str, u64)> {
+    let i = start
+    while i + 4 < end {
+        let b = css.byte(i)
+        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
+            i = skip_css_comment(css, i, end)
+            continue
+        }
+        if (b == 'u' || b == 'U') && matches_ascii_at(css, i, "url(") {
+            let p = i + 4
+            while p < end && is_ascii_ws(css.byte(p)) {
+                p += 1
+            }
+            if p >= end {
+                return .None
+            }
+            let q = css.byte(p)
+            let vstart = p
+            let vend = p
+            let after = p
+            if q == '"' || q == '\'' {
+                p += 1
+                vstart = p
+                while p < end {
+                    let c = css.byte(p)
+                    if c == '\\' && p + 1 < end {
+                        p += 2
+                        continue
+                    }
+                    if c == q {
+                        break
+                    }
+                    p += 1
+                }
+                vend = p
+                if p < end && css.byte(p) == q {
+                    p += 1
+                }
+                while p < end && is_ascii_ws(css.byte(p)) {
+                    p += 1
+                }
+                if p < end && css.byte(p) == ')' {
+                    p += 1
+                }
+                after = p
+            } else {
+                vstart = p
+                while p < end && css.byte(p) != ')' {
+                    p += 1
+                }
+                vend = p
+                after = if p < end { p + 1 } else { p }
+            }
+            if vend > vstart {
+                let raw_uri = css[vstart..vend].trim()
+                if matches_ascii_at(raw_uri, 0, "data:image/svg+xml") {
+                    return .Some((raw_uri, after))
+                }
+            }
+            i = after
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Unescapes CSS backslash escapes inside an attribute value (e.g. `package\.json` -> `package.json`).
+priv fn unescape_css_attr_value(raw: str) -> str {
+    if !raw.contains("\\") {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        let c = raw.byte(i)
+        if c == '\\' && i + 1 < n {
+            out.push_byte(raw.byte(i + 1))
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Extracts all light-mode `[data-title=...]:before` / `[data-title=...]::before` attribute
+/// values from selector list `css[sel_start..sel_end]`. Skips any selector branch referencing
+/// dark mode (`html.dark`, `.dark`, `[data-theme='dark']`, `slate`).
+priv fn extract_light_data_titles(css: str, sel_start: u64, sel_end: u64) -> Vec<str> {
+    let titles: Vec<str> = []
+    let bstart = sel_start
+    let p = sel_start
+    let paren_depth = 0u64
+    let bracket_depth = 0u64
+
+    while p <= sel_end {
+        let at_split = p == sel_end
+        if !at_split {
+            let b = css.byte(p)
+            if b == '/' && p + 1 < sel_end && css.byte(p + 1) == '*' {
+                p = skip_css_comment(css, p, sel_end)
+                continue
+            }
+            if b == '"' || b == '\'' {
+                p = skip_css_string(css, p, sel_end)
+                continue
+            }
+            if b == '(' {
+                paren_depth += 1
+                p += 1
+                continue
+            }
+            if b == ')' && paren_depth > 0 {
+                paren_depth -= 1
+                p += 1
+                continue
+            }
+            if b == '[' {
+                bracket_depth += 1
+                p += 1
+                continue
+            }
+            if b == ']' && bracket_depth > 0 {
+                bracket_depth -= 1
+                p += 1
+                continue
+            }
+            if b == ',' && paren_depth == 0 && bracket_depth == 0 {
+                at_split = true
+            }
+        }
+        if at_split {
+            if p > bstart
+                && !selector_contains_ascii_ci(css, bstart, p, "dark")
+                && !selector_contains_ascii_ci(css, bstart, p, "slate")
+                && selector_targets_pseudo_content(css, bstart, p)
+            {
+                let k = bstart
+                while k + 12 < p {
+                    let ck = css.byte(k)
+                    if ck == '/' && k + 1 < p && css.byte(k + 1) == '*' {
+                        k = skip_css_comment(css, k, p)
+                        continue
+                    }
+                    if ck == '[' && matches_ascii_at(css, k, "[data-title=") {
+                        let v = k + 12
+                        while v < p && is_ascii_ws(css.byte(v)) {
+                            v += 1
+                        }
+                        if v < p {
+                            let q = css.byte(v)
+                            if q == '"' || q == '\'' {
+                                let vstart = v + 1
+                                let vend = vstart
+                                while vend < p {
+                                    let vc = css.byte(vend)
+                                    if vc == '\\' && vend + 1 < p {
+                                        vend += 2
+                                        continue
+                                    }
+                                    if vc == q {
+                                        break
+                                    }
+                                    vend += 1
+                                }
+                                if vend > vstart {
+                                    let unesc = unescape_css_attr_value(css[vstart..vend].clone())
+                                    if !unesc.is_empty() {
+                                        titles.push(unesc)
+                                    }
+                                }
+                                k = vend + 1
+                                continue
+                            } else {
+                                let vstart = v
+                                let vend = vstart
+                                while vend < p {
+                                    let vc = css.byte(vend)
+                                    if vc == '\\' && vend + 1 < p {
+                                        vend += 2
+                                        continue
+                                    }
+                                    if vc == ']' || is_ascii_ws(vc) {
+                                        break
+                                    }
+                                    vend += 1
+                                }
+                                if vend > vstart {
+                                    let unesc = unescape_css_attr_value(css[vstart..vend].clone())
+                                    if !unesc.is_empty() {
+                                        titles.push(unesc)
+                                    }
+                                }
+                                k = vend + 1
+                                continue
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            bstart = p + 1
+        }
+        p += 1
+    }
+    titles
+}
+
+/// Scans a single light-mode CSS rule (`css[sel_start..sel_end] { css[decl_start..decl_end] }`)
+/// for SVG data-URI icons and registers them in `reg`. Called from `push_sanitized_site_css`
+/// only for leaf rules whose declaration body contains `svg+xml`.
+pub fn extract_css_icons_from_rule(
+    mut reg: CssIconRegistry,
+    css: str,
+    sel_start: u64,
+    sel_end: u64,
+    decl_start: u64,
+    decl_end: u64,
+) {
+    // 1. VitePress / Shiki `[data-title=...]:before { --icon / background: url("data:image/svg+xml,...") }`
+    if reg.data_title_icons.len() < MAX_CSS_DATA_TITLE_ICONS
+        && selector_contains_ascii_ci(css, sel_start, sel_end, "data-title=")
+    {
+        let titles = extract_light_data_titles(css, sel_start, sel_end)
+        if !titles.is_empty() {
+            if extract_next_css_svg_data_url(css, decl_start, decl_end) is .Some((data_uri, _)) {
+                if decode_svg_data_uri(data_uri) is .Some(decoded_svg) {
+                    let norm_svg = normalize_icon_svg(decoded_svg, "dtp-tab-svg", 11u64, .None)
+                    for t in titles {
+                        if reg.data_title_icons.len() >= MAX_CSS_DATA_TITLE_ICONS {
+                            break
+                        }
+                        if !reg.data_title_icons.contains(t) {
+                            reg.data_title_icons.insert(t.clone(), norm_svg.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. MkDocs Material / Zensical `--md-admonition-icon--<kind>: url('data:image/svg+xml...')`
+    if reg.admonition_icons.len() < MAX_CSS_ADMONITION_ICONS
+        && !selector_contains_ascii_ci(css, sel_start, sel_end, "dark")
+        && !selector_contains_ascii_ci(css, sel_start, sel_end, "slate")
+    {
+        let i = decl_start
+        let prefix = "--md-admonition-icon--"
+        let plen = prefix.len()
+        while i + plen < decl_end && reg.admonition_icons.len() < MAX_CSS_ADMONITION_ICONS {
+            let b = css.byte(i)
+            if b == '/' && i + 1 < decl_end && css.byte(i + 1) == '*' {
+                i = skip_css_comment(css, i, decl_end)
+                continue
+            }
+            if b == '"' || b == '\'' {
+                i = skip_css_string(css, i, decl_end)
+                continue
+            }
+            if b == '-' && matches_ascii_at(css, i, prefix) {
+                let kstart = i + plen
+                let kend = kstart
+                while kend < decl_end {
+                    let kc = css.byte(kend)
+                    let ok = (kc >= 'a' && kc <= 'z')
+                        || (kc >= 'A' && kc <= 'Z')
+                        || (kc >= '0' && kc <= '9')
+                        || kc == '-' || kc == '_'
+                    if !ok {
+                        break
+                    }
+                    kend += 1
+                }
+                let colon = kend
+                while colon < decl_end && is_ascii_ws(css.byte(colon)) {
+                    colon += 1
+                }
+                if kend > kstart && colon < decl_end && css.byte(colon) == ':' {
+                    let kind = std.text.ascii_lower_str(css[kstart..kend].clone())
+                    // Find end of this declaration (skipping strings so `;charset=utf-8,` is preserved)
+                    let dend = colon + 1
+                    while dend < decl_end {
+                        let dc = css.byte(dend)
+                        if dc == '/' && dend + 1 < decl_end && css.byte(dend + 1) == '*' {
+                            dend = skip_css_comment(css, dend, decl_end)
+                            continue
+                        }
+                        if dc == '"' || dc == '\'' {
+                            dend = skip_css_string(css, dend, decl_end)
+                            continue
+                        }
+                        if dc == ';' || dc == '}' {
+                            break
+                        }
+                        dend += 1
+                    }
+                    if !reg.admonition_icons.contains(kind) {
+                        if extract_next_css_svg_data_url(css, colon + 1, dend) is .Some((data_uri, _)) {
+                            if decode_svg_data_uri(data_uri) is .Some(decoded_svg) {
+                                let col = admonition_accent_color(kind)
+                                let norm_svg = normalize_icon_svg(decoded_svg, "dtp-admon-svg", 12u64, .Some(col))
+                                reg.admonition_icons.insert(kind, norm_svg)
+                                reg.has_md_admonition_icons = true
+                            }
+                        }
+                    }
+                    i = dend + 1
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
+}

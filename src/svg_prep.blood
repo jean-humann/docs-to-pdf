@@ -32,7 +32,7 @@ priv fn skip_xml_comment(raw: str, pos: u64, n: u64) -> u64 {
     if i + 3 <= n { i + 3 } else { n }
 }
 
-priv fn find_svg_tag_gt(s: str, start: u64, n: u64) -> Option<u64> {
+pub fn find_svg_tag_gt(s: str, start: u64, n: u64) -> Option<u64> {
     let i = start
     let in_q = 0u8
     while i < n {
@@ -221,7 +221,7 @@ priv fn parse_svg_len_f64(raw: str) -> Option<f64> {
     .Some(v)
 }
 
-priv fn parse_svg_viewbox(raw: str) -> Option<(f64, f64, f64, f64)> {
+pub fn parse_svg_viewbox(raw: str) -> Option<(f64, f64, f64, f64)> {
     let nums: Vec<f64> = []
     let n = raw.len()
     let i = 0u64

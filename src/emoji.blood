@@ -111,6 +111,12 @@ priv fn emoji_to_inline_svg(cp: u32) -> Option<str> {
         0x1F34Cu32 => .Some("<svg class=\"dtp-emoji\" viewBox=\"0 0 16 16\" width=\"11\" height=\"11\"><path d=\"M3 11.8 C5.5 13.8 11.5 12.2 13.2 6 C13.6 4.4 13 3.2 12.2 2.6 C11.4 6.2 8.2 9.4 3.4 9.8 C2.6 10.2 2.4 11.2 3 11.8 Z\" fill=\"#fde047\" stroke=\"#ca8a04\" stroke-width=\"0.8\" stroke-linejoin=\"round\"/></svg>")
         // Label / Tag
         0x1F3F7u32 => .Some("<svg class=\"dtp-emoji\" viewBox=\"0 0 16 16\" width=\"11\" height=\"11\"><polygon points=\"2.5,2.5 8.5,2.5 14,8 8,14 2.5,8.5\" fill=\"#fbbf24\" stroke=\"#b45309\" stroke-width=\"0.8\" stroke-linejoin=\"round\"/><circle cx=\"5.8\" cy=\"5.8\" r=\"1.1\" fill=\"#ffffff\"/></svg>")
+        // Snake (Python / FastAPI Termynal)
+        0x1F40Du32 => .Some("<svg class=\"dtp-emoji\" viewBox=\"0 0 16 16\" width=\"11\" height=\"11\"><path d=\"M3 12.2 C3 10.2 5 9.8 7.5 9.8 C10.2 9.8 11.8 8.8 11.8 7 C11.8 5.2 10 4.6 7.5 4.6 C5.2 4.6 4.2 3.8 4.2 2.8\" fill=\"none\" stroke=\"#22c55e\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><circle cx=\"11.6\" cy=\"4.4\" r=\"2.1\" fill=\"#16a34a\"/><circle cx=\"12.2\" cy=\"4\" r=\"0.55\" fill=\"#0f172a\"/><line x1=\"13.5\" y1=\"4.8\" x2=\"15.2\" y2=\"4.3\" stroke=\"#ef4444\" stroke-width=\"0.8\" stroke-linecap=\"round\"/></svg>")
+        // Test Tube / Lab
+        0x1F9EAu32 => .Some("<svg class=\"dtp-emoji\" viewBox=\"0 0 16 16\" width=\"11\" height=\"11\"><path d=\"M5.5 2 H10.5 M6.5 2 V11.5 C6.5 13 7.2 14 8 14 C8.8 14 9.5 13 9.5 11.5 V2\" fill=\"#e0f2fe\" stroke=\"#475569\" stroke-width=\"1.1\" stroke-linecap=\"round\"/><path d=\"M6.8 8.5 H9.2 V11.5 C9.2 12.6 8.6 13.4 8 13.4 C7.4 13.4 6.8 12.6 6.8 11.5 Z\" fill=\"#22c55e\"/></svg>")
+        // Crab (Rust)
+        0x1F980u32 => .Some("<svg class=\"dtp-emoji\" viewBox=\"0 0 16 16\" width=\"11\" height=\"11\"><ellipse cx=\"8\" cy=\"9.5\" rx=\"4.8\" ry=\"3.5\" fill=\"#ef4444\" stroke=\"#b91c1c\" stroke-width=\"0.7\"/><circle cx=\"6.3\" cy=\"8.2\" r=\"0.7\" fill=\"#0f172a\"/><circle cx=\"9.7\" cy=\"8.2\" r=\"0.7\" fill=\"#0f172a\"/><path d=\"M4.2 7.2 C2.5 5.8 2.2 3.8 3.8 3.2\" fill=\"none\" stroke=\"#dc2626\" stroke-width=\"1.5\" stroke-linecap=\"round\"/><path d=\"M11.8 7.2 C13.5 5.8 13.8 3.8 12.2 3.2\" fill=\"none\" stroke=\"#dc2626\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg>")
         _ => .None
     }
 }

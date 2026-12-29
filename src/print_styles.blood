@@ -19,7 +19,9 @@ priv fn shared_dtp_print_css(accent: str) -> str {
     .yt-lite,
     .theme-doc-toc-mobile,
     [class*="tocCollapsible"],
+    [class*="print:hidden"],
     button.copy,
+    button[data-headlessui-state],
     .md-clipboard,
     .expressive-code .copy,
     pre > .buttons,
@@ -140,13 +142,52 @@ priv fn shared_dtp_print_css(accent: str) -> str {
     [role="tabpanel"][hidden] {
       display: none !important;
     }
-    .dtp-termy pre {
-      background: #131822 !important;
-      color: #e2e8f0 !important;
+    .dtp-termy {
+      background: #1e242b !important;
       border: 0.75pt solid #334155 !important;
       border-radius: 6pt !important;
-      padding: 10pt 14pt !important;
       margin: 10pt 0 !important;
+      overflow: hidden !important;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .dtp-termy-bar {
+      display: flex !important;
+      align-items: center !important;
+      justify-content: space-between !important;
+      padding: 6.5pt 11pt 3.5pt 11pt !important;
+      background: #1e242b !important;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    .dtp-termy-dots {
+      display: inline-block !important;
+      width: 36pt !important;
+      line-height: 1 !important;
+    }
+    .dtp-termy-dots svg {
+      display: block !important;
+      width: 36pt !important;
+      height: 9pt !important;
+    }
+    .dtp-termy-title {
+      font-family: "DocsMono", Courier, monospace !important;
+      font-size: 8.4pt !important;
+      color: #94a3b8 !important;
+      text-align: center !important;
+      flex: 1 !important;
+    }
+    .dtp-termy-spacer {
+      display: inline-block !important;
+      width: 36pt !important;
+    }
+    .dtp-termy pre {
+      background: #1e242b !important;
+      color: #e2e8f0 !important;
+      border: none !important;
+      border-radius: 0 0 6pt 6pt !important;
+      padding: 5.5pt 14pt 11pt 14pt !important;
+      margin: 0 !important;
       font-size: 8.3pt !important;
       line-height: 1.48 !important;
     }
@@ -156,6 +197,48 @@ priv fn shared_dtp_print_css(accent: str) -> str {
       border: none !important;
       padding: 0 !important;
       font-size: 8.3pt !important;
+    }
+    .dtp-termy pre svg.dtp-emoji {
+      width: 9.5pt !important;
+      height: 9.5pt !important;
+      vertical-align: -1.5pt !important;
+      margin: 0 1.5pt 0 0 !important;
+    }
+    /* Materialized CSS SVG Icons (VitePress [data-title], MkDocs/Sphinx admonitions, Starlight terminal dots) */
+    .dtp-css-icon {
+      display: inline-block !important;
+      vertical-align: -1.8pt !important;
+      margin-right: 4pt !important;
+      line-height: 1 !important;
+    }
+    .dtp-css-icon svg.dtp-tab-svg {
+      display: inline-block !important;
+      height: 10pt !important;
+      width: auto !important;
+      max-width: 36pt !important;
+      vertical-align: middle !important;
+    }
+    .dtp-admon-icon {
+      display: inline-block !important;
+      vertical-align: -2pt !important;
+      margin-right: 5.5pt !important;
+      line-height: 1 !important;
+    }
+    .dtp-admon-icon svg.dtp-admon-svg {
+      display: inline-block !important;
+      width: 11.5pt !important;
+      height: 11.5pt !important;
+      vertical-align: middle !important;
+    }
+    .dtp-ec-dots {
+      display: inline-block !important;
+      line-height: 1 !important;
+      vertical-align: middle !important;
+    }
+    .dtp-ec-dots svg {
+      display: block !important;
+      width: 27pt !important;
+      height: 7.5pt !important;
     }
     [class*="themedComponent--dark"],
     .dark-only,
@@ -265,16 +348,29 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       font-size: 10pt !important;
       line-height: 1.58 !important;
     }
-    /* Ensure outer page wrappers & doc columns paginate cleanly at full width in bloodpdf */
-    .dtp-doc-page main,
+    /* Normalize outer page wrappers so every framework shares exact, uniform --pdfMargin edges */
+    .dtp-doc-page {
+      margin: 0 !important;
+      padding: 0 !important;
+    }
+    .dtp-doc-page > article,
+    .dtp-doc-page > main,
+    .dtp-doc-page > div,
+    .dtp-doc-page > section,
+    .dtp-doc-page .md-content__inner,
+    .dtp-doc-page .vp-doc,
+    .dtp-doc-page .sl-markdown-content,
     .dtp-doc-page .container,
     .dtp-doc-page .container > .row,
     .dtp-doc-page [class*="docItemCol"],
     .dtp-doc-page [class*="docItemContainer"],
     .dtp-doc-page [class*="generatedIndexPage"] {
       display: block !important;
+      margin: 0 !important;
+      padding: 0 !important;
       width: auto !important;
       max-width: none !important;
+      min-width: 0 !important;
       flex: none !important;
       overflow: visible !important;
     }
@@ -303,27 +399,19 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       page-break-after: avoid;
       break-after: avoid;
     }
-    h2 {
-      border-bottom: 0.6pt solid #e2e8f0;
-      padding-bottom: 4pt;
-    }
-    .card h2,
-    [class*="cardContainer"] h2,
-    [class*="cardTitle"] {
-      border-bottom: none !important;
-      padding-bottom: 0 !important;
-    }
-    /* Compact, crisp inline <code> across frameworks (prevents bloated rem pills in MkDocs/Infima) */
+    /* Clean borderless inline <code> across frameworks without clobbering framework callout tints */
     :not(pre) > code {
       font-family: "DocsMono", Courier, monospace !important;
       font-size: 0.86em !important;
-      padding: 1pt 4pt !important;
-      border-radius: 3.5pt !important;
-      background-color: #f1f5f9 !important;
-      border: 0.5pt solid #d8dee4 !important;
-      color: #0f172a !important;
+      padding: 1pt 3.5pt !important;
+      border-radius: 3pt !important;
+      background-color: #f1f5f9;
+      border: none !important;
     }
-    /* MkDocs Material print polish: remove phantom icon gap, refine links & callout/details cards */
+    a > code {
+      color: inherit !important;
+    }
+    /* MkDocs Material / Zensical print polish: faithful blue note cards, real Lucide/MDI icons & clean links */
     .md-typeset {
       font-size: 10pt !important;
       line-height: 1.58 !important;
@@ -386,12 +474,26 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     }
     .md-typeset .admonition.note,
     .md-typeset details.note {
+      background-color: #f0f7ff !important;
+      border-color: #bfdbfe !important;
+      border-left-color: #2563eb !important;
+    }
+    .md-typeset .admonition.example,
+    .md-typeset details.example {
+      background-color: #f5f3ff !important;
+      border-color: #ddd6fe !important;
+      border-left-color: #7c3aed !important;
+    }
+    .md-typeset .admonition.quote,
+    .md-typeset details.quote {
       background-color: #f8fafc !important;
       border-color: #cbd5e1 !important;
-      border-left-color: #475569 !important;
+      border-left-color: #64748b !important;
     }
     .md-typeset .admonition-title,
-    .md-typeset details > summary {
+    .md-typeset details > summary,
+    .md-typeset details > .dtp-summary {
+      display: block !important;
       padding: 0 !important;
       margin: 0 0 6pt 0 !important;
       background-color: transparent !important;
@@ -405,17 +507,39 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     .md-typeset details > :last-child {
       margin-bottom: 0 !important;
     }
-    /* Astro Starlight & Expressive Code print polish (light theme tokens, clean frames & full-width headings) */
+    /* Astro Starlight & Expressive Code print polish (light theme tokens, 3-dot terminal bar & flush tabs) */
     .expressive-code pre > code span {
       color: var(--1, #1e293b) !important;
     }
-    .expressive-code .frame.is-terminal > .header {
-      display: none !important;
+    .expressive-code .frame.is-terminal {
+      margin: 6pt 0 10pt 0 !important;
     }
-    .expressive-code .frame.is-terminal pre {
-      border-top: 0.6pt solid #e2e8f0 !important;
+    .expressive-code .frame.is-terminal > .header {
+      display: block !important;
+      background: #eef0f4 !important;
+      background-color: #eef0f4 !important;
+      border: 0.5pt solid #e2e8f0 !important;
+      border-bottom: 0.5pt solid #e2e8f0 !important;
       border-top-left-radius: 5pt !important;
       border-top-right-radius: 5pt !important;
+      padding: 5pt 10pt !important;
+      margin: 0 !important;
+      min-height: 0 !important;
+      line-height: 1 !important;
+      text-align: left !important;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    .expressive-code .frame.is-terminal > .header::before,
+    .expressive-code .frame.is-terminal > .header::after {
+      display: none !important;
+      content: none !important;
+    }
+    .expressive-code .frame.is-terminal pre {
+      margin-top: 0 !important;
+      border-top: none !important;
+      border-top-left-radius: 0 !important;
+      border-top-right-radius: 0 !important;
     }
     .sl-markdown-content .sl-heading-wrapper > h1,
     .sl-markdown-content .sl-heading-wrapper > h2,
@@ -423,20 +547,37 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     .sl-markdown-content .sl-heading-wrapper > h4 {
       display: block !important;
     }
+    starlight-tabs .tablist-wrapper {
+      margin: 8pt 0 0 0 !important;
+      padding: 0 !important;
+      border: none !important;
+    }
+    starlight-tabs [role="tablist"] {
+      margin: 0 0 6pt 0 !important;
+      padding: 0 !important;
+      border-bottom: 0.75pt solid #cbd5e1 !important;
+    }
+    starlight-tabs [role="tablist"] > li.tab {
+      padding: 0 !important;
+      margin: 0 14pt 0 0 !important;
+    }
     starlight-tabs .tab > [role="tab"] {
+      display: inline-block !important;
+      padding: 3pt 6pt 5pt 6pt !important;
+      margin: 0 !important;
       box-shadow: none !important;
       text-decoration: none !important;
+      color: #64748b !important;
+      font-size: 9pt !important;
+      font-weight: 500 !important;
     }
     starlight-tabs .tab > [role="tab"][aria-selected="true"] {
-      color: var(--sl-color-text-accent, $accent) !important;
+      color: #0f172a !important;
+      font-weight: 700 !important;
+      text-decoration: none !important;
       border-bottom: 2pt solid var(--sl-color-text-accent, $accent) !important;
     }
-    /* VitePress print polish (single h2 divider, clean links & non-splitting code groups) */
-    .vp-doc h2 {
-      border-top: none !important;
-      padding-top: 0 !important;
-      margin-top: 20pt !important;
-    }
+    /* VitePress print polish (real top h2 divider, clean links & faithful .vp-code-group with color SVG icons) */
     .vp-doc a {
       text-decoration: none !important;
     }
@@ -447,12 +588,12 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     }
     .vp-code-group .tabs {
       display: block !important;
-      background-color: #eef2f6 !important;
-      border: 0.7pt solid #d8dee4 !important;
-      border-bottom: 0.7pt solid #d8dee4 !important;
-      border-top-left-radius: 6pt !important;
-      border-top-right-radius: 6pt !important;
-      padding: 5pt 12pt 0 12pt !important;
+      background-color: #f6f8fa !important;
+      border: 0.5pt solid #e2e8f0 !important;
+      border-bottom: 0.5pt solid #e2e8f0 !important;
+      border-top-left-radius: 5pt !important;
+      border-top-right-radius: 5pt !important;
+      padding: 4.5pt 12pt 0 12pt !important;
       margin: 0 !important;
       box-shadow: none !important;
       page-break-after: avoid;
@@ -464,19 +605,49 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     .vp-code-group .tabs label {
       display: inline-block !important;
       font-family: "DocsSans", Helvetica, Arial, sans-serif !important;
-      font-size: 8.5pt !important;
+      font-size: 8.6pt !important;
       font-weight: 500 !important;
-      line-height: 1.3 !important;
+      line-height: 1.35 !important;
       color: #64748b !important;
-      padding: 2pt 6pt 5pt 6pt !important;
-      margin: 0 8pt 0 0 !important;
+      padding: 2.5pt 2pt 5.5pt 2pt !important;
+      margin: 0 13pt 0 0 !important;
       border: none !important;
       background: transparent !important;
+    }
+    [data-title]:before,
+    [data-title]::before,
+    .vp-code-group .tabs label:before,
+    .vp-code-group .tabs label::before,
+    .vp-code-group .tabs label:after,
+    .vp-code-group .tabs label::after {
+      display: none !important;
+      content: none !important;
+      width: 0 !important;
+      height: 0 !important;
+      margin: 0 !important;
+    }
+    /* Nextra v4 breadcrumb & heading polish */
+    .nextra-breadcrumb {
+      display: flex !important;
+      align-items: center !important;
+      gap: 4pt !important;
+      font-size: 8.5pt !important;
+      color: #64748b !important;
+      margin: 0 0 10pt 0 !important;
+    }
+    .nextra-breadcrumb svg {
+      width: 10pt !important;
+      height: 10pt !important;
+      display: inline-block !important;
+      vertical-align: -1.5pt !important;
+    }
+    .nextra-border[class*="float-end"] {
+      display: none !important;
     }
     .vp-code-group .tabs label:first-of-type {
       color: #0f172a !important;
       font-weight: 700 !important;
-      border-bottom: 2pt solid var(--vp-c-brand-1, $accent) !important;
+      border-bottom: 1.8pt solid var(--vp-c-brand-1, $accent) !important;
     }
     .vp-code-group .blocks {
       margin: 0 !important;
@@ -484,7 +655,7 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     }
     .vp-code-group .blocks div[class*="language-"] {
       margin: 0 !important;
-      border-radius: 0 0 6pt 6pt !important;
+      border-radius: 0 0 5pt 5pt !important;
     }
     .vp-code-group .blocks pre {
       margin-top: 0 !important;
@@ -541,9 +712,9 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       line-height: 1.5 !important;
       color: #1e293b !important;
       background-color: #f6f8fa !important;
-      border: 0.7pt solid #d8dee4 !important;
-      border-radius: 6pt !important;
-      padding: 9pt 12pt !important;
+      border: 0.5pt solid #e2e8f0 !important;
+      border-radius: 5pt !important;
+      padding: 8.5pt 12pt !important;
       white-space: pre-wrap !important;
       word-break: break-word !important;
       overflow: visible !important;
@@ -665,15 +836,15 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       display: block !important;
     }
     .expressive-code .ec-line .code {
-      padding-left: 11pt !important;
-      padding-right: 11pt !important;
+      padding-left: 0 !important;
+      padding-right: 0 !important;
     }
     ul.tabs,
     .tablist-wrapper,
     [role="tablist"] {
       display: block !important;
       list-style: none !important;
-      margin: 8pt 0 4pt 0 !important;
+      margin: 8pt 0 6pt 0 !important;
       padding: 0 !important;
       page-break-after: avoid;
       break-after: avoid;
@@ -682,8 +853,8 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     [role="tablist"] > li,
     [role="tablist"] > [role="tab"] {
       display: inline-block !important;
-      padding: 4pt 10pt !important;
-      margin: 0 6pt 4pt 0 !important;
+      padding: 4pt 2pt !important;
+      margin: 0 12pt 0 0 !important;
     }
     .tabbed-set .tabbed-content {
       display: block !important;
@@ -1273,10 +1444,12 @@ pub fn default_print_css(accent: str) -> str {
       border-radius: 5pt;
       background-color: #f8fafc;
     }
-    details > summary {
+    details > summary,
+    details > .dtp-summary {
       list-style: none;
     }
-    summary {
+    summary,
+    .dtp-summary {
       font-weight: 700;
       color: #1c1e21;
       margin-bottom: 5pt;
