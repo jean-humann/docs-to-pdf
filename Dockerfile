@@ -1,7 +1,7 @@
 # Multi-stage Dockerfile for Pure-Blood docs-to-pdf v2 (`FROM scratch`, zero Node.js, zero Chromium, zero shell)
 
 # Architecture-independent assets (4 LiberationSans + 2 DejaVuSansMono TrueType faces, CA bundle, minimal /etc & /work)
-FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS assets
+FROM --platform=$BUILDPLATFORM ubuntu:26.04 AS assets
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -32,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown 1000:1000 /rootfs/work
 
 # Target-architecture glibc source (zero RUN commands -> zero QEMU overhead on multi-arch builds)
-FROM ubuntu:24.04 AS glibc
+FROM ubuntu:26.04 AS glibc
 
 # Minimal `FROM scratch` runtime (~10-11 MB total: binary + 3 glibc shared libs + 6 TTF fonts + CA bundle)
 FROM scratch AS runtime-base
@@ -65,7 +65,7 @@ ARG TARGETARCH
 COPY --chmod=0755 dist/${TARGETARCH}/docs-to-pdf /usr/local/bin/docs-to-pdf
 
 # Source builder (used by local `docker build .` and Docker CI)
-FROM ubuntu:24.04 AS builder
+FROM ubuntu:26.04 AS builder
 
 ARG BLOOD_VERSION=0.0.25
 ARG BLOOD_SHA256_AMD64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84

@@ -25,17 +25,17 @@ jobs:
       BLOOD_CPU: 'generic'
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Cache Blood toolchain
         id: blood-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
 
       - name: Cache Blood packages & build store
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/blood
           key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
@@ -78,7 +78,7 @@ jobs:
           ./docs-to-pdf --help
 
       - name: Upload built binary for npm wrapper matrix
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: docs-to-pdf-ci-linux-x86_64
           path: docs-to-pdf
@@ -95,14 +95,14 @@ jobs:
         node-version: [20, 22, 24]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
 
       - name: Download built Blood binary
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v7
         with:
           name: docs-to-pdf-ci-linux-x86_64
           path: .
