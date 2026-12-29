@@ -21,7 +21,9 @@ priv fn shared_dtp_print_css(accent: str) -> str {
     [class*="tocCollapsible"],
     button.copy,
     .md-clipboard,
-    .expressive-code .copy {
+    .expressive-code .copy,
+    pre > .buttons,
+    .boring {
       display: none !important;
     }
 
@@ -403,6 +405,85 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     .md-typeset details > :last-child {
       margin-bottom: 0 !important;
     }
+    /* Astro Starlight & Expressive Code print polish (light theme tokens, clean frames & full-width headings) */
+    .expressive-code pre > code span {
+      color: var(--1, #1e293b) !important;
+    }
+    .expressive-code .frame.is-terminal > .header {
+      display: none !important;
+    }
+    .expressive-code .frame.is-terminal pre {
+      border-top: 0.6pt solid #e2e8f0 !important;
+      border-top-left-radius: 5pt !important;
+      border-top-right-radius: 5pt !important;
+    }
+    .sl-markdown-content .sl-heading-wrapper > h1,
+    .sl-markdown-content .sl-heading-wrapper > h2,
+    .sl-markdown-content .sl-heading-wrapper > h3,
+    .sl-markdown-content .sl-heading-wrapper > h4 {
+      display: block !important;
+    }
+    starlight-tabs .tab > [role="tab"] {
+      box-shadow: none !important;
+      text-decoration: none !important;
+    }
+    starlight-tabs .tab > [role="tab"][aria-selected="true"] {
+      color: var(--sl-color-text-accent, $accent) !important;
+      border-bottom: 2pt solid var(--sl-color-text-accent, $accent) !important;
+    }
+    /* VitePress print polish (single h2 divider, clean links & non-splitting code groups) */
+    .vp-doc h2 {
+      border-top: none !important;
+      padding-top: 0 !important;
+      margin-top: 20pt !important;
+    }
+    .vp-doc a {
+      text-decoration: none !important;
+    }
+    .vp-code-group {
+      margin: 10pt 0 !important;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .vp-code-group .tabs {
+      border: 0.6pt solid #e2e8f0 !important;
+      border-bottom: none !important;
+      border-top-left-radius: 5pt !important;
+      border-top-right-radius: 5pt !important;
+      margin: 0 !important;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    .vp-code-group .blocks pre {
+      margin-top: 0 !important;
+      border-top-left-radius: 0 !important;
+      border-top-right-radius: 0 !important;
+    }
+    div[class*="language-"] > span.lang {
+      display: none !important;
+    }
+    /* Sphinx (Classic / sphinx13 / Alabaster / Furo / RTD) print polish */
+    div.body,
+    div.bodywrapper {
+      border-left: none !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      min-width: 0 !important;
+      max-width: none !important;
+      width: auto !important;
+    }
+    p.admonition-title::before,
+    summary.admonition-title::before {
+      display: none !important;
+      content: none !important;
+    }
+    div.admonition > p.admonition-title,
+    details.admonition > summary.admonition-title {
+      padding-left: 10pt !important;
+    }
+    div.body a {
+      text-decoration: none !important;
+    }
     /* Generic print hardening for code blocks, line numbers & syntax highlighters */
     [class*="codeBlockTitle"],
     [class*="code-title"] {
@@ -415,6 +496,7 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     }
     [class*="codeBlockContainer"],
     .theme-code-block,
+    .highlight,
     figure {
       box-shadow: none !important;
       page-break-inside: avoid;
@@ -1104,7 +1186,9 @@ pub fn default_print_css(accent: str) -> str {
     }
     blockquote p:last-child,
     .admonition p:last-child,
-    .theme-admonition p:last-child {
+    .theme-admonition p:last-child,
+    .custom-block p:last-child,
+    .starlight-aside p:last-child {
       margin-bottom: 0;
     }
 

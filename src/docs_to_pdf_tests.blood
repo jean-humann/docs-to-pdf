@@ -436,6 +436,40 @@ test "MkDocs Material slate stripping, root accent preservation, and Termynal da
     assert emitted.contains("background-color:#009485;color:#D3D7CF")
 }
 
+test "Cross-framework fidelity: Tailwind heading reset stripped and oversized img dims omitted" {
+    let tw_css = "h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit} h1.hero{font-size:2rem;font-weight:700}"
+    let clean_buf = std.bytes.Bytes.new()
+    push_sanitized_site_css(mut clean_buf, tw_css)
+    let clean = std.text.from_utf8_lossy(clean_buf.view_of())
+    assert !clean.contains("font-size:inherit")
+    assert clean.contains("h1.hero{font-size:2rem;font-weight:700}")
+
+    let img_html = "<article><img width=\"2800\" height=\"1574\" src=\"data:image/png;base64,iVBORw0KGgo=\"><img width=\"24\" height=\"24\" src=\"data:image/png;base64,iVBORw0KGgo=\"></article>"
+    let tree = bloodpdf.parse_html(img_html)
+    let .Some(art_id) = query_first(tree, tree.root, "article") else {
+        assert false
+        return
+    }
+    let out = serialize_subtree_compiled(
+        tree,
+        art_id,
+        compile_selectors([]),
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/"
+            link_base_url: ""
+            unwrap_unstyled_tokens: false
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    assert !out.contains("width=\"2800\"")
+    assert !out.contains("height=\"1574\"")
+    assert out.contains("width=\"24\"")
+    assert out.contains("height=\"24\"")
+}
+
 test "Security: --docsDir blocks double-slash & traversal escapes while allowing percent-decoded & double-dot filenames" {
     assert sanitize_local_rel_path("//etc/passwd").is_ok()
     let .Ok(stripped) = sanitize_local_rel_path("//etc/passwd") else { return }

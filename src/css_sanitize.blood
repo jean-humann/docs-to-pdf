@@ -790,6 +790,41 @@ priv fn selector_targets_pseudo_content(css: str, start: u64, end: u64) -> bool 
     false
 }
 
+/// Returns true if a CSS rule is a Tailwind Preflight heading reset
+/// (`h1, h2, h3, h4, h5, h6 { font-size: inherit; font-weight: inherit; }`),
+/// which would otherwise collapse all headings to plain body text on Tailwind v4 sites
+/// whose backslash-escaped utility classes (e.g. `.x\:text-4xl`) are not matched.
+priv fn is_tailwind_heading_reset(css: str, sel_start: u64, sel_end: u64, decl_start: u64, decl_end: u64) -> bool {
+    if !selector_contains_ascii_ci(css, sel_start, sel_end, "h1")
+        || !selector_contains_ascii_ci(css, sel_start, sel_end, "h2")
+    {
+        return false
+    }
+    let i = decl_start
+    while i < decl_end {
+        let b = css.byte(i)
+        if b == '/' && i + 1 < decl_end && css.byte(i + 1) == '*' {
+            i = skip_css_comment(css, i, decl_end)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            i = skip_css_string(css, i, decl_end)
+            continue
+        }
+        if (b == 'f' || b == 'F') && matches_ascii_at(css, i, "font-size:") {
+            let j = i + 10
+            while j < decl_end && is_ascii_ws(css.byte(j)) {
+                j += 1
+            }
+            if j + 7 <= decl_end && matches_ascii_at(css, j, "inherit") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
 /// Single-pass streaming site-CSS sanitizer & light-mode accent detector: strips dead print
 /// at-rules (`@font-face`, `@keyframes`, dark/hover/reduced-motion `@media`), non-print/interactive/
 /// dark selectors, unrenderable CSS `mask-image` icon pseudo-elements, comments, and external
@@ -876,7 +911,9 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
                 let is_masked_pseudo = seen_colon
                     && selector_targets_pseudo_content(css, seg_start, i)
                     && decl_block_has_mask_image(css, i, j + 1)
-                if !is_masked_pseudo {
+                let is_heading_reset = !is_masked_pseudo
+                    && is_tailwind_heading_reset(css, seg_start, i, i, j + 1)
+                if !is_masked_pseudo && !is_heading_reset {
                     let kept_sel = if seen_colon || seen_bracket {
                         emit_filtered_selector_list(mut out, css, seg_start, i, has_close_style)
                     } else {

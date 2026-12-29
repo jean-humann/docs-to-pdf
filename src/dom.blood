@@ -935,8 +935,37 @@ priv fn parse_counter_reset_start(tree: bloodpdf.DomTree, node_id: u32) -> Optio
     .Some(parsed)
 }
 
+priv fn parse_img_dim_px(raw: str) -> u64 {
+    let t = raw.trim()
+    let n = t.len()
+    let i = 0u64
+    while i < n && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        i += 1
+    }
+    if i == 0 {
+        return 0
+    }
+    let val = try {
+        std.num.parse_i64(t[0..i])?
+    } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 99999
+    }
+    if val > 0 { val.to_u64() } else { 0 }
+}
+
 priv fn emit_rewritten_img_tag(tree: bloodpdf.DomTree, node_id: u32, new_src: str, mut out: std.bytes.Bytes) {
     let idx = node_id.to_u64()
+    // Omit oversized HTML width/height attributes (>480px, e.g. Next.js <Image width="2800" height="1574">)
+    // so bloodpdf scales from intrinsic image dimensions with exact aspect ratio instead of stretching height.
+    let drop_dims = false
+    if idx < tree.nodes.len() {
+        let w_px = if bloodpdf.DomTree.node_get_attr(tree, node_id, "width") is .Some(w) { parse_img_dim_px(w) } else { 0 }
+        let h_px = if bloodpdf.DomTree.node_get_attr(tree, node_id, "height") is .Some(h) { parse_img_dim_px(h) } else { 0 }
+        if w_px > 480 || h_px > 480 {
+            drop_dims = true
+        }
+    }
     out.push_str("<img")
     if idx < tree.nodes.len() {
         let n = tree.nodes[idx]
@@ -955,6 +984,7 @@ priv fn emit_rewritten_img_tag(tree: bloodpdf.DomTree, node_id: u32, new_src: st
                 || eq_ascii_ci(aname, "srcset")
                 || eq_ascii_ci(aname, "loading")
                 || eq_ascii_ci(aname, "decoding")
+                || (drop_dims && (eq_ascii_ci(aname, "width") || eq_ascii_ci(aname, "height")))
                 || matches_ascii_at(aname, 0, "on")
             {
                 continue
