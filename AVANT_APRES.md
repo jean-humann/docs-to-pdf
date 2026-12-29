@@ -1,6 +1,6 @@
 # Avant / Après — `docs-to-pdf` v1.4.0 (Node + Puppeteer) vs v2.0.0 (Pure Blood + `bloodpdf`)
 
-Benchmark reproductible exécuté sur **Apple Silicon (macOS arm64)** sur les **5 mêmes pages réelles de Docusaurus v3** (`https://docusaurus.io/docs`, `/docs/category/getting-started`, `/docs/installation`, `/docs/configuration`, `/docs/playground`) avec couverture SVG, table des matières (43 entrées), réécriture des liens internes PDF (`#336`), sommaire `/Outlines`, prétraitement SVG `<style>`, emojis vectoriels inline, crawl parallèle Wave 1 / Wave 2 et rendu fidèle au thème du site (`--includeSiteCss`). Toutes les exécutions Après produisent **0 avertissement** (`warnings: []`).
+Benchmark reproductible exécuté sur **Apple Silicon (macOS arm64)** sur les **5 mêmes pages réelles de Docusaurus v3** (`https://docusaurus.io/docs`, `/docs/category/getting-started`, `/docs/installation`, `/docs/configuration`, `/docs/playground`) avec couverture SVG, table des matières (44 entrées), réécriture des liens internes PDF (`#336`), sommaire `/Outlines`, prétraitement SVG `<style>`, emojis vectoriels inline, crawl parallèle Wave 1 / Wave 2 et rendu fidèle au thème du site (`--includeSiteCss`). Les crawls complets produisent **0 avertissement** (`warnings: []` ; un plafond `--maxPages=N` émet uniquement une notice de limite atteinte).
 
 ## 1. Métriques mesurées (Avant vs Après — v2.0.0 final optimisé)
 

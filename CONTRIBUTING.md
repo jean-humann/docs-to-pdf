@@ -7,7 +7,7 @@ Thank you for your interest in contributing to **docs-to-pdf**!
 `docs-to-pdf` v2 is written in **Pure Blood** (`src/*.blood`, powered by `bloodpdf`) and distributed as:
 1. Native standalone binaries (`linux-x86_64`, `linux-arm64`, `macos-arm64`) on GitHub Releases
 2. A zero-dependency **npm wrapper** (`bin/docs-to-pdf.js`, `lib/`) for seamless `npx docs-to-pdf` / `npm i -g docs-to-pdf` / Node.js API usage
-3. A multi-stage **Docker image** (`ghcr.io/jean-humann/docs-to-pdf`)
+3. An **11.5 MB `FROM scratch` Docker image** (`ghcr.io/jean-humann/docs-to-pdf`, `linux/amd64` + `linux/arm64`, zero shell, `USER 1000:1000`)
 
 ## Prerequisites
 
@@ -17,14 +17,14 @@ Thank you for your interest in contributing to **docs-to-pdf**!
 ## Development Workflow
 
 ```sh
-# 1. Fetch locked dependencies & verify types, ownership, capabilities, offline tests, and lint (0 findings)
+# 1. Fetch locked dependencies & verify types, ownership, capabilities, 46 offline tests, and lint (0 findings)
 blood pkg fetch
-blood check && blood test && blood lint
+blood check --frozen && blood test --frozen && blood lint --frozen
 
 # 2. Build the native release binary
-blood build --release -o docs-to-pdf
+blood build --release --frozen -o docs-to-pdf
 
-# 3. Run the npm wrapper & programmatic API tests against the built binary
+# 3. Run the 6 npm wrapper & programmatic API tests against the built binary
 npm test
 ```
 

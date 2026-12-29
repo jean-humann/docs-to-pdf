@@ -349,7 +349,7 @@ CRAWL OPTIONS:
   --filterKeyword <keyword>      Only keep pages whose <meta name="keywords"> contains keyword
   --baseUrl <url>                Base URL or path prefix for resolving relative links
   --maxPages <n>                 Safety cap on crawled pages (1..10000, default: 500)
-  --timeout <ms>                 HTTP request timeout in ms (1000..300000, default: 30000)
+  --timeout, --protocolTimeout   HTTP request timeout in ms (1000..300000, default: 30000)
   --httpAuthUser <user>          HTTP Basic Auth username (or DOCS_TO_PDF_HTTP_AUTH_USER env)
   --httpAuthPassword <pass>      HTTP Basic Auth password (or DOCS_TO_PDF_HTTP_AUTH_PASSWORD env)
 

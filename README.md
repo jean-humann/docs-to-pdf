@@ -8,9 +8,9 @@ See **[AVANT_APRES.md](https://github.com/jean-humann/docs-to-pdf/blob/master/AV
 
 ## Highlights
 
-- **Single ~5.9 MB standalone native binary + 9 KB zero-dependency npm wrapper** — zero Chromium, zero Puppeteer, zero `node_modules` bloat.
-- **High-throughput pure-Blood networking & parallel sidebar prefetch** — 5-minute DNS `HostCache`, exponential-backoff HTTP retry (`http.Client.Retry`), tuned HTTP/1.1+2 keep-alive connection pool (`16` idle/host), parallel Wave 1 seed & speculative sidebar prefetch (crawling 10 live HTTPS pages in ~1.5 s instead of `10 × RTT`), and unified Wave 2 asset hydration (including `<source srcset>`, `data-src`, CSS `url()` assets, and same-origin iframes).
-- **End-to-end streaming, CSS dead-rule tree-shaking & ultra-low memory (~14–17 MiB RSS)** — flat arena HTML5 DOM (`bloodpdf v1.2.3`), `CssUsageFilter` dead-rule tree-shaking cutting shipped site CSS by **40%–74%** and speeding up rendering up to **3.9×**, single-pass CSS sanitization + accent detection, incremental per-page DOM release, and 64 KiB UTF-8-aligned streaming straight into `bloodpdf.StreamingRenderer`.
+- **Single ~5.9 MB standalone native binary + ~17 KB zero-dependency npm wrapper + 11.5 MB `FROM scratch` Docker image** — zero Chromium, zero Puppeteer, zero `node_modules` bloat.
+- **High-throughput pure-Blood networking & parallel sidebar prefetch** — 5-minute DNS `HostCache`, exponential-backoff HTTP retry (`http.Client.Retry`), tuned HTTP/1.1+2 keep-alive connection pool (`16` idle/host), parallel Wave 1 seed & speculative sidebar prefetch, and unified Wave 2 asset hydration (including `<source srcset>`, `data-src`, CSS `url()` + `@import`, and same-origin iframes).
+- **End-to-end streaming, CSS dead-rule tree-shaking & ultra-low memory (~12–14 MiB local / ~22–26 MiB live RSS)** — flat arena HTML5 DOM (`bloodpdf v1.2.3`), `CssUsageFilter` dead-rule tree-shaking cutting shipped site CSS by **40%–74%** and speeding up rendering up to **3.9×**, single-pass CSS sanitization + accent detection, incremental per-page DOM release, and 64 KiB UTF-8-aligned streaming straight into `bloodpdf.StreamingRenderer`.
 - **Native WebP/GIF/BMP/QOI/PPM & Mermaid diagrams (zero FFI, `caps: []`)**:
   - Pure-Blood `pkg/image` natively transcodes WebP, GIF, BMP, QOI, and PPM images (external and inline `data:` URIs) into lossless PNG with a 16M-pixel decompression-bomb cap.
   - Pure-Blood `pkg/mermaid` natively renders unrendered Mermaid blocks (`<pre><code class="language-mermaid">`, `<pre class="mermaid">`, `<div class="mermaid">`) into crisp vector SVG 1.1 flowcharts, sequence, state, pie, and class diagrams.
@@ -43,7 +43,7 @@ npx docs-to-pdf docusaurus --version=3 \
 npm install -g docs-to-pdf
 ```
 
-The npm package (`8.8 KB`, zero dependencies) automatically downloads and verifies (`SHA256SUMS.txt`) the matching prebuilt native binary (`linux-x86_64`, `linux-arm64`, `macos-arm64`) from GitHub Releases.
+The npm package (`~17 KB`, zero dependencies) automatically downloads and verifies (`SHA256SUMS.txt`) the matching prebuilt native binary (`linux-x86_64`, `linux-arm64`, `macos-arm64`) from GitHub Releases.
 
 Environment variables for custom setups:
 - `DOCS_TO_PDF_BINARY=/path/to/docs-to-pdf` — use a custom/preinstalled binary directly
@@ -131,6 +131,8 @@ docs-to-pdf \
 
 ### Programmatic Node.js / TypeScript API
 
+Full TypeScript declarations ship in [`lib/index.d.ts`](https://github.com/jean-humann/docs-to-pdf/blob/master/lib/index.d.ts).
+
 ```js
 const { generateDocusaurusPDF, generatePDF } = require('docs-to-pdf');
 
@@ -141,7 +143,103 @@ await generateDocusaurusPDF({
   coverTitle: 'My Documentation',
   outputPDFFilename: 'docs.pdf',
 });
+
+// Generic site
+await generatePDF({
+  initialDocURLs: ['https://example.com/docs/intro'],
+  contentSelector: 'article',
+  paginationSelector: 'a.next-page',
+  includeSiteCss: true,
+  pdfMargin: { top: '18mm', right: '15mm', bottom: '18mm', left: '15mm' },
+  outputPDFFilename: 'docs.pdf',
+});
 ```
+
+Exported helpers: `generatePDF(options)`, `generateDocusaurusPDF(options)`, `buildCoreArgs(options)`, `buildDocusaurusArgs(options)`, `ensureBinary(options)`, `getBinaryPath(options)`.
+
+## CLI Options Reference
+
+All options apply to both `docs-to-pdf [core]` (default subcommand) and `docs-to-pdf docusaurus` (alias `d`).
+
+### Crawl & Discovery
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--initialDocURLs <urls>` | *(required unless `--docsDir`)* | Comma-separated starting URLs (or relative paths like `/docs/intro` with `--docsDir`) |
+| `--docsDir <dir>` | *(none)* | Local static build directory read directly via filesystem (zero HTTP server) |
+| `--version <1\|2\|3>` | `2` | Docusaurus preset version (`docusaurus` subcommand only; sets defaults without overriding explicit flags) |
+| `--contentSelector <css>` | `article` (`main` for Docusaurus v3) | CSS3 selector for main documentation content |
+| `--paginationSelector <css>` | *(none; preset on `docusaurus`)* | CSS3 selector for the next-page anchor link (pass `""` to export only seed URLs) |
+| `--excludeSelectors <css,...>` | *(none; preset on `docusaurus`)* | Comma-separated CSS3 selectors removed from extracted content (pass `""` to clear preset excludes) |
+| `--excludeURLs <urls>` | *(none)* | Comma-separated URLs or paths to skip |
+| `--excludePaths <paths>` | *(none)* | Comma-separated path substrings to skip |
+| `--restrictPaths` | `false` | Keep only URLs sharing each seed URL's origin and path prefix |
+| `--filterKeyword <keyword>` | *(none)* | Keep only pages whose `<meta name="keywords">` contains `keyword` |
+| `--baseUrl <url>` | *(none)* | Canonical base URL or path prefix for external hyperlinks (assets always load from the crawl origin / `--docsDir`) |
+| `--maxPages <n>` | `500` | Safety cap on crawled pages (`1`–`10000`) |
+| `--timeout <ms>`, `--protocolTimeout <ms>` | `30000` | Per-request HTTP timeout in milliseconds (`1000`–`300000`) |
+| `--httpAuthUser <user>` | *(env fallback)* | HTTP Basic Auth username (prefer `DOCS_TO_PDF_HTTP_AUTH_USER` env var) |
+| `--httpAuthPassword <pass>` | *(env fallback)* | HTTP Basic Auth password (prefer `DOCS_TO_PDF_HTTP_AUTH_PASSWORD` env var; redacted in logs/errors) |
+
+### Document, Styling & PDF Output
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `-o`, `--outputPDFFilename <file>` | `docs-to-pdf.pdf` | Output PDF file path |
+| `--paperFormat <fmt>` | `A4` | `A0`–`A6`, `Letter`, `Legal`, `Tabloid`, `Ledger` |
+| `--landscape` | `false` | Landscape page orientation |
+| `--pdfMargin <t,r,b,l>` | `45pt,40pt,45pt,40pt` | 1, 2, 3, or 4 comma-separated CSS lengths (`px` default, or `mm`, `cm`, `in`, `pt`) |
+| `--coverTitle <title>` | First page `<title>` | Cover page title |
+| `--coverSub <subtitle>` | *(none)* | Cover page subtitle (supports `<br/>`) |
+| `--coverImage <src>` | *(none)* | Cover image URL, `data:` URI, or local path (PNG, JPEG, WebP, GIF, BMP, QOI, or crisp vector SVG) |
+| `--tocTitle <title>` | `Table of contents:` | Table of contents heading (pass `""` to omit heading while keeping the TOC) |
+| `--disableCover` | `false` | Omit cover page |
+| `--disableTOC` | `false` | Omit table of contents |
+| `--headerTemplate <tpl>` | *(none)* | Running page header (`{title}`, `{page}`, `{pages}` or legacy Puppeteer `<span class="pageNumber\|totalPages\|title">`) |
+| `--footerTemplate <tpl>` | *(none)* | Running page footer (same placeholders as `--headerTemplate`) |
+| `--excludeCoverPageHeaderFooter` | `false` | Hide running header/footer on cover page via native CSS3 `@page :first` |
+| `--cssStyle <css>` | *(none)* | Custom CSS appended after the print stylesheet |
+| `--includeSiteCss` | `false` | Inline remote/local site stylesheets with CSS4/5, Nesting, icon engine & dead-rule tree-shaking |
+| `--font <family[:weight[:style]]=path.ttf>` | System UTF-8 TTFs | Register custom TrueType font (repeatable; e.g. `--font "Inter:700=Inter-Bold.ttf"`) |
+| `--openDetail` / `--noOpenDetail` | `true` (open) | Expand closed `<details>` elements (already-open `<details open>` are always preserved) |
+| `--extractIframes` | `false` | Inline `srcdoc` and same-origin `<iframe src>` content (cross-origin stays blocked) |
+| `--noInternalLinks` | `false` | Keep cross-page hyperlinks pointing to web URLs instead of internal PDF jump links |
+
+### Diagnostics & v1 Compatibility Flags
+
+| Option | Description |
+| --- | --- |
+| `--json` | Emit structured JSON telemetry (`pages_crawled`, `pages_kept`, `toc_headings`, `internal_links_rewritten`, `assets_inlined`, `pdf_pages`, `pdf_bytes`, timings, `warnings`) |
+| `--debug` | Verbose crawl & render diagnostics on `stderr` (credentials always redacted) |
+| `--dumpHtml <file>` | Write the assembled HTML5 document before PDF rendering |
+| `-v`, `--vers` | Print `docs-to-pdf` and `bloodpdf` version |
+| `-h`, `--help` | Print CLI help |
+| `--waitForRender <ms>`, `--puppeteerArgs <args>` | Accepted as no-ops for v1 CLI compatibility (no headless browser) |
+| `--pdfFormat <fmt>` | Rejected with deprecation error (use `--paperFormat`) |
+
+### Docusaurus Presets (`docs-to-pdf docusaurus --version=1|2|3`)
+
+Explicit `--contentSelector`, `--paginationSelector`, `--excludeSelectors`, or `--cssStyle` flags always override the preset defaults:
+
+| Version | Default `contentSelector` | Default `paginationSelector` |
+| --- | --- | --- |
+| `1` | `article` | `.docs-prevnext > a.docs-next` |
+| `2` *(default)* | `article` | `a.pagination-nav__link.pagination-nav__link--next, .pagination-nav__item--next a.pagination-nav__link` |
+| `3` | `main` | `a.pagination-nav__link.pagination-nav__link--next` |
+
+## Compatibility & Migrating from v1
+
+- **Supported platforms**:
+  - Prebuilt standalone binaries & npm wrapper: `linux-x86_64`, `linux-arm64`, `macos-arm64` (Node.js `>= 20.17.0`, strict CommonJS compatible with `--no-experimental-require-module` and ESM `import`).
+  - Docker (`ghcr.io/jean-humann/docs-to-pdf`): multi-arch `linux/amd64` + `linux/arm64` (`11.5 MB` `FROM scratch`, non-root `USER 1000:1000`).
+  - Other platforms (e.g. Intel macOS, Windows): run via Docker or build from source with Blood `v0.0.25` and set `DOCS_TO_PDF_BINARY`.
+- **v1 → v2 behavioral notes**:
+  - **Zero Chromium**: v2 parses server-rendered / static HTML (Docusaurus, VitePress, MkDocs Material, Starlight, Sphinx, mdBook, Nextra, Fumadocs, etc.) directly without executing client-side JavaScript. Pure client-only SPAs must be pre-rendered or built statically (`--docsDir`).
+  - **SVG `--coverImage` supported**: unlike v1 (where `.svg` failed), SVG cover logos are now natively inlined as crisp vector graphics.
+  - **`--docsDir` with `--initialDocURLs`**: pass relative paths (e.g. `/docs/intro`) rather than `http://localhost:...` URLs; omitting `--initialDocURLs` auto-discovers `/docs/intro`, `/docs`, or `/`.
+  - **Cross-origin `--baseUrl` fixed (`#558`)**: assets are always fetched from the crawl origin / `--docsDir`, while `--baseUrl` only rewrites external hyperlinks.
+  - **Default output filename**: `docs-to-pdf.pdf` (override with `-o` / `--outputPDFFilename`).
+  - **Strict SSRF protection**: public HTTPS crawls disallow private/loopback IPs and insecure HTTP downgrades; loopback/local HTTP is allowed only when explicitly requested in `--initialDocURLs`.
 
 ## Architecture
 
