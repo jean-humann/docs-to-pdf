@@ -402,12 +402,12 @@ pub fn CompiledSelectorSet.is_empty(set: CompiledSelectorSet) -> bool {
     set.pure_classes.is_empty() && set.selectors.is_empty()
 }
 
-priv fn match_compiled_attr(node: bloodpdf.DomNode, chk: CompiledAttrCheck, cached_class: Option<str>) -> bool {
+priv fn match_compiled_attr(tree: bloodpdf.DomTree, node_id: u32, chk: CompiledAttrCheck, cached_class: Option<str>) -> bool {
     if chk.op == .Exists {
         if chk.name_lower == "class" {
             return cached_class.is_some()
         }
-        return bloodpdf.DomNode.has_attr(node, chk.name_lower)
+        return bloodpdf.DomTree.node_has_attr(tree, node_id, chk.name_lower)
     }
     let actual = if chk.name_lower == "class" {
         let .Some(v) = cached_class else {
@@ -415,7 +415,7 @@ priv fn match_compiled_attr(node: bloodpdf.DomNode, chk: CompiledAttrCheck, cach
         }
         v
     } else {
-        let .Some(v) = bloodpdf.DomNode.get_attr(node, chk.name_lower) else {
+        let .Some(v) = bloodpdf.DomTree.node_get_attr(tree, node_id, chk.name_lower) else {
             return false
         }
         v
@@ -431,18 +431,19 @@ priv fn match_compiled_attr(node: bloodpdf.DomNode, chk: CompiledAttrCheck, cach
     }
 }
 
-priv fn match_compiled_compound(node: bloodpdf.DomNode, c: CompiledCompound, cached_class: Option<str>) -> bool {
-    if node.kind != bloodpdf.NodeKind.Element {
+priv fn match_compiled_compound(tree: bloodpdf.DomTree, node_id: u32, c: CompiledCompound, cached_class: Option<str>) -> bool {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() || tree.nodes[idx].kind != bloodpdf.NodeKind.Element {
         return false
     }
-    if !c.tag_lower.is_empty() && c.tag_lower != "*" && !eq_ascii_ci(node.tag, c.tag_lower) {
+    if !c.tag_lower.is_empty() && c.tag_lower != "*" && !dom_tag_eq(tree, idx, c.tag_lower) {
         return false
     }
     if c.needs_class && cached_class.is_none() {
         return false
     }
     if !c.id.is_empty() {
-        let .Some(id_val) = bloodpdf.DomNode.get_attr(node, "id") else {
+        let .Some(id_val) = bloodpdf.DomTree.node_get_attr(tree, node_id, "id") else {
             return false
         }
         if id_val != c.id {
@@ -460,7 +461,7 @@ priv fn match_compiled_compound(node: bloodpdf.DomNode, c: CompiledCompound, cac
         }
     }
     for chk in c.attrs {
-        if !match_compiled_attr(node, chk, cached_class) {
+        if !match_compiled_attr(tree, node_id, chk, cached_class) {
             return false
         }
     }
@@ -480,7 +481,7 @@ priv fn match_compiled_selector(tree: bloodpdf.DomTree, node_id: u32, sel: Compi
         return false
     }
     let p_idx = clen - 1
-    if !match_compiled_compound(tree.nodes[idx], sel.compounds[p_idx], cached_class) {
+    if !match_compiled_compound(tree, node_id, sel.compounds[p_idx], cached_class) {
         return false
     }
     let cur_id = node_id
@@ -490,18 +491,19 @@ priv fn match_compiled_selector(tree: bloodpdf.DomTree, node_id: u32, sel: Compi
         let want = sel.compounds[p_idx]
         match comb {
             .Child => {
-                let .Some(pid) = tree.nodes[cur_id.to_u64()].parent else {
+                let pid = tree.nodes[cur_id.to_u64()].parent
+                if pid == bloodpdf.DOM_NONE {
                     return false
                 }
                 let pidx = pid.to_u64()
                 if pidx >= tree.nodes.len() {
                     return false
                 }
-                if !want.tag_lower.is_empty() && want.tag_lower != "*" && !eq_ascii_ci(tree.nodes[pidx].tag, want.tag_lower) {
+                if !want.tag_lower.is_empty() && want.tag_lower != "*" && !dom_tag_eq(tree, pidx, want.tag_lower) {
                     return false
                 }
-                let pcls: Option<str> = if want.needs_class { bloodpdf.DomNode.get_attr(tree.nodes[pidx], "class") } else { .None }
-                if !match_compiled_compound(tree.nodes[pidx], want, pcls) {
+                let pcls: Option<str> = if want.needs_class { bloodpdf.DomTree.node_get_attr(tree, pid, "class") } else { .None }
+                if !match_compiled_compound(tree, pid, want, pcls) {
                     return false
                 }
                 cur_id = pid
@@ -510,16 +512,16 @@ priv fn match_compiled_selector(tree: bloodpdf.DomTree, node_id: u32, sel: Compi
                 let found = false
                 let anc = tree.nodes[cur_id.to_u64()].parent
                 let hops = 0u64
-                while anc is .Some(aid) {
-                    let aidx = aid.to_u64()
+                while anc != bloodpdf.DOM_NONE {
+                    let aidx = anc.to_u64()
                     if aidx >= tree.nodes.len() || hops >= MAX_ANCESTOR_HOPS {
                         break
                     }
                     hops += 1
-                    if want.tag_lower.is_empty() || want.tag_lower == "*" || eq_ascii_ci(tree.nodes[aidx].tag, want.tag_lower) {
-                        let acls: Option<str> = if want.needs_class { bloodpdf.DomNode.get_attr(tree.nodes[aidx], "class") } else { .None }
-                        if match_compiled_compound(tree.nodes[aidx], want, acls) {
-                            cur_id = aid
+                    if want.tag_lower.is_empty() || want.tag_lower == "*" || dom_tag_eq(tree, aidx, want.tag_lower) {
+                        let acls: Option<str> = if want.needs_class { bloodpdf.DomTree.node_get_attr(tree, anc, "class") } else { .None }
+                        if match_compiled_compound(tree, anc, want, acls) {
+                            cur_id = anc
                             found = true
                             break
                         }
@@ -557,7 +559,7 @@ priv fn has_any_pure_class(class_attr: str, pure_classes: Set<str>) -> bool {
 pub fn matches_compiled_set(tree: bloodpdf.DomTree, node_id: u32, set: CompiledSelectorSet, cached_class: Option<str>) -> bool {
     if !set.required_tag.is_empty() {
         let idx = node_id.to_u64()
-        if idx >= tree.nodes.len() || !eq_ascii_ci(tree.nodes[idx].tag, set.required_tag) {
+        if idx >= tree.nodes.len() || !dom_tag_eq(tree, idx, set.required_tag) {
             return false
         }
     }
@@ -587,19 +589,15 @@ pub fn query_first_compiled(tree: bloodpdf.DomTree, root_id: u32, set: CompiledS
             continue
         }
         if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
-            let tag_ok = set.required_tag.is_empty() || eq_ascii_ci(tree.nodes[idx].tag, set.required_tag)
+            let tag_ok = set.required_tag.is_empty() || dom_tag_eq(tree, idx, set.required_tag)
             if tag_ok {
-                let cls: Option<str> = if set.any_needs_class { bloodpdf.DomNode.get_attr(tree.nodes[idx], "class") } else { .None }
+                let cls: Option<str> = if set.any_needs_class { bloodpdf.DomTree.node_get_attr(tree, id, "class") } else { .None }
                 if matches_compiled_set(tree, id, set, cls) {
                     return .Some(id)
                 }
             }
         }
-        let k = tree.nodes[idx].children.len()
-        while k > 0 {
-            k -= 1
-            stack.push(tree.nodes[idx].children[k])
-        }
+        dom_push_children_rev(tree, idx, mut stack)
     }
     .None
 }

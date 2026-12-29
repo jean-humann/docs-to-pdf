@@ -7,7 +7,7 @@ Package {
     // docs_to_pdf itself spawns no subprocesses and keeps bloodpdf at caps: [].
     caps: [.Stdio, .Env, .Fs, .Net, .Clock, .Random, .Scheduler, .Process]
     deps: [
-        Dep { name: "bloodpdf", source: .Git { url: "https://github.com/ilyasakin/bloodpdf.git", tag: "v1.0.0", path: "core" }, caps: [] }
+        Dep { name: "bloodpdf", source: .Git { url: "https://github.com/ilyasakin/bloodpdf.git", tag: "v1.2.3", path: "core" }, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [

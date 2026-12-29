@@ -158,32 +158,21 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let toc_count = assembled.toc_entries.len()
         let links_rewritten = assembled.internal_links_rewritten
         let t_before_render = std.perf.now_ns()
-        let rendered = render_pdf(move assembled, cfg, move fonts)
-        let t_after_render = std.perf.now_ns()
-
-        for w in rendered.warnings {
-            all_warnings.push(w.clone())
-        }
-
-        if rendered.pdf_bytes.is_empty() {
-            std.sys.Stdio.eprintln("docs-to-pdf: error: bloodpdf produced empty PDF output")
-            return 1u8
-        }
-
-        // Step 4: Atomically write output PDF
-        let pdf_len = rendered.pdf_bytes.len()
-        let write_ok = try {
-            std.sys.Fs.write_atomic(cfg.output_pdf_filename, rendered.pdf_bytes.view_of())?
-            true
+        let rendered = try {
+            render_pdf_to_file(move assembled, cfg, move fonts, cfg.output_pdf_filename)?
         } catch {
-            std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln("docs-to-pdf: error: failed to write PDF '$path'")
-                false
+            err => {
+                std.sys.Stdio.eprintln("docs-to-pdf: ${DtpError.describe(err)}")
+                return 1u8
             }
         }
-        if !write_ok {
-            return 1u8
+        let t_after_render = std.perf.now_ns()
+
+        for w in move rendered.warnings {
+            all_warnings.push(move w)
         }
+
+        let pdf_len = rendered.pdf_bytes
 
         let crawl_ms = sat_elapsed_ms(t_after_crawl, t_start)
         let assemble_ms = sat_elapsed_ms(t_after_assemble, t_after_crawl)

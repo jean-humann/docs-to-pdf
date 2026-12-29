@@ -3,10 +3,10 @@ Lock {
     LockedDep {
       name: "bloodpdf"
       url: "https://github.com/ilyasakin/bloodpdf.git"
-      version: "1.0.0"
-      ref: "refs/tags/v1.0.0"
-      commit: "6e709cdb5d87668716d7d6b83ec08c7f64dfe429"
-      hash: "blake3:d4cca4dd43acd1d0ccf39f5908d04b1b7d4f5a5b212ee8c8dd0da2c5cdbd8fe9"
+      version: "1.2.3"
+      ref: "refs/tags/v1.2.3"
+      commit: "81c2f860017938bfefe3e6765450b42bb8d2ca46"
+      hash: "blake3:4b60464bc662797e06a4b9911c16819b42f88e866f4a14628350df439f0598dc"
       path: "core"
     }
     LockedDep {

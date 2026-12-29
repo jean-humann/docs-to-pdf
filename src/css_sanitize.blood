@@ -13,20 +13,19 @@ priv fn extract_template_text(tree: bloodpdf.DomTree, node_id: u32, mut out: std
     if idx >= tree.nodes.len() {
         return
     }
-    let kind = tree.nodes[idx].kind
-    if kind == bloodpdf.NodeKind.Comment {
+    let n = tree.nodes[idx]
+    if n.kind == bloodpdf.NodeKind.Comment {
         return
     }
-    if kind == bloodpdf.NodeKind.Text {
-        out.push_str(tree.nodes[idx].text)
+    if n.kind == bloodpdf.NodeKind.Text {
+        dom_push_node_text(tree, idx, mut out)
         return
     }
-    if kind == bloodpdf.NodeKind.Element {
-        let tag = tree.nodes[idx].tag
-        if eq_ascii_ci(tag, "style") || eq_ascii_ci(tag, "script") {
+    if n.kind == bloodpdf.NodeKind.Element {
+        if dom_tag_eq(tree, idx, "style") || dom_tag_eq(tree, idx, "script") {
             return
         }
-        if bloodpdf.DomNode.get_attr(tree.nodes[idx], "class") is .Some(cls) {
+        if bloodpdf.DomTree.node_get_attr(tree, node_id, "class") is .Some(cls) {
             for t in std.text.split_whitespace(cls) {
                 if t == "pageNumber" {
                     out.push_str("{page}")
@@ -43,8 +42,14 @@ priv fn extract_template_text(tree: bloodpdf.DomTree, node_id: u32, mut out: std
             }
         }
     }
-    for cid in tree.nodes[idx].children {
+    let cid = n.first_child
+    while cid != bloodpdf.DOM_NONE {
         extract_template_text(tree, cid, mut out, depth + 1)
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        cid = tree.nodes[cidx].next_sibling
     }
 }
 

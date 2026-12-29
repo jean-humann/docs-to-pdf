@@ -163,7 +163,7 @@ src/
 ├── print_styles.blood       Shared default print & `--includeSiteCss` print-hardening stylesheets
 ├── document.blood           Cover + TOC + internal PDF link rewriter + demand-driven font analysis
 ├── fonts.blood              Custom `--font` loader + demand-driven system TrueType UTF-8 discovery
-├── render.blood             Pure bridge to `bloodpdf.render_html_to_pdf` (`caps: []`)
+├── render.blood             Zero-copy owned & `O(1)` streaming bridge to `bloodpdf` (`caps: []` core)
 └── docs_to_pdf_tests.blood  31 offline unit, security, parity & end-to-end PDF 1.7 tests
 tests/npm/wrapper.test.js  6 npm CLI, CommonJS, SHA-256 & API E2E tests
 ```

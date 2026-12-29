@@ -1117,6 +1117,27 @@ test "Security & optimization regressions: SVG fail-closed, CSS string escape, d
     assert def_css.contains("a.card")
     assert def_css.contains(".yt-lite")
 
+    // 9. Valid raster data:image/png URIs on <img> are preserved (not stripped by href sanitizer)
+    let png_data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    let img_tree = bloodpdf.parse_html("<article><img src=\"$png_data\" alt=\"pixel\"><a href=\"data:text/html,xss\">bad</a></article>")
+    let img_root = query_first(img_tree, img_tree.root, "article") ?? img_tree.root
+    let img_out = serialize_subtree_compiled(
+        img_tree,
+        img_root,
+        compile_selectors([]),
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/"
+            link_base_url: ""
+            unwrap_unstyled_tokens: false
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    assert img_out.contains(png_data)
+    assert !img_out.contains("data:text/html")
+
     // 8. Demand-driven font analysis avoids loading unused Mono/Italic TTF faces
     let prose_crawl = CrawlResult {
         pages: [CrawledPage { url: "https://docs.example.com/plain", title: "Plain", content_html: "<h1>Plain</h1><p>Just prose text.</p>" }]
@@ -1150,4 +1171,84 @@ test "Security & optimization regressions: SVG fail-closed, CSS string escape, d
     let rich_doc = assemble_document(move rich_crawl, prose_cfg)
     assert rich_doc.font_demand.need_mono
     assert rich_doc.font_demand.need_italic
+}
+
+test "bloodpdf v1.2.3 streaming render_pdf_to_file matches render_pdf byte-for-byte" {
+    let body = std.bytes.Bytes.with_capacity(80000)
+    body.push_str("<h1>Streaming Parity</h1><table><thead><tr><th>#</th><th>Key</th><th>Description</th></tr></thead><tbody>")
+    for i in 0u64..400u64 {
+        body.push_str("<tr><td>")
+        body.push_u64(i)
+        body.push_str("</td><td>row-item-key-")
+        body.push_u64(i)
+        body.push_str("</td><td>Streaming O(1) memory parity row with &shy;soft-hyphens and <strong>block-in-inline <span>support</span></strong> across pages.</td></tr>")
+    }
+    body.push_str("</tbody></table>")
+    let html_str = std.bytes.Bytes.into_str_lossy(move body)
+    assert html_str.len() > 65536u64
+
+    let cfg = Config.default()
+    cfg.disable_cover = true
+    cfg.disable_toc = true
+
+    let doc1 = assemble_document(
+        CrawlResult {
+            pages: [CrawledPage { url: "https://docs.example.com/big", title: "Big", content_html: html_str.clone() }]
+            site_css: ""
+            html_attrs: ""
+            body_attrs: ""
+            cover_image_html: ""
+            pages_visited: 1
+            pages_kept: 1
+            assets_inlined: 0
+            warnings: []
+        },
+        cfg,
+    )
+    let doc2 = assemble_document(
+        CrawlResult {
+            pages: [CrawledPage { url: "https://docs.example.com/big", title: "Big", content_html: move html_str }]
+            site_css: ""
+            html_attrs: ""
+            body_attrs: ""
+            cover_image_html: ""
+            pages_visited: 1
+            pages_kept: 1
+            assets_inlined: 0
+            warnings: []
+        },
+        cfg,
+    )
+    assert doc1.html.len() > 65536u64
+
+    let mem_res = render_pdf(move doc1, cfg, [])
+    assert mem_res.page_count >= 5u32
+
+    provide { std.sys.Host } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dtp-stream-parity")
+        let out_path = "/tmp/dtp-stream-parity-${pid}-${seq}.pdf"
+        let stream_res = try {
+            render_pdf_to_file(move doc2, cfg, [], out_path)?
+        } catch {
+            err => {
+                assert DtpError.describe(err).is_empty()
+                StreamedRenderResult { page_count: 0u32, pdf_bytes: 0u64, warnings: [] }
+            }
+        }
+        assert stream_res.page_count == mem_res.page_count
+        assert stream_res.pdf_bytes == mem_res.pdf_bytes.len()
+        let disk_bytes = try {
+            std.sys.Fs.read(out_path)?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        assert disk_bytes == mem_res.pdf_bytes
+        let removed = try {
+            std.sys.Fs.remove(out_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert removed
+    }
 }

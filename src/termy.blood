@@ -106,21 +106,29 @@ priv fn collect_termy_text(tree: bloodpdf.DomTree, node_id: u32, mut out: std.by
     if idx >= tree.nodes.len() {
         return
     }
-    match tree.nodes[idx].kind {
+    let n = tree.nodes[idx]
+    match n.kind {
         bloodpdf.NodeKind.Comment => return
         bloodpdf.NodeKind.Text => {
-            out.push_str(tree.nodes[idx].text)
+            dom_push_node_text(tree, idx, mut out)
             return
         }
         bloodpdf.NodeKind.Element => {
-            if is_dropped_tag(tree.nodes[idx].tag) {
+            let tid = n.tag_id.to_u64()
+            if tid < tree.tag_pool.len() && is_dropped_tag(tree.tag_pool[tid]) {
                 return
             }
         }
         _ => {}
     }
-    for cid in tree.nodes[idx].children {
+    let cid = n.first_child
+    while cid != bloodpdf.DOM_NONE {
         collect_termy_text(tree, cid, mut out, depth + 1)
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        cid = tree.nodes[cidx].next_sibling
     }
 }
 

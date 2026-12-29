@@ -98,30 +98,55 @@ priv fn reserialize_raw_element(
     if idx >= tree.nodes.len() {
         return
     }
-    let kind = tree.nodes[idx].kind
-    if kind == bloodpdf.NodeKind.Comment {
+    let n = tree.nodes[idx]
+    if n.kind == bloodpdf.NodeKind.Comment {
         return
     }
-    if kind == bloodpdf.NodeKind.Text {
-        push_escaped_html_raw(mut out, tree.nodes[idx].text)
+    if n.kind == bloodpdf.NodeKind.Text {
+        let s = n.data_start.to_u64()
+        let e = s + n.data_len.to_u64()
+        if e <= tree.text_buf.len() {
+            push_escaped_html_raw(mut out, tree.text_buf[s..e])
+        }
         return
     }
-    let tag = tree.nodes[idx].tag
+    let tid = n.tag_id.to_u64()
+    let tag: view str = if tid < tree.tag_pool.len() { tree.tag_pool[tid] } else { "" }
     out.push_byte('<')
     out.push_str(tag)
-    for attr in tree.nodes[idx].attrs {
-        out.push_byte(' ')
-        out.push_str(attr.name)
-        out.push_str("=\"")
-        push_escaped_html_attr(mut out, attr.value)
-        out.push_byte('"')
+    let astart = n.data_start.to_u64()
+    let aend = astart + n.data_len.to_u64()
+    let ai = astart
+    while ai < aend && ai < tree.attrs.len() {
+        let a = tree.attrs[ai]
+        let nid = a.name_id.to_u64()
+        if nid < tree.tag_pool.len() {
+            out.push_byte(' ')
+            out.push_str(tree.tag_pool[nid])
+            out.push_str("=\"")
+            if a.val_len > 0u32 {
+                let vs = a.val_start.to_u64()
+                let ve = vs + a.val_len.to_u64()
+                if ve <= tree.text_buf.len() {
+                    push_escaped_html_attr(mut out, tree.text_buf[vs..ve])
+                }
+            }
+            out.push_byte('"')
+        }
+        ai += 1
     }
     out.push_byte('>')
-    if !tree.nodes[idx].is_svg && is_void_tag(tag) {
+    if !n.is_svg && is_void_tag(tag) {
         return
     }
-    for cid in tree.nodes[idx].children {
+    let cid = n.first_child
+    while cid != bloodpdf.DOM_NONE {
         reserialize_raw_element(tree, cid, mut out, depth + 1)
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        cid = tree.nodes[cidx].next_sibling
     }
     out.push_str("</")
     out.push_str(tag)
@@ -144,31 +169,46 @@ priv fn serialize_heading_inner_for_toc(
     if idx >= tree.nodes.len() {
         return
     }
-    let kind = tree.nodes[idx].kind
-    if kind == bloodpdf.NodeKind.Comment {
+    let n = tree.nodes[idx]
+    if n.kind == bloodpdf.NodeKind.Comment {
         return
     }
-    if kind == bloodpdf.NodeKind.Text {
-        push_escaped_html_raw(mut out, tree.nodes[idx].text)
+    if n.kind == bloodpdf.NodeKind.Text {
+        let s = n.data_start.to_u64()
+        let e = s + n.data_len.to_u64()
+        if e <= tree.text_buf.len() {
+            push_escaped_html_raw(mut out, tree.text_buf[s..e])
+        }
         return
     }
-    if kind == bloodpdf.NodeKind.Element {
-        let tag = tree.nodes[idx].tag
-        if eq_ascii_ci(tag, "svg") {
+    if n.kind == bloodpdf.NodeKind.Element {
+        if dom_tag_eq(tree, idx, "svg") {
             reserialize_raw_element(tree, node_id, mut out, 0)
             return
         }
-        if eq_ascii_ci(tag, "code") {
+        if dom_tag_eq(tree, idx, "code") {
             out.push_str("<code>")
-            for cid in tree.nodes[idx].children {
+            let cid = n.first_child
+            while cid != bloodpdf.DOM_NONE {
                 serialize_heading_inner_for_toc(tree, cid, mut out, depth + 1)
+                let cidx = cid.to_u64()
+                if cidx >= tree.nodes.len() {
+                    break
+                }
+                cid = tree.nodes[cidx].next_sibling
             }
             out.push_str("</code>")
             return
         }
     }
-    for cid in tree.nodes[idx].children {
+    let cid = n.first_child
+    while cid != bloodpdf.DOM_NONE {
         serialize_heading_inner_for_toc(tree, cid, mut out, depth + 1)
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        cid = tree.nodes[cidx].next_sibling
     }
 }
 
@@ -248,9 +288,11 @@ priv fn parse_and_index_page(
         if idx >= tree.nodes.len() {
             continue
         }
+        let n = tree.nodes[idx]
         let child_section_opt = section_node_opt
-        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
-            let tag = tree.nodes[idx].tag
+        if n.kind == bloodpdf.NodeKind.Element {
+            let tid = n.tag_id.to_u64()
+            let tag: view str = if tid < tree.tag_pool.len() { tree.tag_pool[tid] } else { "" }
             if !demand.need_mono && (eq_ascii_ci(tag, "code") || eq_ascii_ci(tag, "pre") || eq_ascii_ci(tag, "kbd") || eq_ascii_ci(tag, "samp")) {
                 demand.need_mono = true
             }
@@ -260,7 +302,7 @@ priv fn parse_and_index_page(
                 demand.need_mono_italic = true
             }
             if !demand.need_italic {
-                if bloodpdf.DomNode.get_attr(tree.nodes[idx], "style") is .Some(st) {
+                if bloodpdf.DomTree.node_get_attr(tree, id, "style") is .Some(st) {
                     if contains_ascii_ci(st, "italic") || contains_ascii_ci(st, "oblique") {
                         demand.need_italic = true
                         demand.need_bold_italic = true
@@ -269,13 +311,13 @@ priv fn parse_and_index_page(
                 }
             }
             if eq_ascii_ci(tag, "section") {
-                if bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") is .Some(sid) && !sid.trim().is_empty() {
+                if bloodpdf.DomTree.node_get_attr(tree, id, "id") is .Some(sid) && !sid.trim().is_empty() {
                     child_section_opt = .Some(id)
                 }
             } else if eq_ascii_ci(tag, "div") {
-                if bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") is .Some(sid)
+                if bloodpdf.DomTree.node_get_attr(tree, id, "id") is .Some(sid)
                     && !sid.trim().is_empty()
-                    && bloodpdf.DomNode.get_attr(tree.nodes[idx], "class") is .Some(cls)
+                    && bloodpdf.DomTree.node_get_attr(tree, id, "class") is .Some(cls)
                     && contains_ascii_ci(cls, "section")
                 {
                     child_section_opt = .Some(id)
@@ -285,14 +327,9 @@ priv fn parse_and_index_page(
                 if lvl >= 1u8 && lvl <= 6u8 {
                     let text = collapse_whitespace(sanitize_pdf_text(bloodpdf.dom_text_content(tree, id)))
                     if !text.is_empty() {
-                        let orig_id = bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") ?? ""
+                        let orig_id = bloodpdf.DomTree.node_get_attr(tree, id, "id") ?? ""
                         let section_id = if section_node_opt is .Some(sec_id) {
-                            let sidx = sec_id.to_u64()
-                            if sidx < tree.nodes.len() {
-                                (bloodpdf.DomNode.get_attr(tree.nodes[sidx], "id") ?? "").trim()
-                            } else {
-                                ""
-                            }
+                            (bloodpdf.DomTree.node_get_attr(tree, sec_id, "id") ?? "").trim()
                         } else {
                             ""
                         }
@@ -317,8 +354,14 @@ priv fn parse_and_index_page(
 
                         if lvl <= 4u8 {
                             let toc_inner_buf = std.bytes.Bytes.new()
-                            for cid in tree.nodes[idx].children {
+                            let cid = n.first_child
+                            while cid != bloodpdf.DOM_NONE {
                                 serialize_heading_inner_for_toc(tree, cid, mut toc_inner_buf, 0)
+                                let cidx = cid.to_u64()
+                                if cidx >= tree.nodes.len() {
+                                    break
+                                }
+                                cid = tree.nodes[cidx].next_sibling
                             }
                             let rich_html = std.bytes.Bytes.into_str_lossy(move toc_inner_buf).trim()
                             toc.push(TocEntry {
@@ -332,10 +375,27 @@ priv fn parse_and_index_page(
                 }
             }
         }
-        let k = tree.nodes[idx].children.len()
-        while k > 0 {
-            k -= 1
-            stack.push((tree.nodes[idx].children[k], child_section_opt))
+        let start_len = stack.len()
+        let cid = n.first_child
+        while cid != bloodpdf.DOM_NONE {
+            stack.push((cid, child_section_opt))
+            let cidx = cid.to_u64()
+            if cidx >= tree.nodes.len() {
+                break
+            }
+            cid = tree.nodes[cidx].next_sibling
+        }
+        let end_len = stack.len()
+        if end_len > start_len + 1 {
+            let lo = start_len
+            let hi = end_len - 1
+            while lo < hi {
+                let tmp = stack[lo]
+                stack[lo] = stack[hi]
+                stack[hi] = tmp
+                lo += 1
+                hi -= 1
+            }
         }
     }
 
@@ -382,64 +442,57 @@ priv fn collect_href_overrides(
         if idx >= tree.nodes.len() {
             continue
         }
-        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
-            let tag = tree.nodes[idx].tag
-            if tag == "a" || tag == "A" {
-                if bloodpdf.DomNode.get_attr(tree.nodes[idx], "href") is .Some(href) {
-                    let trimmed = href.trim()
-                    if trimmed.starts_with("#") && trimmed.len() > 1 {
-                        let frag = trimmed[1..trimmed.len()]
-                        if anchor_map.get_view(current_page_key) is .Some(cur_entry) {
-                            if lookup_heading_fragment(cur_entry.headings, frag) is .Some(target) {
-                                href_overrides.insert(id, "#$target")
-                                rewritten += 1
-                            }
+        if tree.nodes[idx].kind == bloodpdf.NodeKind.Element && dom_tag_eq(tree, idx, "a") {
+            if bloodpdf.DomTree.node_get_attr(tree, id, "href") is .Some(href) {
+                let trimmed = href.trim()
+                if trimmed.starts_with("#") && trimmed.len() > 1 {
+                    let frag = trimmed[1..trimmed.len()]
+                    if anchor_map.get_view(current_page_key) is .Some(cur_entry) {
+                        if lookup_heading_fragment(cur_entry.headings, frag) is .Some(target) {
+                            href_overrides.insert(id, "#$target")
+                            rewritten += 1
                         }
-                    } else if !trimmed.is_empty()
-                        && !matches_ascii_at(trimmed, 0, "mailto:")
-                        && !matches_ascii_at(trimmed, 0, "tel:")
-                    {
-                        let resolved_key = if parsed_base_opt is .Some(pb) {
-                            normalize_page_key_with_base(trimmed, pb, base_origin)
-                        } else {
-                            normalize_page_key(trimmed, page_url)
-                        }
-                        if resolved_key is .Some(page_key) {
-                            let is_same_page = page_key == current_page_key
-                            if (rewrite_cross_page || is_same_page)
-                                && anchor_map.get_view(page_key) is .Some(entry)
-                            {
-                                let frag = extract_fragment(trimmed)
-                                if !frag.is_empty() {
-                                    if lookup_heading_fragment(entry.headings, frag) is .Some(target) {
-                                        href_overrides.insert(id, "#$target")
-                                        rewritten += 1
-                                    } else if rewrite_cross_page {
-                                        href_overrides.insert(id, "#${entry.page_top_id}")
-                                        rewritten += 1
-                                    }
+                    }
+                } else if !trimmed.is_empty()
+                    && !matches_ascii_at(trimmed, 0, "mailto:")
+                    && !matches_ascii_at(trimmed, 0, "tel:")
+                {
+                    let resolved_key = if parsed_base_opt is .Some(pb) {
+                        normalize_page_key_with_base(trimmed, pb, base_origin)
+                    } else {
+                        normalize_page_key(trimmed, page_url)
+                    }
+                    if resolved_key is .Some(page_key) {
+                        let is_same_page = page_key == current_page_key
+                        if (rewrite_cross_page || is_same_page)
+                            && anchor_map.get_view(page_key) is .Some(entry)
+                        {
+                            let frag = extract_fragment(trimmed)
+                            if !frag.is_empty() {
+                                if lookup_heading_fragment(entry.headings, frag) is .Some(target) {
+                                    href_overrides.insert(id, "#$target")
+                                    rewritten += 1
                                 } else if rewrite_cross_page {
                                     href_overrides.insert(id, "#${entry.page_top_id}")
                                     rewritten += 1
                                 }
-                            } else if has_http_base {
-                                let path_and_frag = strip_origin_prefix(trimmed)
-                                if resolve_url(base_url, path_and_frag) is .Some(remapped) {
-                                    href_overrides.insert(id, remapped)
-                                }
-                            } else if is_synthetic_local && trimmed.starts_with("http://docs.local") {
-                                href_overrides.insert(id, strip_origin_prefix(trimmed))
+                            } else if rewrite_cross_page {
+                                href_overrides.insert(id, "#${entry.page_top_id}")
+                                rewritten += 1
                             }
+                        } else if has_http_base {
+                            let path_and_frag = strip_origin_prefix(trimmed)
+                            if resolve_url(base_url, path_and_frag) is .Some(remapped) {
+                                href_overrides.insert(id, remapped)
+                            }
+                        } else if is_synthetic_local && trimmed.starts_with("http://docs.local") {
+                            href_overrides.insert(id, strip_origin_prefix(trimmed))
                         }
                     }
                 }
             }
         }
-        let k = tree.nodes[idx].children.len()
-        while k > 0 {
-            k -= 1
-            stack.push(tree.nodes[idx].children[k])
-        }
+        dom_push_children_rev(tree, idx, mut stack)
     }
     (href_overrides, rewritten)
 }
@@ -479,22 +532,33 @@ priv fn reserialize_with_overrides(
     if idx >= tree.nodes.len() {
         return
     }
-    let kind = tree.nodes[idx].kind
-    if kind == bloodpdf.NodeKind.Comment {
+    let n = tree.nodes[idx]
+    if n.kind == bloodpdf.NodeKind.Comment {
         return
     }
-    if kind == bloodpdf.NodeKind.Text {
-        push_escaped_html_raw(mut out, tree.nodes[idx].text)
+    if n.kind == bloodpdf.NodeKind.Text {
+        let s = n.data_start.to_u64()
+        let e = s + n.data_len.to_u64()
+        if e <= tree.text_buf.len() {
+            push_escaped_html_raw(mut out, tree.text_buf[s..e])
+        }
         return
     }
-    if kind == bloodpdf.NodeKind.Document {
-        for child_id in tree.nodes[idx].children {
-            reserialize_with_overrides(tree, child_id, id_overrides, href_overrides, mut out, depth + 1)
+    if n.kind == bloodpdf.NodeKind.Document {
+        let cid = n.first_child
+        while cid != bloodpdf.DOM_NONE {
+            reserialize_with_overrides(tree, cid, id_overrides, href_overrides, mut out, depth + 1)
+            let cidx = cid.to_u64()
+            if cidx >= tree.nodes.len() {
+                break
+            }
+            cid = tree.nodes[cidx].next_sibling
         }
         return
     }
 
-    let tag = tree.nodes[idx].tag
+    let tid = n.tag_id.to_u64()
+    let tag: view str = if tid < tree.tag_pool.len() { tree.tag_pool[tid] } else { "" }
     let override_id: Option<str> = if !id_overrides.is_empty() && heading_level_from_tag(tag) > 0u8 {
         id_overrides.lookup(node_id)
     } else {
@@ -509,19 +573,32 @@ priv fn reserialize_with_overrides(
     out.push_byte('<')
     out.push_str(tag)
     let wrote_id = false
-    for attr in tree.nodes[idx].attrs {
-        out.push_byte(' ')
-        out.push_str(attr.name)
-        out.push_str("=\"")
-        if override_id is .Some(new_id) && eq_ascii_ci(attr.name, "id") {
-            push_escaped_html_attr(mut out, new_id)
-            wrote_id = true
-        } else if override_href is .Some(new_href) && eq_ascii_ci(attr.name, "href") {
-            push_escaped_html_attr(mut out, new_href)
-        } else {
-            push_escaped_html_attr(mut out, attr.value)
+    let astart = n.data_start.to_u64()
+    let aend = astart + n.data_len.to_u64()
+    let ai = astart
+    while ai < aend && ai < tree.attrs.len() {
+        let a = tree.attrs[ai]
+        let nid = a.name_id.to_u64()
+        if nid < tree.tag_pool.len() {
+            let aname = tree.tag_pool[nid]
+            out.push_byte(' ')
+            out.push_str(aname)
+            out.push_str("=\"")
+            if override_id is .Some(new_id) && eq_ascii_ci(aname, "id") {
+                push_escaped_html_attr(mut out, new_id)
+                wrote_id = true
+            } else if override_href is .Some(new_href) && eq_ascii_ci(aname, "href") {
+                push_escaped_html_attr(mut out, new_href)
+            } else if a.val_len > 0u32 {
+                let vs = a.val_start.to_u64()
+                let ve = vs + a.val_len.to_u64()
+                if ve <= tree.text_buf.len() {
+                    push_escaped_html_attr(mut out, tree.text_buf[vs..ve])
+                }
+            }
+            out.push_byte('"')
         }
-        out.push_byte('"')
+        ai += 1
     }
     if !wrote_id {
         if override_id is .Some(new_id) {
@@ -532,12 +609,18 @@ priv fn reserialize_with_overrides(
     }
     out.push_byte('>')
 
-    if !tree.nodes[idx].is_svg && is_void_tag(tag) {
+    if !n.is_svg && is_void_tag(tag) {
         return
     }
 
-    for child_id in tree.nodes[idx].children {
-        reserialize_with_overrides(tree, child_id, id_overrides, href_overrides, mut out, depth + 1)
+    let cid = n.first_child
+    while cid != bloodpdf.DOM_NONE {
+        reserialize_with_overrides(tree, cid, id_overrides, href_overrides, mut out, depth + 1)
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        cid = tree.nodes[cidx].next_sibling
     }
 
     out.push_str("</")
@@ -705,8 +788,14 @@ pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocum
         html_buf.push_str("\">\n")
         let body_idx = p.body_id.to_u64()
         if body_idx < p.tree.nodes.len() {
-            for child_id in p.tree.nodes[body_idx].children {
-                reserialize_with_overrides(p.tree, child_id, p.id_overrides, href_overrides, mut html_buf, 0)
+            let cid = p.tree.nodes[body_idx].first_child
+            while cid != bloodpdf.DOM_NONE {
+                reserialize_with_overrides(p.tree, cid, p.id_overrides, href_overrides, mut html_buf, 0)
+                let cidx = cid.to_u64()
+                if cidx >= p.tree.nodes.len() {
+                    break
+                }
+                cid = p.tree.nodes[cidx].next_sibling
             }
         }
         html_buf.push_str("\n</section>\n")
