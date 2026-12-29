@@ -419,6 +419,23 @@ test "Site CSS sanitizer is comment-safe and quoted-string-safe around scrollbar
     assert !std.text.ascii_lower_str(clean).contains("</style")
 }
 
+test "MkDocs Material slate stripping, root accent preservation, and Termynal dark ANSI foreground lifting" {
+    let mkdocs_css = ":root{--md-primary-fg-color:#4051b5}[data-md-color-primary=blue-grey]{--md-primary-fg-color:#546d78}[data-md-color-scheme=slate]{--md-default-bg-color:#1e2129}"
+    let clean_buf = std.bytes.Bytes.new()
+    let accent = push_sanitized_site_css(mut clean_buf, mkdocs_css)
+    let clean = std.text.from_utf8_lossy(clean_buf.view_of())
+    assert accent == "#4051b5"
+    assert !clean.contains("slate")
+    assert !clean.contains("#1e2129")
+
+    let termy_raw = "<font color=\"#4E9A06\">uv run</font> <span style=\"background-color:#009485\"><font color=\"#D3D7CF\">server</font></span>"
+    let out = std.bytes.Bytes.new()
+    emit_safe_termy_html(mut out, termy_raw)
+    let emitted = std.text.from_utf8_lossy(out.view_of())
+    assert emitted.contains("color:#4ade80")
+    assert emitted.contains("background-color:#009485;color:#D3D7CF")
+}
+
 test "Security: --docsDir blocks double-slash & traversal escapes while allowing percent-decoded & double-dot filenames" {
     assert sanitize_local_rel_path("//etc/passwd").is_ok()
     let .Ok(stripped) = sanitize_local_rel_path("//etc/passwd") else { return }
@@ -971,7 +988,7 @@ test "Fidelity: body-hoisted stylesheets, minified list-style:outside, hidden ta
         Map.new<str, str>(),
     )
     assert out.contains("class=\"termy dtp-termy\"")
-    assert out.contains("<span style=\"color:#4E9A06\">uv run</span>")
+    assert out.contains("<span style=\"color:#4ade80\">uv run</span>")
     assert out.contains("<span style=\"background-color:#009485\">FastAPI</span>")
     assert out.contains("<u style=\"text-decoration-style:solid\">http://127.0.0.1</u>")
     assert out.contains("'app'")

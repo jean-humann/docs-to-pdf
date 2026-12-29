@@ -68,7 +68,24 @@ priv fn is_safe_termy_keyword(val: str) -> bool {
     true
 }
 
-priv fn sanitize_termy_style(raw: str) -> str {
+/// Lifts dark Tango ANSI foreground hex colors so terminal text remains high-contrast
+/// on our dark `.dtp-termy` background (`#131822`) without altering badge backgrounds.
+priv fn lift_termy_fg_color(val: str) -> str {
+    if val.len() != 7 || val.byte(0) != '#' {
+        return val.clone()
+    }
+    if eq_ascii_ci(val, "#4e9a06") { return "#4ade80" }
+    if eq_ascii_ci(val, "#3465a4") { return "#60a5fa" }
+    if eq_ascii_ci(val, "#75507b") { return "#c084fc" }
+    if eq_ascii_ci(val, "#ad7fa8") { return "#e879f9" }
+    if eq_ascii_ci(val, "#06989a") { return "#2dd4bf" }
+    if eq_ascii_ci(val, "#cc0000") { return "#f87171" }
+    if eq_ascii_ci(val, "#c4a000") { return "#facc15" }
+    val.clone()
+}
+
+priv fn sanitize_termy_style(raw: str, has_inherited_bg: bool) -> str {
+    let has_bg = has_inherited_bg || contains_ascii_ci(raw, "background-color:")
     let out = std.bytes.Bytes.new()
     for part in raw.split(";") {
         let trimmed = part.trim()
@@ -92,7 +109,11 @@ priv fn sanitize_termy_style(raw: str) -> str {
             }
             out.push_str(prop)
             out.push_byte(':')
-            out.push_str(val)
+            if prop == "color" && !has_bg {
+                out.push_str(lift_termy_fg_color(val))
+            } else {
+                out.push_str(val)
+            }
         }
     }
     std.bytes.Bytes.into_str_lossy(move out)
@@ -277,7 +298,8 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
                 }
                 if !at_limit {
                     open_stack.push(.U)
-                    let safe_st = if extract_termy_attr_value(inner, true) is .Some(st) { sanitize_termy_style(st) } else { "" }
+                    let inherited_bg_present = !bg_stack.is_empty() && (bg_stack[bg_stack.len() - 1] is .Some(_))
+                    let safe_st = if extract_termy_attr_value(inner, true) is .Some(st) { sanitize_termy_style(st, inherited_bg_present) } else { "" }
                     if !safe_st.is_empty() {
                         out.push_str("<u style=\"")
                         out.push_str(safe_st)
@@ -320,8 +342,13 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
                             out.push_str(bg)
                             out.push_byte(';')
                         }
+                        let fg = if inherited_bg is .Some(_) {
+                            col.trim().clone()
+                        } else {
+                            lift_termy_fg_color(col.trim())
+                        }
                         out.push_str("color:")
-                        out.push_str(col.trim())
+                        out.push_str(fg)
                         out.push_str("\">")
                     } else {
                         out.push_str("<span>")
@@ -334,7 +361,7 @@ priv fn emit_safe_termy_html(mut out: std.bytes.Bytes, raw: str) {
                 }
                 if !at_limit {
                     let inherited_bg: Option<str> = if !bg_stack.is_empty() { bg_stack[bg_stack.len() - 1].clone() } else { .None }
-                    let safe_st = if extract_termy_attr_value(inner, true) is .Some(st) { sanitize_termy_style(st) } else { "" }
+                    let safe_st = if extract_termy_attr_value(inner, true) is .Some(st) { sanitize_termy_style(st, inherited_bg is .Some(_)) } else { "" }
                     let own_bg = extract_termy_bg_color(safe_st)
                     let eff_bg: Option<str> = if !own_bg.is_empty() { .Some(own_bg) } else { inherited_bg }
                     open_stack.push(.Span)
@@ -376,13 +403,18 @@ pub fn emit_termy_block(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes
     if termy_raw.is_empty() {
         return false
     }
-    let decoded_quotes = if termy_raw.contains("&") {
+    let cleaned = if termy_raw.contains("\r") {
+        termy_raw.replace("\r", "")
+    } else {
         termy_raw
+    }
+    let decoded_quotes = if cleaned.contains("&") {
+        cleaned
             .replace("&apos;", "'")
             .replace("&#39;", "'")
             .replace("&quot;", "\"")
     } else {
-        termy_raw
+        cleaned
     }
     out.push_str("<div class=\"termy dtp-termy\"><pre><code>")
     emit_safe_termy_html(mut out, decoded_quotes)

@@ -25,29 +25,36 @@ priv fn shared_dtp_print_css(accent: str) -> str {
       display: none !important;
     }
 
-    /* Cover Page (matches docs-to-pdf v1 centered cover layout) */
+    /* Cover Page (clean centered publication cover with subtle accent bar) */
     .dtp-cover {
       page-break-after: always;
       break-after: page;
-      padding-top: 215pt;
+      padding-top: 205pt;
       text-align: center;
     }
+    .dtp-cover-rule {
+      width: 56pt;
+      height: 3.2pt;
+      background-color: var(--ifm-color-primary, var(--md-primary-fg-color, var(--vp-c-brand-1, var(--sl-color-accent, $accent))));
+      border-radius: 2pt;
+      margin: 0 auto 18pt auto;
+    }
     .dtp-cover-title {
-      font-size: 24pt;
+      font-size: 25pt;
       font-weight: 700;
       line-height: 1.25;
-      color: #1c1e21;
+      color: #0f172a;
       margin: 0 0 12pt 0;
     }
     .dtp-cover-sub {
-      font-size: 13pt;
-      font-weight: 700;
-      line-height: 1.45;
-      color: #1c1e21;
-      margin: 0 0 20pt 0;
+      font-size: 12.5pt;
+      font-weight: 600;
+      line-height: 1.48;
+      color: #475569;
+      margin: 0 0 22pt 0;
     }
     .dtp-cover-logo {
-      margin: 18pt auto 0 auto;
+      margin: 20pt auto 0 auto;
       text-align: center;
     }
     .dtp-cover-logo img,
@@ -58,16 +65,18 @@ priv fn shared_dtp_print_css(accent: str) -> str {
       display: inline-block;
     }
 
-    /* Table of Contents (matches docs-to-pdf v1 bulleted indented TOC) */
+    /* Table of Contents (scannable chapter hierarchy using live brand accent) */
     .dtp-toc {
       page-break-after: always;
       break-after: page;
     }
     .dtp-toc-title {
-      font-size: 22pt;
+      font-size: 21pt;
       font-weight: 700;
-      color: #1c1e21;
+      color: #0f172a;
       margin: 0 0 14pt 0;
+      padding-bottom: 8pt;
+      border-bottom: 1.2pt solid #e2e8f0;
     }
     .dtp-toc-list {
       margin: 0;
@@ -75,14 +84,14 @@ priv fn shared_dtp_print_css(accent: str) -> str {
       list-style: none;
     }
     .dtp-toc-item {
-      margin: 3.5pt 0;
-      line-height: 1.4;
-      font-size: 9.8pt;
+      margin: 3.2pt 0;
+      line-height: 1.42;
+      font-size: 9.6pt;
       page-break-inside: avoid;
       break-inside: avoid;
     }
     .dtp-toc-item a {
-      color: $accent;
+      color: var(--ifm-color-primary, var(--md-primary-fg-color, var(--vp-c-brand-1, var(--sl-color-accent, $accent))));
       text-decoration: none;
     }
     .dtp-toc-item svg {
@@ -91,10 +100,19 @@ priv fn shared_dtp_print_css(accent: str) -> str {
       vertical-align: -1.5pt !important;
       display: inline-block !important;
     }
-    .dtp-toc-l1 { list-style: none; margin-left: 0; margin-top: 6pt; }
+    .dtp-toc-l1 {
+      list-style: none;
+      margin-left: 0;
+      margin-top: 9pt;
+      font-weight: 700;
+      font-size: 10.3pt;
+    }
+    .dtp-toc-l1 a {
+      color: #0f172a;
+    }
     .dtp-toc-l2 { list-style: disc; margin-left: 16pt; }
-    .dtp-toc-l3 { list-style: disc; margin-left: 30pt; }
-    .dtp-toc-l4 { list-style: disc; margin-left: 44pt; }
+    .dtp-toc-l3 { list-style: disc; margin-left: 30pt; font-size: 9.2pt; }
+    .dtp-toc-l4 { list-style: disc; margin-left: 44pt; font-size: 8.9pt; }
 
     /* Document Sections, Headings & Permalink Anchors */
     .dtp-doc-page + .dtp-doc-page {
@@ -121,17 +139,21 @@ priv fn shared_dtp_print_css(accent: str) -> str {
       display: none !important;
     }
     .dtp-termy pre {
-      background: #252a33 !important;
-      color: #eeeeee !important;
-      border-radius: 5pt !important;
+      background: #131822 !important;
+      color: #e2e8f0 !important;
+      border: 0.75pt solid #334155 !important;
+      border-radius: 6pt !important;
       padding: 10pt 14pt !important;
       margin: 10pt 0 !important;
+      font-size: 8.3pt !important;
+      line-height: 1.48 !important;
     }
     .dtp-termy pre code {
       background: transparent !important;
       color: inherit !important;
       border: none !important;
       padding: 0 !important;
+      font-size: 8.3pt !important;
     }
     [class*="themedComponent--dark"],
     .dark-only,
@@ -225,14 +247,21 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       --sl-font-mono: "DocsMono", Courier, monospace;
       --dtp-accent: $accent;
     }
+    html {
+      font-size: 100% !important;
+    }
     html, body {
       font-family: "DocsSans", Helvetica, Arial, sans-serif !important;
       background: #ffffff !important;
-      color: #1c1e21 !important;
+      color: #1e293b !important;
       margin: 0 !important;
       padding: 0 !important;
       overflow: visible !important;
       height: auto !important;
+    }
+    body {
+      font-size: 10pt !important;
+      line-height: 1.58 !important;
     }
     /* Ensure outer page wrappers & doc columns paginate cleanly at full width in bloodpdf */
     .dtp-doc-page main,
@@ -250,6 +279,7 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     /* Ensure opened <details> & JS-collapsible bodies remain fully expanded in static PDF */
     details > summary {
       display: block !important;
+      list-style: none !important;
     }
     details > summary::before,
     details > summary::after {
@@ -262,24 +292,142 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       height: auto !important;
       overflow: visible !important;
     }
+    details[open] [class*="collapsibleContent"] {
+      margin-top: 6pt !important;
+      padding-top: 6pt !important;
+    }
     h1, h2, h3, h4, h5, h6 {
+      color: #0f172a !important;
       page-break-after: avoid;
       break-after: avoid;
+    }
+    h2 {
+      border-bottom: 0.6pt solid #e2e8f0;
+      padding-bottom: 4pt;
+    }
+    .card h2,
+    [class*="cardContainer"] h2,
+    [class*="cardTitle"] {
+      border-bottom: none !important;
+      padding-bottom: 0 !important;
+    }
+    /* Compact, crisp inline <code> across frameworks (prevents bloated rem pills in MkDocs/Infima) */
+    :not(pre) > code {
+      font-family: "DocsMono", Courier, monospace !important;
+      font-size: 0.85em !important;
+      padding: 0.8pt 3.5pt !important;
+      border-radius: 3pt !important;
+      background-color: #f1f5f9 !important;
+      border: 0.4pt solid #e2e8f0 !important;
+      color: #0f172a !important;
+    }
+    /* MkDocs Material print polish: remove phantom icon gap, refine links & callout/details cards */
+    .md-typeset {
+      font-size: 10pt !important;
+      line-height: 1.58 !important;
+      color: #1e293b !important;
+    }
+    .md-typeset h1 {
+      font-size: 24pt !important;
+      margin: 4pt 0 14pt 0 !important;
+      line-height: 1.25 !important;
+    }
+    .md-typeset h2 {
+      font-size: 16.5pt !important;
+      margin: 18pt 0 9pt 0 !important;
+      line-height: 1.3 !important;
+    }
+    .md-typeset h3 {
+      font-size: 13pt !important;
+      margin: 14pt 0 7pt 0 !important;
+    }
+    .md-typeset a {
+      color: var(--md-primary-fg-color, $accent) !important;
+      text-decoration: none !important;
+    }
+    .md-typeset .admonition,
+    .md-typeset details {
+      display: block !important;
+      margin: 11pt 0 !important;
+      padding: 9pt 12pt !important;
+      font-size: 9.5pt !important;
+      line-height: 1.52 !important;
+      background-color: #f0f7ff !important;
+      border: 0.6pt solid #bfdbfe !important;
+      border-left: 3.2pt solid #2563eb !important;
+      border-radius: 5pt !important;
+      box-shadow: none !important;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .md-typeset .admonition.tip,
+    .md-typeset details.tip,
+    .md-typeset .admonition.hint,
+    .md-typeset .admonition.success {
+      background-color: #ecfdf5 !important;
+      border-color: #a7f3d0 !important;
+      border-left-color: #059669 !important;
+    }
+    .md-typeset .admonition.warning,
+    .md-typeset details.warning,
+    .md-typeset .admonition.caution {
+      background-color: #fffbeb !important;
+      border-color: #fde68a !important;
+      border-left-color: #d97706 !important;
+    }
+    .md-typeset .admonition.danger,
+    .md-typeset details.danger,
+    .md-typeset .admonition.failure {
+      background-color: #fef2f2 !important;
+      border-color: #fecaca !important;
+      border-left-color: #dc2626 !important;
+    }
+    .md-typeset .admonition.note,
+    .md-typeset details.note {
+      background-color: #f8fafc !important;
+      border-color: #cbd5e1 !important;
+      border-left-color: #475569 !important;
+    }
+    .md-typeset .admonition-title,
+    .md-typeset details > summary {
+      padding: 0 !important;
+      margin: 0 0 6pt 0 !important;
+      background-color: transparent !important;
+      border: none !important;
+      font-size: 9.2pt !important;
+      font-weight: 700 !important;
+      color: #0f172a !important;
+      list-style: none !important;
+    }
+    .md-typeset .admonition > :last-child,
+    .md-typeset details > :last-child {
+      margin-bottom: 0 !important;
     }
     /* Generic print hardening for code blocks, line numbers & syntax highlighters */
     [class*="codeBlockTitle"],
     [class*="code-title"] {
+      border: 0.6pt solid #e2e8f0 !important;
+      border-bottom: none !important;
+      border-top-left-radius: 5pt !important;
+      border-top-right-radius: 5pt !important;
       page-break-after: avoid;
       break-after: avoid;
     }
     [class*="codeBlockContainer"],
     .theme-code-block,
     figure {
+      box-shadow: none !important;
       page-break-inside: avoid;
       break-inside: avoid;
     }
     pre {
       font-family: "DocsMono", Courier, monospace !important;
+      font-size: 8.5pt !important;
+      line-height: 1.48 !important;
+      background-color: #f8fafc !important;
+      border: 0.6pt solid #e2e8f0 !important;
+      border-radius: 5pt !important;
+      padding: 9pt 12pt !important;
       white-space: pre-wrap !important;
       word-break: break-word !important;
       overflow: visible !important;
@@ -289,8 +437,25 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       page-break-inside: avoid;
       break-inside: avoid;
     }
-    pre code {
+    [class*="codeBlockTitle"] + div pre,
+    [class*="codeBlockTitle"] + pre {
+      border-top-left-radius: 0 !important;
+      border-top-right-radius: 0 !important;
+    }
+    .admonition pre,
+    .theme-admonition pre,
+    [class*="admonition_"] pre,
+    details pre {
+      background-color: #ffffff !important;
+    }
+    pre code,
+    .md-typeset pre > code {
       font-family: "DocsMono", Courier, monospace !important;
+      background-color: transparent !important;
+      border: none !important;
+      padding: 0 !important;
+      margin: 0 !important;
+      border-radius: 0 !important;
       float: none !important;
       display: block !important;
       min-width: 0 !important;
@@ -399,7 +564,8 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
     [role="tablist"] > li,
     [role="tablist"] > [role="tab"] {
       display: inline-block !important;
-      margin: 0 8pt 4pt 0 !important;
+      padding: 4pt 10pt !important;
+      margin: 0 6pt 4pt 0 !important;
     }
     .tabbed-set .tabbed-content {
       display: block !important;
@@ -453,7 +619,7 @@ pub fn default_print_css(accent: str) -> str {
 
     /* Typography */
     h1, h2, h3, h4, h5, h6 {
-      color: #1c1e21;
+      color: #0f172a;
       font-weight: 700;
       line-height: 1.25;
       page-break-after: avoid;
@@ -462,11 +628,15 @@ pub fn default_print_css(accent: str) -> str {
       margin-bottom: 9pt;
     }
     h1 {
-      font-size: 27pt;
+      font-size: 26pt;
       margin-top: 4pt;
       margin-bottom: 14pt;
     }
-    h2 { font-size: 18pt; }
+    h2 {
+      font-size: 17.5pt;
+      padding-bottom: 4pt;
+      border-bottom: 0.6pt solid #e2e8f0;
+    }
     h3 { font-size: 13.5pt; }
     h4 { font-size: 11pt; }
     p {
@@ -520,11 +690,11 @@ pub fn default_print_css(accent: str) -> str {
     code {
       font-family: "DocsMono", Courier, monospace;
       font-size: 0.85em;
-      background-color: #f3f4f6;
-      color: #1c1e21;
-      padding: 1pt 3.5pt;
+      background-color: #f1f5f9;
+      color: #0f172a;
+      padding: 0.8pt 3.5pt;
       border-radius: 3pt;
-      border: 0.4pt solid #e5e7eb;
+      border: 0.4pt solid #e2e8f0;
     }
     [class*="codeBlockContainer"],
     .theme-code-block {
@@ -536,12 +706,13 @@ pub fn default_print_css(accent: str) -> str {
       font-family: "DocsMono", Courier, monospace;
       font-size: 8.2pt;
       font-weight: 600;
-      color: #374151;
-      background-color: #ebedf0;
+      color: #334155;
+      background-color: #f1f5f9;
       padding: 5pt 11pt;
+      border: 0.6pt solid #e2e8f0;
+      border-bottom: none;
       border-top-left-radius: 5pt;
       border-top-right-radius: 5pt;
-      border-bottom: 0.6pt solid #dadde1;
       margin-top: 10pt;
       margin-bottom: 0;
       page-break-after: avoid;
@@ -550,16 +721,23 @@ pub fn default_print_css(accent: str) -> str {
     pre {
       font-family: "DocsMono", Courier, monospace;
       font-size: 8.5pt;
-      line-height: 1.5;
-      background-color: #f6f7f8;
-      color: #1c1e21;
+      line-height: 1.48;
+      background-color: #f8fafc;
+      color: #1e293b;
+      border: 0.6pt solid #e2e8f0;
       border-radius: 5pt;
-      padding: 10pt 12pt;
+      padding: 9pt 12pt;
       margin: 10pt 0;
       white-space: pre-wrap;
       word-break: break-word;
       page-break-inside: avoid;
       break-inside: avoid;
+    }
+    .admonition pre,
+    .theme-admonition pre,
+    [class*="admonition_"] pre,
+    details pre {
+      background-color: #ffffff;
     }
     [class*="codeBlockTitle"] + div pre,
     [class*="codeBlockTitle"] + pre {
@@ -811,6 +989,40 @@ pub fn default_print_css(accent: str) -> str {
       padding: 2pt 7pt;
       margin-bottom: 8pt;
     }
+    .breadcrumbs,
+    nav.theme-doc-breadcrumbs ul {
+      display: flex;
+      align-items: center;
+      list-style: none;
+      padding: 0;
+      margin: 0 0 8pt 0;
+      gap: 6pt;
+      font-size: 8.5pt;
+      color: #64748b;
+    }
+    .breadcrumbs__item {
+      display: inline-flex;
+      align-items: center;
+      margin-bottom: 0;
+    }
+    .breadcrumbs__link {
+      color: #475569;
+      text-decoration: none;
+    }
+    .breadcrumbs__item--active .breadcrumbs__link {
+      background-color: #f1f5f9;
+      color: #0f172a;
+      font-weight: 600;
+      padding: 1.5pt 7pt;
+      border-radius: 99pt;
+    }
+    .breadcrumbs svg,
+    [class*="breadcrumbHomeIcon"] {
+      width: 10pt;
+      height: 10pt;
+      display: inline-block;
+      vertical-align: -1.5pt;
+    }
     ul.tabs,
     .tablist-wrapper,
     [role="tablist"] {
@@ -837,8 +1049,12 @@ pub fn default_print_css(accent: str) -> str {
       page-break-inside: avoid;
       break-inside: avoid;
     }
+    .card h2,
+    [class*="cardContainer"] h2,
     [class*="cardTitle"] {
       margin: 0 0 4pt 0;
+      padding-bottom: 0;
+      border-bottom: none;
       font-size: 13pt;
     }
     [class*="cardDescription"] {
@@ -930,10 +1146,14 @@ pub fn default_print_css(accent: str) -> str {
     }
     details {
       margin: 10pt 0;
-      padding: 8pt 12pt;
-      border: 0.75pt solid #dadde1;
+      padding: 9pt 12pt;
+      border: 0.6pt solid #e2e8f0;
+      border-left: 3pt solid $accent;
       border-radius: 5pt;
-      background-color: #f6f7f8;
+      background-color: #f8fafc;
+    }
+    details > summary {
+      list-style: none;
     }
     summary {
       font-weight: 700;

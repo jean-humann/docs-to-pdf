@@ -512,6 +512,9 @@ priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> 
             if matches_ascii_at(hay, p, "[data-theme='dark']")
                 || matches_ascii_at(hay, p, "[data-theme=\"dark\"]")
                 || matches_ascii_at(hay, p, "[data-theme=dark]")
+                || matches_ascii_at(hay, p, "[data-md-color-scheme='slate']")
+                || matches_ascii_at(hay, p, "[data-md-color-scheme=\"slate\"]")
+                || matches_ascii_at(hay, p, "[data-md-color-scheme=slate]")
             {
                 return true
             }
@@ -884,6 +887,8 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
                         if decl_has_custom_prop
                             && dark_depth == 0
                             && !selector_contains_ascii_ci(css, seg_start, i, "dark")
+                            && !selector_contains_ascii_ci(css, seg_start, i, "data-md-color-primary")
+                            && !selector_contains_ascii_ci(css, seg_start, i, "data-md-color-accent")
                         {
                             scan_decl_block_for_accent(css, i + 1, j, mut accent_found)
                         }

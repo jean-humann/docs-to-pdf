@@ -911,6 +911,7 @@ pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocum
 priv fn build_cover_html(title: str, subtitle: str, cover_image_html: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("<div class=\"pdf-cover dtp-cover\">\n")
+    out.push_str("  <div class=\"dtp-cover-rule\"></div>\n")
     out.push_str("  <div class=\"dtp-cover-title\">")
     push_escaped_html_text_rich(mut out, title)
     out.push_str("</div>\n")
