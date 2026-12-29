@@ -239,12 +239,12 @@ test "Inline vector emoji renderer converts common docs emojis to crisp vector S
 test "Site CSS sanitizer strips ::-webkit-scrollbar pseudo rules inside @media while keeping braces balanced" {
     let raw = "@layer x{@media (pointer:fine){.scrollable{scrollbar-width:thin}.scrollable::-webkit-scrollbar{height:7px;width:7px}.scrollable::-webkit-scrollbar-thumb{background:silver}}:root{--vp-c-brand-1:#646cff}[data-theme='dark']{--vp-c-brand-1:#000000}}"
     let clean_buf = std.bytes.Bytes.new()
-    push_sanitized_site_css(mut clean_buf, raw)
+    let accent = push_sanitized_site_css(mut clean_buf, raw)
     let clean = std.text.from_utf8_lossy(clean_buf.view_of())
     assert clean.contains(".scrollable{scrollbar-width:thin}")
     assert !clean.contains("-webkit-scrollbar")
     assert !clean.contains("width:7px")
-    assert detect_accent_color(clean) == "#646cff"
+    assert accent == "#646cff"
 }
 
 test "Local --docsDir crawl works directly from MemFs with zero HTTP server" {
@@ -452,11 +452,13 @@ test "Parity & safety: same-page #fragment rewrite, UTF-8 CSS/SVG/templates, boo
     assert !c.open_detail
     assert parse_cli_args(["--initialDocURLs=https://docs.example.com", "--pdfMargin=-10mm"]).is_err()
 
-    // UTF-8 safe accent color + CSS injection rejection
+    // UTF-8 safe single-pass accent color + CSS injection rejection
     let utf8_css = "/* ————— © café résumé ————— */ :root { --ifm-color-primary: #2e8555; } :root { --color-primary: #ff0; </style><script>alert(1)</script>; }"
-    assert detect_accent_color(utf8_css) == "#2e8555"
+    let utf8_buf = std.bytes.Bytes.new()
+    assert push_sanitized_site_css(mut utf8_buf, utf8_css) == "#2e8555"
     let bad_css = ":root { --color-primary: #112233</style><script>; }"
-    assert detect_accent_color(bad_css) == "#2563eb"
+    let bad_buf = std.bytes.Bytes.new()
+    assert push_sanitized_site_css(mut bad_buf, bad_css) == "#2563eb"
 
     // UTF-8 safe SVG preprocessing & comment skipping
     let utf8_svg = "<svg width=\"40\" height=\"20\"><!-- café résumé €€€ --><g>é</g><rect width=\"10\" height=\"10\"/></svg>"
@@ -570,11 +572,12 @@ test "Security: CSS/template breakout escaping, metadata host blocking, URL reda
     // Brace-aware dark-mode skipping even past 200 bytes inside dark block
     let pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     let long_dark = ":root { --ifm-color-primary: #2e8555; } [data-theme='dark'] { /* $pad */ --ifm-color-primary: #000000; }"
-    assert detect_accent_color(long_dark) == "#2e8555"
+    let dark_buf = std.bytes.Bytes.new()
+    assert push_sanitized_site_css(mut dark_buf, long_dark) == "#2e8555"
 
     // @import stripping in site CSS
     let import_buf = std.bytes.Bytes.new()
-    push_sanitized_site_css(mut import_buf, "@import url(\"https://fonts.example/a.css\"); body { color: #111; }")
+    let _ = push_sanitized_site_css(mut import_buf, "@import url(\"https://fonts.example/a.css\"); body { color: #111; }")
     let import_clean = std.text.from_utf8_lossy(import_buf.view_of())
     assert !import_clean.contains("@import")
     assert import_clean.contains("body { color: #111; }")
@@ -1250,5 +1253,215 @@ test "bloodpdf v1.2.3 streaming render_pdf_to_file matches render_pdf byte-for-b
             std.sys.IoError { .. } => false
         }
         assert removed
+    }
+}
+
+test "Native WebP, GIF, and BMP images transcode to PNG data URIs via pkg/image" {
+    // 1x1 red GIF89a
+    let gif_b64 = "R0lGODlhAQABAPAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw=="
+    let gif_bytes = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(gif_b64).view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => []
+    }
+    assert !gif_bytes.is_empty()
+    let gif_enc = encode_image_payload(gif_bytes.view_of(), "image/gif", "https://docs.example.com/pixel.gif")
+    assert gif_enc is .Some(uri) && uri.starts_with("data:image/png;base64,")
+
+    // 1x1 lossless WebP (VP8L)
+    let webp_b64 = "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA="
+    let webp_bytes = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(webp_b64).view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => []
+    }
+    assert !webp_bytes.is_empty()
+    let webp_enc = encode_image_payload(webp_bytes.view_of(), "image/webp", "https://docs.example.com/hero.webp")
+    assert webp_enc is .Some(uri) && uri.starts_with("data:image/png;base64,")
+
+    // Decode GIF -> BMP -> re-encode via encode_image_payload
+    let bmp_bytes: Vec<u8> = try {
+        let img = image.decode(gif_bytes.view_of(), image.Caps {})?
+        image.bmp_encode(img)?
+    } catch {
+        image.Error.Malformed => []
+        image.Error.Unsupported => []
+        image.Error.PixelLimit { .. } => []
+    }
+    assert !bmp_bytes.is_empty()
+    let bmp_enc = encode_image_payload(bmp_bytes.view_of(), "image/bmp", "https://docs.example.com/pic.bmp")
+    assert bmp_enc is .Some(uri) && uri.starts_with("data:image/png;base64,")
+
+    // Inline data:image/webp;base64,... inside HTML gets transcoded to data:image/png;base64,...
+    let html = "<article><img src=\"data:image/webp;base64,$webp_b64\" alt=\"WebP\"></article>"
+    let tree = bloodpdf.parse_html(html)
+    let art = query_first(tree, tree.root, "article") ?? tree.root
+    let serialized = serialize_subtree_compiled(
+        tree,
+        art,
+        compile_selectors([]),
+        SerializeOptions {
+            open_details: false
+            extract_iframes: false
+            unwrap_unstyled_tokens: true
+            page_url: "https://docs.example.com/img"
+            link_base_url: ""
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    assert serialized.contains("src=\"data:image/png;base64,")
+    assert !serialized.contains("data:image/webp")
+}
+
+test "Native Mermaid blocks render to vector SVG 1.1 with safe fallbacks" {
+    let html = """
+    <article>
+      <pre><code class="language-mermaid">flowchart LR
+        A[Crawl] --> B[Assemble]
+        B --> C[PDF]
+      </code></pre>
+      <div class="mermaid">sequenceDiagram
+        Client->>Server: GET /docs
+        Server-->>Client: 200 OK
+      </div>
+      <div class="mermaid"><svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg></div>
+      <pre><code class="language-mermaid">not_a_valid_mermaid_diagram_type xyz</code></pre>
+    </article>
+    """
+    let tree = bloodpdf.parse_html(html)
+    let art = query_first(tree, tree.root, "article") ?? tree.root
+    let serialized = serialize_subtree_compiled(
+        tree,
+        art,
+        compile_selectors([]),
+        SerializeOptions {
+            open_details: false
+            extract_iframes: false
+            unwrap_unstyled_tokens: true
+            page_url: "https://docs.example.com/diagrams"
+            link_base_url: ""
+        },
+        Map.new<str, str>(),
+        Map.new<str, str>(),
+    )
+    // Both unrendered Mermaid blocks converted to native vector <div class="dtp-mermaid"><svg...
+    assert serialized.contains("<div class=\"dtp-mermaid\"><svg")
+    assert serialized.contains("Crawl")
+    assert serialized.contains("Client")
+    // Pre-rendered SVG preserved without double-wrapping as dtp-mermaid
+    assert serialized.contains("<rect width=\"10\" height=\"10\"")
+    // Invalid diagram syntax falls back safely to <pre><code ...>
+    assert serialized.contains("not_a_valid_mermaid_diagram_type xyz")
+}
+
+test "Sidebar URL extractor collects same-origin nav links in forward pagination order" {
+    let html = """
+    <html><body>
+      <header><nav class="navbar"><a href="/blog">Blog</a></nav></header>
+      <aside class="theme-doc-sidebar-container">
+        <nav class="menu">
+          <a href="/docs/intro">Intro</a>
+          <a href="/docs/install">Install</a>
+          <a href="/docs/config#top">Config</a>
+          <a href="/docs/deploy/">Deploy</a>
+          <a href="https://external.example.com/other">External</a>
+          <a href="#local-only">Anchor</a>
+        </nav>
+      </aside>
+      <nav aria-label="Breadcrumbs" class="breadcrumbs"><a href="/home">Home</a></nav>
+      <aside class="md-sidebar--secondary"><a href="/docs/toc-ignored">TOC</a></aside>
+      <footer><a href="/privacy">Privacy</a></footer>
+    </body></html>
+    """
+    let tree = bloodpdf.parse_html(html)
+    let urls = extract_sidebar_urls(tree, "https://docs.example.com/docs/install", "https://docs.example.com/docs/install", 10)
+    // Forward-rotated after /docs/install: config, deploy, then intro
+    assert urls.len() == 3
+    assert urls[0] == "https://docs.example.com/docs/config"
+    assert urls[1] == "https://docs.example.com/docs/deploy/"
+    assert urls[2] == "https://docs.example.com/docs/intro"
+}
+
+test "End-to-end streaming render_prepared_to_file matches assemble_document + render_pdf byte-for-byte" {
+    let p1 = std.bytes.Bytes.with_capacity(40_000)
+    p1.push_str("<h1 id=\"intro\">Introduction</h1><p>Jump to <a href=\"/docs/p2#details\">Details</a>.</p>")
+    for i in 0u64..220u64 {
+        p1.push_str("<p>Page one streaming paragraph number ")
+        p1.push_u64(i)
+        p1.push_str(" with <code>inline_code()</code> and <em>emphasis</em> to exceed chunk thresholds cleanly.</p>")
+    }
+    let p2 = std.bytes.Bytes.with_capacity(40_000)
+    p2.push_str("<h1 id=\"details\">Details</h1><p>Back to <a href=\"/docs/p1#intro\">Intro</a>.</p>")
+    for i in 0u64..220u64 {
+        p2.push_str("<p>Page two streaming paragraph number ")
+        p2.push_u64(i)
+        p2.push_str(" verifying zero-monolithic-HTML streaming parity.</p>")
+    }
+    let p1_html = std.bytes.Bytes.into_str_lossy(move p1)
+    let p2_html = std.bytes.Bytes.into_str_lossy(move p2)
+    let site_css = ":root { --ifm-color-primary: #2e8555; } body { color: #222; } [data-theme='dark'] { --ifm-color-primary: #000000; }"
+
+    let cfg = Config.default()
+    cfg.cover_title = "Streaming Parity Guide"
+
+    let c1 = CrawlResult {
+        pages: [
+            CrawledPage { url: "https://docs.example.com/docs/p1", title: "Page 1", content_html: p1_html.clone() },
+            CrawledPage { url: "https://docs.example.com/docs/p2", title: "Page 2", content_html: p2_html.clone() },
+        ]
+        site_css: site_css.clone()
+        html_attrs: " lang=\"en\" data-theme=\"light\""
+        body_attrs: ""
+        cover_image_html: ""
+        pages_visited: 2
+        pages_kept: 2
+        assets_inlined: 0
+        warnings: []
+    }
+    let c2 = CrawlResult {
+        pages: [
+            CrawledPage { url: "https://docs.example.com/docs/p1", title: "Page 1", content_html: move p1_html },
+            CrawledPage { url: "https://docs.example.com/docs/p2", title: "Page 2", content_html: move p2_html },
+        ]
+        site_css: move site_css
+        html_attrs: " lang=\"en\" data-theme=\"light\""
+        body_attrs: ""
+        cover_image_html: ""
+        pages_visited: 2
+        pages_kept: 2
+        assets_inlined: 0
+        warnings: []
+    }
+
+    let doc1 = assemble_document(move c1, cfg)
+    let expected_html = doc1.html.clone()
+    let expected_links = doc1.internal_links_rewritten
+    let mem_res = render_pdf(move doc1, cfg, [])
+
+    let prep = prepare_document(move c2, cfg)
+    assert prep.est_total_bytes > 65536u64
+
+    provide { std.sys.Host } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dtp-e2e-stream")
+        let out_pdf = "/tmp/dtp-e2e-stream-${pid}-${seq}.pdf"
+        let out_html = "/tmp/dtp-e2e-stream-${pid}-${seq}.html"
+        let streamed = try {
+            render_prepared_to_file(move prep, cfg, [], out_pdf, out_html)?
+        } catch {
+            err => {
+                assert DtpError.describe(err).is_empty()
+                PreparedRenderResult { page_count: 0u32, pdf_bytes: 0u64, internal_links_rewritten: 0u64, warnings: [] }
+            }
+        }
+        assert streamed.page_count == mem_res.page_count
+        assert streamed.pdf_bytes == mem_res.pdf_bytes.len()
+        assert streamed.internal_links_rewritten == expected_links
+        let disk_pdf = try { std.sys.Fs.read(out_pdf)? } catch { std.sys.IoError { .. } => [] }
+        assert disk_pdf == mem_res.pdf_bytes
+        let disk_html = try { std.sys.Fs.read(out_html)? } catch { std.sys.IoError { .. } => [] }
+        assert std.text.from_utf8_lossy(disk_html.view_of()) == expected_html
+        let _ = try { std.sys.Fs.remove(out_pdf)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(out_html)?; true } catch { std.sys.IoError { .. } => false }
     }
 }

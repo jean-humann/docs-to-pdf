@@ -15,6 +15,7 @@ priv const MAX_INLINED_IFRAME_BYTES: u64 = 32 * 1024 * 1024
 priv const MAX_INLINE_STYLE_BLOCKS: u64 = 128
 priv const MAX_INLINE_STYLE_BYTES: u64 = 512 * 1024
 priv const HTTP_BATCH_CONCURRENCY: u64 = 16
+priv const MAX_SIDEBAR_PREFETCH_WAVE: u64 = 32
 
 pub struct CrawledPage {
     pub url: str
@@ -72,13 +73,7 @@ pub struct PageScope {
     pub seed_path_prefix: str
 }
 
-/// Checks whether a crawled page should be kept given exclusion & scope filters
-/// (enforcing origin parity on `--restrictPaths` when `seed_url` is provided).
-pub fn is_page_kept_for_seed(
-    scope: PageScope,
-    tree: bloodpdf.DomTree,
-    cfg: Config,
-) -> bool {
+priv fn is_url_allowed_for_seed(scope: PageScope, cfg: Config) -> bool {
     let page_url = scope.page_url
     let raw_url = scope.raw_url
     let seed_url = scope.seed_url
@@ -109,9 +104,6 @@ pub fn is_page_kept_for_seed(
             }
         }
     }
-    if !cfg.filter_keyword.is_empty() && !match_filter_keyword(tree, cfg.filter_keyword) {
-        return false
-    }
     for ex_path in cfg.exclude_paths {
         if !ex_path.is_empty() && (pathname.contains(ex_path) || canon_page.contains(ex_path)) {
             return false
@@ -132,6 +124,22 @@ pub fn is_page_kept_for_seed(
                 return false
             }
         }
+    }
+    true
+}
+
+/// Checks whether a crawled page should be kept given exclusion & scope filters
+/// (enforcing origin parity on `--restrictPaths` when `seed_url` is provided).
+pub fn is_page_kept_for_seed(
+    scope: PageScope,
+    tree: bloodpdf.DomTree,
+    cfg: Config,
+) -> bool {
+    if !is_url_allowed_for_seed(scope, cfg) {
+        return false
+    }
+    if !cfg.filter_keyword.is_empty() && !match_filter_keyword(tree, cfg.filter_keyword) {
+        return false
     }
     true
 }
@@ -224,11 +232,12 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
 
     // Wave 1: Prefetch all unique seed URLs concurrently (up to max_pages), moved via Map.remove
     let unique_seeds: Vec<str> = []
-    let seen_seeds = Set.new<str>()
+    let prefetched_keys = Set.new<str>()
     for seed in cfg.initial_doc_urls {
         let clean = strip_fragment(seed)
         let key = canonical_visit_key(clean)
-        if seen_seeds.insert(key) && unique_seeds.len() < cfg.max_pages {
+        if !prefetched_keys.contains(key) && unique_seeds.len() < cfg.max_pages {
+            prefetched_keys.insert(key)
             unique_seeds.push(clean)
         }
     }
@@ -245,9 +254,12 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
             let r = try { batch_res.pop()? } catch { NotFound => break }
             let seed_idx = batch_res.len()
             if seed_idx < unique_seeds.len() {
-                seed_map.insert(unique_seeds[seed_idx].clone(), move r)
+                seed_map.insert(canonical_visit_key(unique_seeds[seed_idx]), move r)
             }
         }
+    } else {
+        // Single seed was not batch-prefetched yet
+        prefetched_keys.clear()
     }
 
     let hit_max_pages = false
@@ -266,7 +278,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                 break
             }
             let visit_key = canonical_visit_key(url)
-            if !visited.insert(visit_key) {
+            if !visited.insert(visit_key.clone()) {
                 if cfg.debug {
                     std.sys.Stdio.eprintln("  skip visited: ${redact_url(url)}")
                 }
@@ -278,7 +290,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                 std.sys.Stdio.eprintln("  crawl [$pages_visited]: ${redact_url(url)}")
             }
 
-            let fetched_res: Result<FetchedAsset, DtpError> = match seed_map.remove(url) {
+            let fetched_res: Result<FetchedAsset, DtpError> = match seed_map.remove(visit_key) {
                 .Some(prefetched) => prefetched
                 .None => try {
                     .Ok(fetch_http(url, cfg.timeout_ms, auth_header, allowed_auth_origins)?)
@@ -318,6 +330,66 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                     }
                 }
                 .None => .None
+            }
+
+            // Speculative parallel sidebar prefetch: when the next pagination page isn't cached yet,
+            // batch-fetch it alongside upcoming same-origin sidebar links in ONE concurrent wave
+            // while keeping strict pagination traversal order and honoring --maxPages & scope filters.
+            if next_opt is .Some(next_url) && pages_visited < cfg.max_pages {
+                let next_key = canonical_visit_key(next_url)
+                if !visited.contains(next_key) && !prefetched_keys.contains(next_key) {
+                    let remaining = cfg.max_pages - pages_visited
+                    let wave_cap = if remaining < MAX_SIDEBAR_PREFETCH_WAVE { remaining } else { MAX_SIDEBAR_PREFETCH_WAVE }
+                    if wave_cap >= 2 {
+                        let prefetch_urls: Vec<str> = [next_url.clone()]
+                        let wave_seen = Set.new<str>()
+                        wave_seen.insert(next_key.clone())
+                        let sidebar_urls = extract_sidebar_urls(tree, doc_base, effective_url, wave_cap + 8)
+                        for su in sidebar_urls {
+                            if prefetch_urls.len() >= wave_cap {
+                                break
+                            }
+                            let sk = canonical_visit_key(su)
+                            if !visited.contains(sk)
+                                && !prefetched_keys.contains(sk)
+                                && wave_seen.insert(sk)
+                                && is_url_allowed_for_seed(
+                                    PageScope {
+                                        page_url: su.clone()
+                                        raw_url: su.clone()
+                                        seed_url: seed.clone()
+                                        seed_path_prefix: seed_path.clone()
+                                    },
+                                    cfg,
+                                )
+                            {
+                                prefetch_urls.push(su.clone())
+                            }
+                        }
+                        if prefetch_urls.len() >= 2 {
+                            for pu in prefetch_urls {
+                                prefetched_keys.insert(canonical_visit_key(pu))
+                            }
+                            if cfg.debug {
+                                std.sys.Stdio.eprintln("  sidebar prefetch wave: ${prefetch_urls.len()} pages")
+                            }
+                            let pf_res = fetch_http_batch_results(
+                                prefetch_urls.view_of(),
+                                cfg.timeout_ms,
+                                auth_header,
+                                allowed_auth_origins,
+                                HTTP_BATCH_CONCURRENCY,
+                            )
+                            while !pf_res.is_empty() {
+                                let r = try { pf_res.pop()? } catch { NotFound => break }
+                                let pf_idx = pf_res.len()
+                                if pf_idx < prefetch_urls.len() {
+                                    seed_map.insert(canonical_visit_key(prefetch_urls[pf_idx]), move r)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if is_page_kept_for_seed(
@@ -443,7 +515,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                 inlined_assets.insert(batch_urls[i].clone(), payload)
                 assets_inlined += 1
             } else {
-                warnings.push("image format unsupported (expected PNG/JPEG/SVG): ${redact_url(batch_urls[i])}")
+                warnings.push("image format unsupported (expected PNG/JPEG/WebP/GIF/BMP/QOI/SVG): ${redact_url(batch_urls[i])}")
             }
         }
         // Release raw image bytes incrementally as each slot is encoded
@@ -716,7 +788,7 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
                                 inlined_assets.insert(img_u.clone(), payload)
                                 assets_inlined += 1
                             } else {
-                                warnings.push("local image format unsupported (expected PNG/JPEG/SVG): $img_u")
+                                warnings.push("local image format unsupported (expected PNG/JPEG/WebP/GIF/BMP/QOI/SVG): $img_u")
                             }
                         }
                     }

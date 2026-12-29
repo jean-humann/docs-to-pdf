@@ -141,9 +141,20 @@ priv fn shared_dtp_print_css(accent: str) -> str {
       display: none !important;
     }
 
-    /* Inline SVG, Icons, Vector Emojis & Table Pagination */
+    /* Inline SVG, Mermaid Diagrams, Icons, Vector Emojis & Table Pagination */
     .dtp-iframe-content {
       margin: 10pt 0;
+    }
+    .dtp-mermaid {
+      margin: 12pt 0;
+      text-align: center;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .dtp-mermaid svg {
+      max-width: 100%;
+      height: auto;
+      display: inline-block;
     }
     .dtp-inline-svg {
       display: inline-block;

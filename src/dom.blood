@@ -199,6 +199,181 @@ pub fn find_next_url_compiled(tree: bloodpdf.DomTree, compiled_pag: CompiledSele
     .None
 }
 
+priv fn is_excluded_nav_container(cls: str, aria: str, id_attr: str) -> bool {
+    contains_ascii_ci(cls, "breadcrumb")
+        || contains_ascii_ci(cls, "pagination")
+        || contains_ascii_ci(cls, "navbar")
+        || contains_ascii_ci(cls, "tableofcontents")
+        || contains_ascii_ci(cls, "table-of-contents")
+        || contains_ascii_ci(cls, "md-sidebar--secondary")
+        || contains_ascii_ci(cls, "md-nav--secondary")
+        || contains_ascii_ci(cls, "right-sidebar")
+        || contains_ascii_ci(cls, "on-this-page")
+        || contains_ascii_ci(aria, "breadcrumb")
+        || contains_ascii_ci(aria, "pagination")
+        || contains_ascii_ci(aria, "table of contents")
+        || contains_ascii_ci(aria, "on this page")
+        || contains_ascii_ci(id_attr, "toc")
+}
+
+priv fn is_sidebar_container(tree: bloodpdf.DomTree, node_id: u32, tag: str) -> bool {
+    let cls = bloodpdf.DomTree.node_get_attr(tree, node_id, "class") ?? ""
+    let aria = bloodpdf.DomTree.node_get_attr(tree, node_id, "aria-label") ?? ""
+    let id_attr = bloodpdf.DomTree.node_get_attr(tree, node_id, "id") ?? ""
+    if is_excluded_nav_container(cls, aria, id_attr) {
+        return false
+    }
+    if eq_ascii_ci(tag, "aside") {
+        return true
+    }
+    if eq_ascii_ci(tag, "nav") {
+        return contains_ascii_ci(cls, "menu")
+            || contains_ascii_ci(cls, "sidebar")
+            || contains_ascii_ci(cls, "md-nav")
+            || contains_ascii_ci(cls, "toctree")
+            || contains_ascii_ci(cls, "docs")
+            || contains_ascii_ci(cls, "nav")
+            || contains_ascii_ci(aria, "docs")
+            || contains_ascii_ci(aria, "sidebar")
+            || contains_ascii_ci(aria, "navigation")
+    }
+    if eq_ascii_ci(tag, "div") {
+        return contains_ascii_ci(cls, "sidebar")
+            || contains_ascii_ci(cls, "sphinxsidebar")
+            || contains_ascii_ci(cls, "wy-menu")
+            || contains_ascii_ci(cls, "md-sidebar--primary")
+            || contains_ascii_ci(cls, "vpsidebar")
+            || contains_ascii_ci(cls, "sl-sidebar")
+    }
+    false
+}
+
+/// Extracts same-origin documentation links from sidebar/navigation containers in document order,
+/// prioritizing URLs appearing after `page_url` so pagination lookahead prefetches upcoming pages first.
+pub fn extract_sidebar_urls(
+    tree: bloodpdf.DomTree,
+    doc_base: str,
+    page_url: str,
+    max_urls: u64,
+) -> Vec<str> {
+    let raw_urls: Vec<str> = []
+    if max_urls == 0 {
+        return raw_urls
+    }
+    let seen_paths = Set.new<str>()
+    let page_origin = url_origin(page_url)
+    let current_path = canonicalize_path(url_pathname(page_url))
+    let current_idx: Option<u64> = .None
+    let base_parsed: Option<std.url.Url> = try {
+        .Some(std.url.parse(doc_base)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+
+    let body_id = bloodpdf.dom_find_body(tree)
+    let stack: Vec<(u32, bool)> = [(body_id, false)]
+    let collect_cap = if max_urls < 512 { max_urls * 4 + 32 } else { 2048 }
+
+    while !stack.is_empty() && raw_urls.len() < collect_cap {
+        let (id, in_sidebar) = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        let n = tree.nodes[idx]
+        let next_in_sidebar = in_sidebar
+        if n.kind == bloodpdf.NodeKind.Element {
+            let tid = n.tag_id.to_u64()
+            let tag: view str = if tid < tree.tag_pool.len() { tree.tag_pool[tid] } else { "" }
+            if eq_ascii_ci(tag, "head")
+                || eq_ascii_ci(tag, "header")
+                || eq_ascii_ci(tag, "footer")
+                || eq_ascii_ci(tag, "svg")
+                || is_dropped_tag(tag)
+            {
+                continue
+            }
+            if !next_in_sidebar && is_sidebar_container(tree, id, tag) {
+                next_in_sidebar = true
+            }
+            if next_in_sidebar && eq_ascii_ci(tag, "a") {
+                if bloodpdf.DomTree.node_get_attr(tree, id, "href") is .Some(href) {
+                    let trimmed = href.trim()
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with("#")
+                        && !matches_ascii_at(trimmed, 0, "mailto:")
+                        && !matches_ascii_at(trimmed, 0, "tel:")
+                        && !matches_ascii_at(trimmed, 0, "javascript:")
+                    {
+                        if resolve_url_fast(base_parsed, doc_base, trimmed) is .Some(resolved) {
+                            let clean = strip_fragment(resolved)
+                            if is_fetchable_url(clean) && url_origin(clean) == page_origin {
+                                let canon_p = canonicalize_path(url_pathname(clean))
+                                if seen_paths.insert(canon_p.clone()) {
+                                    if current_idx.is_none() && canon_p == current_path {
+                                        current_idx = .Some(raw_urls.len())
+                                    }
+                                    raw_urls.push(clean)
+                                }
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        let start_len = stack.len()
+        let cid = n.first_child
+        while cid != bloodpdf.DOM_NONE {
+            stack.push((cid, next_in_sidebar))
+            let cidx = cid.to_u64()
+            if cidx >= tree.nodes.len() {
+                break
+            }
+            cid = tree.nodes[cidx].next_sibling
+        }
+        let end_len = stack.len()
+        if end_len > start_len + 1 {
+            let lo = start_len
+            let hi = end_len - 1
+            while lo < hi {
+                let tmp = stack[lo]
+                stack[lo] = stack[hi]
+                stack[hi] = tmp
+                lo += 1
+                hi -= 1
+            }
+        }
+    }
+
+    let ordered: Vec<str> = []
+    match current_idx {
+        .Some(ci) => {
+            let i = ci + 1
+            while i < raw_urls.len() && ordered.len() < max_urls {
+                ordered.push(raw_urls[i].clone())
+                i += 1
+            }
+            let j = 0u64
+            while j < ci && ordered.len() < max_urls {
+                ordered.push(raw_urls[j].clone())
+                j += 1
+            }
+        }
+        .None => {
+            for u in raw_urls {
+                if ordered.len() >= max_urls {
+                    break
+                }
+                if canonicalize_path(url_pathname(u)) != current_path {
+                    ordered.push(u.clone())
+                }
+            }
+        }
+    }
+    ordered
+}
+
 /// Returns true if the page's `<meta name="keywords" content="...">` contains `keyword`.
 /// Scans `<head>` only when present.
 pub fn match_filter_keyword(tree: bloodpdf.DomTree, keyword: str) -> bool {
@@ -852,6 +1027,28 @@ priv fn emit_inlined_svg_span(tree: bloodpdf.DomTree, node_id: u32, svg_markup: 
     out.push_str("</span>")
 }
 
+priv fn transcode_data_uri_to_png(data_uri: str) -> Option<str> {
+    let comma_idx = try { data_uri.find(",")? } catch { NotFound => return .None }
+    let header = data_uri[0..comma_idx]
+    if !contains_ascii_ci(header, ";base64") {
+        return .None
+    }
+    let b64_part = data_uri[(comma_idx + 1)..data_uri.len()].trim()
+    if b64_part.is_empty() {
+        return .None
+    }
+    let b64_bytes = std.bytes.of_str(b64_part)
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if raw_opt is .Some(raw) {
+        return transcode_raster_to_png_data_uri(raw.view_of())
+    }
+    .None
+}
+
 priv fn handle_data_uri_img(tree: bloodpdf.DomTree, node_id: u32, raw_src: str, mut out: std.bytes.Bytes) -> bool {
     if is_dark_only_img_src(raw_src) {
         return true
@@ -861,14 +1058,21 @@ priv fn handle_data_uri_img(tree: bloodpdf.DomTree, node_id: u32, raw_src: str, 
         emit_inlined_svg_span(tree, node_id, svg_markup, mut out)
         return true
     }
-    if !(matches_ascii_at(clean_src, 0, "data:image/png;")
+    if matches_ascii_at(clean_src, 0, "data:image/png;")
         || matches_ascii_at(clean_src, 0, "data:image/jpeg;")
-        || matches_ascii_at(clean_src, 0, "data:image/gif;")
-        || matches_ascii_at(clean_src, 0, "data:image/webp;"))
     {
+        emit_rewritten_img_tag(tree, node_id, clean_src, mut out)
         return true
     }
-    emit_rewritten_img_tag(tree, node_id, clean_src, mut out)
+    if matches_ascii_at(clean_src, 0, "data:image/webp;")
+        || matches_ascii_at(clean_src, 0, "data:image/gif;")
+        || matches_ascii_at(clean_src, 0, "data:image/bmp;")
+    {
+        if transcode_data_uri_to_png(clean_src) is .Some(png_uri) {
+            emit_rewritten_img_tag(tree, node_id, png_uri, mut out)
+        }
+        return true
+    }
     true
 }
 
@@ -1010,6 +1214,123 @@ priv fn serialize_raw_svg_subtree(tree: bloodpdf.DomTree, node_id: u32, mut out:
     out.push_byte('>')
 }
 
+priv const MAX_MERMAID_SOURCE_BYTES: u64 = 65_536u64
+
+priv fn subtree_contains_svg(tree: bloodpdf.DomTree, root_id: u32) -> bool {
+    let stack: Vec<u32> = [root_id]
+    while !stack.is_empty() {
+        let id = try { stack.pop()? } catch { NotFound => break }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            continue
+        }
+        let n = tree.nodes[idx]
+        if n.kind == bloodpdf.NodeKind.Element && dom_tag_eq(tree, idx, "svg") {
+            return true
+        }
+        let cid = n.first_child
+        while cid != bloodpdf.DOM_NONE {
+            stack.push(cid)
+            let cidx = cid.to_u64()
+            if cidx >= tree.nodes.len() {
+                break
+            }
+            cid = tree.nodes[cidx].next_sibling
+        }
+    }
+    false
+}
+
+priv fn pre_sole_mermaid_code_child(tree: bloodpdf.DomTree, pre_id: u32) -> Option<u32> {
+    let idx = pre_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return .None
+    }
+    let found_code: Option<u32> = .None
+    let cid = tree.nodes[idx].first_child
+    while cid != bloodpdf.DOM_NONE {
+        let cidx = cid.to_u64()
+        if cidx >= tree.nodes.len() {
+            break
+        }
+        let cn = tree.nodes[cidx]
+        if cn.kind == bloodpdf.NodeKind.Element {
+            if found_code.is_some() || !dom_tag_eq(tree, cidx, "code") {
+                return .None
+            }
+            if bloodpdf.DomTree.node_get_attr(tree, cid, "class") is .Some(ccls) {
+                if has_class_token(ccls, "language-mermaid")
+                    || has_class_token(ccls, "lang-mermaid")
+                    || has_class_token(ccls, "mermaid")
+                {
+                    found_code = .Some(cid)
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else if cn.kind == bloodpdf.NodeKind.Text && cn.data_len > 0u32 {
+            let s = cn.data_start.to_u64()
+            let e = s + cn.data_len.to_u64()
+            if e <= tree.text_buf.len() && !tree.text_buf[s..e].trim().is_empty() {
+                return .None
+            }
+        }
+        cid = cn.next_sibling
+    }
+    found_code
+}
+
+/// Detects unrendered Mermaid diagram blocks (`<pre class="mermaid">`, `<div class="mermaid">`,
+/// or `<pre><code class="language-mermaid">`) and renders them natively into crisp vector SVG 1.1
+/// via pure-Blood `pkg/mermaid` (`caps: []`). Falls back cleanly (`false`) on unsupported syntax.
+priv fn try_emit_mermaid_block(
+    tree: bloodpdf.DomTree,
+    node_id: u32,
+    tag: str,
+    cls_opt: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let source_node_opt: Option<u32> = if eq_ascii_ci(tag, "pre") {
+        if cls_opt is .Some(c) && has_class_token(c, "mermaid") {
+            .Some(node_id)
+        } else {
+            pre_sole_mermaid_code_child(tree, node_id)
+        }
+    } else if eq_ascii_ci(tag, "div") {
+        if cls_opt is .Some(c) && has_class_token(c, "mermaid") && !subtree_contains_svg(tree, node_id) {
+            .Some(node_id)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(src_node) = source_node_opt else {
+        return false
+    }
+    let src = bloodpdf.dom_text_content(tree, src_node).trim()
+    if src.is_empty() || src.len() > MAX_MERMAID_SOURCE_BYTES || !mermaid.may_draw(src) {
+        return false
+    }
+    let svg_opt: Option<str> = try {
+        .Some(mermaid.render_svg_bare(src, mermaid.Style.light())?)
+    } catch {
+        mermaid.Error.Empty => .None
+        mermaid.Error.UnsupportedDiagram { .. } => .None
+        mermaid.Error.Syntax { .. } => .None
+        mermaid.Error.LimitExceeded { .. } => .None
+    }
+    if svg_opt is .Some(svg_markup) && !svg_markup.is_empty() {
+        out.push_str("<div class=\"dtp-mermaid\">")
+        preprocess_svg_markup_into(svg_markup, mut out)
+        out.push_str("</div>")
+        return true
+    }
+    false
+}
+
 priv fn serialize_node_rec(
     tree: bloodpdf.DomTree,
     node_id: u32,
@@ -1094,6 +1415,9 @@ priv fn serialize_node_rec(
             if emit_termy_block(tree, node_id, mut out) {
                 return
             }
+        }
+        if try_emit_mermaid_block(tree, node_id, tag, cls_opt, mut out) {
+            return
         }
     }
 

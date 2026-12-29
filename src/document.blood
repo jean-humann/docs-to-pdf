@@ -637,8 +637,33 @@ priv struct DocumentHeadArgs {
     user_css_style: str
 }
 
+pub struct PreparedDocument {
+    pub title: str
+    pub site_css: str
+    pub html_attrs: str
+    pub body_attrs: str
+    pub cover_html: str
+    pub toc_html: str
+    pub page_css: str
+    pub toc_entries: Vec<TocEntry>
+    pub font_demand: FontDemand
+    pub est_total_bytes: u64
+    anchor_map: Map<str, PageAnchorEntry>
+    indexed_pages: Vec<IndexedPage>
+}
+
+priv fn empty_indexed_page() -> IndexedPage {
+    IndexedPage {
+        url: ""
+        page_key: ""
+        page_top_id: ""
+        tree: bloodpdf.parse_html("")
+        body_id: 0u32
+        id_overrides: Map.new<u32, str>()
+    }
+}
+
 priv fn write_document_head(mut html_buf: std.bytes.Bytes, args: DocumentHeadArgs) {
-    let accent = if !args.site_css.is_empty() { detect_accent_color(args.site_css) } else { "#2563eb" }
     html_buf.push_str("<!DOCTYPE html>\n<html")
     if !args.site_css.is_empty() && !args.html_attrs.is_empty() {
         html_buf.push_str(args.html_attrs)
@@ -650,12 +675,12 @@ priv fn write_document_head(mut html_buf: std.bytes.Bytes, args: DocumentHeadArg
     html_buf.push_str("</title>\n")
     if !args.site_css.is_empty() {
         html_buf.push_str("<style>\n")
-        push_sanitized_site_css(mut html_buf, args.site_css)
+        let accent = push_sanitized_site_css(mut html_buf, args.site_css)
         html_buf.push_str("\n</style>\n<style>\n")
         html_buf.push_str(site_css_print_hardening_css(accent))
     } else {
         html_buf.push_str("<style>\n")
-        html_buf.push_str(default_print_css(accent))
+        html_buf.push_str(default_print_css("#2563eb"))
     }
     if !args.page_css.is_empty() {
         html_buf.push_str("\n")
@@ -672,9 +697,10 @@ priv fn write_document_head(mut html_buf: std.bytes.Bytes, args: DocumentHeadArg
     html_buf.push_str(">\n")
 }
 
-/// Builds the complete, self-contained HTML5 + CSS3 Paged Media document ready for `bloodpdf`.
-/// Takes ownership of `crawl` so source pages and raw CSS are freed immediately after assembly.
-pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocument {
+/// Runs Pass 1 of document assembly: parses each page ONCE, assigns deterministic heading IDs,
+/// builds the TOC & cross-page anchor map, tracks TrueType font demand, and releases each raw
+/// `crawl.pages[i].content_html` string incrementally as it is indexed.
+pub fn prepare_document(move crawl: CrawlResult, cfg: Config) -> PreparedDocument {
     let doc_title = if !cfg.cover_title.is_empty() {
         cfg.cover_title.clone()
     } else if !crawl.pages.is_empty() && !crawl.pages[0].title.is_empty() {
@@ -689,30 +715,19 @@ pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocum
     let heading_counter = 0u64
     let est_pages_bytes = 0u64
     let demand = FontDemand.default()
-    if !crawl.site_css.is_empty() || !cfg.css_style.is_empty() {
-        if contains_ascii_ci(crawl.site_css, "italic")
-            || contains_ascii_ci(crawl.site_css, "oblique")
-            || contains_ascii_ci(cfg.css_style, "italic")
-            || contains_ascii_ci(cfg.css_style, "oblique")
-        {
-            demand.need_italic = true
-            demand.need_bold_italic = true
-            demand.need_mono_italic = true
-        }
-    }
 
-    // Pass 1: parse each page ONCE, collect deterministic heading IDs, TOC, anchor map & font demand
+    // Pass 1: parse each page ONCE, releasing each raw HTML string immediately after indexing
     for i in 0..crawl.pages.len() {
-        let page = crawl.pages[i]
-        est_pages_bytes += page.content_html.len() + 64
-        let page_key = canonicalize_path(url_pathname(page.url))
+        let page_url = crawl.pages[i].url.clone()
+        est_pages_bytes += crawl.pages[i].content_html.len() + 64
+        let page_key = canonicalize_path(url_pathname(page_url))
         let page_slug = build_page_slug(page_key)
         let page_top_id = "page-${page_slug}-${i}"
 
         let (indexed, heading_map) = parse_and_index_page(
-            page.content_html,
+            crawl.pages[i].content_html,
             PageIndexMeta {
-                url: page.url.clone()
+                url: move page_url
                 key: page_key.clone()
                 slug: page_slug.clone()
                 top_id: page_top_id.clone()
@@ -721,6 +736,7 @@ pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocum
             mut toc,
             mut demand,
         )
+        crawl.pages[i].content_html = ""
 
         if !anchor_map.contains(page_key) {
             anchor_map.insert(page_key, PageAnchorEntry {
@@ -730,9 +746,19 @@ pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocum
         }
         indexed_pages.push(move indexed)
     }
-
-    // Release raw crawled page HTML strings immediately now that pages are indexed
     crawl.pages.clear()
+
+    if !demand.need_italic {
+        if (!crawl.site_css.is_empty()
+            && (contains_ascii_ci(crawl.site_css, "italic") || contains_ascii_ci(crawl.site_css, "oblique")))
+            || (!cfg.css_style.is_empty()
+                && (contains_ascii_ci(cfg.css_style, "italic") || contains_ascii_ci(cfg.css_style, "oblique")))
+        {
+            demand.need_italic = true
+            demand.need_bold_italic = true
+            demand.need_mono_italic = true
+        }
+    }
 
     let cover_html = if cfg.disable_cover {
         ""
@@ -745,70 +771,140 @@ pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocum
         build_toc_html(cfg.toc_title, toc.view_of())
     }
     let page_css = build_page_css(cfg, doc_title)
+    let est_total_bytes = est_pages_bytes + crawl.site_css.len() + cover_html.len() + toc_html.len() + 20_000
 
-    let est_total = est_pages_bytes + crawl.site_css.len() + cover_html.len() + toc_html.len() + 20_000
-    let html_buf = std.bytes.Bytes.with_capacity(est_total)
+    PreparedDocument {
+        title: doc_title
+        site_css: move crawl.site_css
+        html_attrs: move crawl.html_attrs
+        body_attrs: move crawl.body_attrs
+        cover_html: move cover_html
+        toc_html: move toc_html
+        page_css: move page_css
+        toc_entries: move toc
+        font_demand: demand
+        est_total_bytes
+        anchor_map: move anchor_map
+        indexed_pages: move indexed_pages
+    }
+}
+
+/// Streams `<head>`, cover, TOC, and `<main>` opening tag for `prep` into `buf`,
+/// releasing `prep`'s CSS/cover/TOC buffers immediately afterward.
+pub fn write_prepared_preamble(mut prep: PreparedDocument, cfg: Config, mut buf: std.bytes.Bytes) {
+    let site_css = move prep.site_css
+    prep.site_css = ""
+    let html_attrs = move prep.html_attrs
+    prep.html_attrs = ""
+    let body_attrs = move prep.body_attrs
+    prep.body_attrs = ""
+    let page_css = move prep.page_css
+    prep.page_css = ""
     write_document_head(
-        mut html_buf,
+        mut buf,
         DocumentHeadArgs {
-            doc_title: doc_title.clone()
-            site_css: move crawl.site_css
-            html_attrs: move crawl.html_attrs
-            body_attrs: move crawl.body_attrs
+            doc_title: prep.title.clone()
+            site_css: move site_css
+            html_attrs: move html_attrs
+            body_attrs: move body_attrs
             page_css: move page_css
             user_css_style: cfg.css_style.clone()
         },
     )
-    if !cover_html.is_empty() {
-        html_buf.push_str(cover_html)
+    if !prep.cover_html.is_empty() {
+        buf.push_str(prep.cover_html)
+        prep.cover_html = ""
     }
-    if !toc_html.is_empty() {
-        html_buf.push_str(toc_html)
+    if !prep.toc_html.is_empty() {
+        buf.push_str(prep.toc_html)
+        prep.toc_html = ""
     }
-    html_buf.push_str("<main class=\"dtp-content\">\n")
+    buf.push_str("<main class=\"dtp-content\">\n")
+}
 
-    // Pass 2: stream every page directly into `html_buf` with heading ID + hyperlink overrides
-    let total_rewritten = 0u64
+/// Returns the number of indexed pages in `prep`.
+pub fn prepared_page_count(prep: PreparedDocument) -> u64 {
+    prep.indexed_pages.len()
+}
+
+/// Streams page `page_idx` into `buf` with heading ID & hyperlink overrides, then immediately
+/// releases that page's `DomTree` so peak memory shrinks monotonically during streaming render.
+/// Returns the number of internal links rewritten on this page.
+pub fn stream_prepared_page(
+    mut prep: PreparedDocument,
+    page_idx: u64,
+    cfg: Config,
+    mut buf: std.bytes.Bytes,
+) -> u64 {
+    if page_idx >= prep.indexed_pages.len() {
+        return 0u64
+    }
     let rewrite_cross_page = !cfg.no_internal_links
-    for i in 0..indexed_pages.len() {
-        let p = indexed_pages[i]
-        let (href_overrides, count) = collect_href_overrides(
-            p.tree,
-            p.body_id,
-            p.url,
-            p.page_key,
-            cfg.base_url,
-            anchor_map,
-            rewrite_cross_page,
-        )
-        total_rewritten += count
+    let (href_overrides, count) = collect_href_overrides(
+        prep.indexed_pages[page_idx].tree,
+        prep.indexed_pages[page_idx].body_id,
+        prep.indexed_pages[page_idx].url,
+        prep.indexed_pages[page_idx].page_key,
+        cfg.base_url,
+        prep.anchor_map,
+        rewrite_cross_page,
+    )
 
-        html_buf.push_str("<section class=\"dtp-doc-page\" id=\"")
-        push_escaped_html_attr(mut html_buf, p.page_top_id)
-        html_buf.push_str("\">\n")
-        let body_idx = p.body_id.to_u64()
-        if body_idx < p.tree.nodes.len() {
-            let cid = p.tree.nodes[body_idx].first_child
-            while cid != bloodpdf.DOM_NONE {
-                reserialize_with_overrides(p.tree, cid, p.id_overrides, href_overrides, mut html_buf, 0)
-                let cidx = cid.to_u64()
-                if cidx >= p.tree.nodes.len() {
-                    break
-                }
-                cid = p.tree.nodes[cidx].next_sibling
+    buf.push_str("<section class=\"dtp-doc-page\" id=\"")
+    push_escaped_html_attr(mut buf, prep.indexed_pages[page_idx].page_top_id)
+    buf.push_str("\">\n")
+    let body_idx = prep.indexed_pages[page_idx].body_id.to_u64()
+    if body_idx < prep.indexed_pages[page_idx].tree.nodes.len() {
+        let cid = prep.indexed_pages[page_idx].tree.nodes[body_idx].first_child
+        while cid != bloodpdf.DOM_NONE {
+            reserialize_with_overrides(
+                prep.indexed_pages[page_idx].tree,
+                cid,
+                prep.indexed_pages[page_idx].id_overrides,
+                href_overrides,
+                mut buf,
+                0,
+            )
+            let cidx = cid.to_u64()
+            if cidx >= prep.indexed_pages[page_idx].tree.nodes.len() {
+                break
             }
+            cid = prep.indexed_pages[page_idx].tree.nodes[cidx].next_sibling
         }
-        html_buf.push_str("\n</section>\n")
     }
+    buf.push_str("\n</section>\n")
+    // Release this page's DomTree & ID maps immediately now that it has been streamed
+    prep.indexed_pages[page_idx] = empty_indexed_page()
+    count
+}
 
+/// Releases all remaining page & anchor tables in `prep` prior to PDF finalization.
+pub fn clear_prepared_pages(mut prep: PreparedDocument) {
+    prep.indexed_pages.clear()
+    prep.anchor_map.clear()
+}
+
+/// Builds the complete, self-contained HTML5 + CSS3 Paged Media document ready for `bloodpdf`.
+/// Takes ownership of `crawl` so source pages and raw CSS are freed immediately after assembly.
+pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocument {
+    let prep = prepare_document(move crawl, cfg)
+    let html_buf = std.bytes.Bytes.with_capacity(prep.est_total_bytes)
+    write_prepared_preamble(mut prep, cfg, mut html_buf)
+
+    let total_rewritten = 0u64
+    let n_pages = prepared_page_count(prep)
+    for i in 0..n_pages {
+        total_rewritten += stream_prepared_page(mut prep, i, cfg, mut html_buf)
+    }
+    clear_prepared_pages(mut prep)
     html_buf.push_str("</main>\n</body>\n</html>\n")
 
     AssembledDocument {
         html: std.bytes.Bytes.into_str_lossy(move html_buf)
-        title: doc_title
-        toc_entries: move toc
+        title: move prep.title
+        toc_entries: move prep.toc_entries
         internal_links_rewritten: total_rewritten
-        font_demand: demand
+        font_demand: prep.font_demand
     }
 }
 

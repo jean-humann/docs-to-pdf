@@ -399,8 +399,69 @@ pub fn read_local_doc_resolved(root: LocalDocRoot, synthetic_url: str) -> Fetche
     }
 }
 
-/// Converts raw image bytes (PNG, JPEG, or SVG) into either a `data:` URI or raw inline `<svg>`.
-/// Requires true magic bytes for PNG/JPEG so HTML 200-OK fallbacks are never base64-encoded as images.
+priv const MAX_DECODE_IMAGE_PIXELS: u64 = 16_777_216u64
+priv const MAX_DECODE_IMAGE_CHUNKS: u64 = 4096u64
+
+priv fn is_transcodable_raster_magic(body: [u8]) -> bool {
+    // WebP: RIFF....WEBP
+    if body.len >= 12
+        && body[0] == 'R' && body[1] == 'I' && body[2] == 'F' && body[3] == 'F'
+        && body[8] == 'W' && body[9] == 'E' && body[10] == 'B' && body[11] == 'P'
+    {
+        return true
+    }
+    // GIF87a / GIF89a
+    if body.len >= 6
+        && body[0] == 'G' && body[1] == 'I' && body[2] == 'F' && body[3] == '8'
+        && (body[4] == '7' || body[4] == '9') && body[5] == 'a'
+    {
+        return true
+    }
+    // BMP: BM
+    if body.len >= 2 && body[0] == 'B' && body[1] == 'M' {
+        return true
+    }
+    // QOI: qoif
+    if body.len >= 4
+        && body[0] == 'q' && body[1] == 'o' && body[2] == 'i' && body[3] == 'f'
+    {
+        return true
+    }
+    // PPM / PGM / PBM binary (P5/P6)
+    if body.len >= 3 && body[0] == 'P' && (body[1] == '5' || body[1] == '6') && is_ascii_ws(body[2]) {
+        return true
+    }
+    false
+}
+
+/// Decodes a WebP/GIF/BMP/QOI/PPM raster image natively in pure Blood (`pkg/image`, `caps: []`)
+/// with decompression-bomb pixel caps and re-encodes it as a lossless `data:image/png;base64,...` URI.
+pub fn transcode_raster_to_png_data_uri(body: [u8]) -> Option<str> {
+    if !is_transcodable_raster_magic(body) {
+        return .None
+    }
+    let caps = image.Caps {
+        max_pixels: MAX_DECODE_IMAGE_PIXELS
+        max_chunks: MAX_DECODE_IMAGE_CHUNKS
+    }
+    let png_opt: Option<Vec<u8>> = try {
+        let decoded = image.decode(body, caps)?
+        .Some(image.png_encode(decoded)?)
+    } catch {
+        image.Error.Malformed => .None
+        image.Error.Unsupported => .None
+        image.Error.PixelLimit { .. } => .None
+    }
+    if png_opt is .Some(png_bytes) && !png_bytes.is_empty() {
+        let b64 = std.enc.base64_str(png_bytes.view_of(), std.enc.Base64.Standard)
+        return .Some("data:image/png;base64,$b64")
+    }
+    .None
+}
+
+/// Converts raw image bytes (PNG, JPEG, WebP, GIF, BMP, QOI, PPM, or SVG) into either
+/// a `data:` URI (transcoding non-PNG/JPEG rasters natively to PNG) or raw inline `<svg>`.
+/// Requires true magic bytes for raster formats so HTML 200-OK fallbacks are never encoded as images.
 pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> Option<str> {
     if body.len == 0 {
         return .None
@@ -414,6 +475,10 @@ pub fn encode_image_payload(body: [u8], content_type: str, source_url: str) -> O
     if body.len >= 3 && body[0] == 0xFFu8 && body[1] == 0xD8u8 && body[2] == 0xFFu8 {
         let b64 = std.enc.base64_str(body, std.enc.Base64.Standard)
         return .Some("data:image/jpeg;base64,$b64")
+    }
+
+    if transcode_raster_to_png_data_uri(body) is .Some(png_uri) {
+        return .Some(png_uri)
     }
 
     let is_svg = contains_ascii_ci(content_type, "image/svg") || mime_from_path(source_url) == "image/svg+xml"

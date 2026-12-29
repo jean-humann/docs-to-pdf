@@ -327,13 +327,9 @@ priv fn skip_balanced_css_block(css: str, open_brace: u64, n: u64) -> u64 {
     p
 }
 
-/// Single-pass brace-aware extractor for the light-mode primary brand/accent color across
-/// documentation frameworks (Infima/Docusaurus, VitePress, MkDocs Material, Starlight,
-/// Tailwind/Mintlify/Nextra, generic CSS vars), skipping dark-theme scopes at any nesting depth.
-pub fn detect_accent_color(site_css: str) -> str {
-    if site_css.is_empty() {
-        return "#2563eb"
-    }
+/// Scans a single light-mode CSS declaration block `css[start..end]` for framework primary
+/// brand/accent CSS custom properties, updating `found` slots in priority order.
+priv fn scan_decl_block_for_accent(css: str, start: u64, end: u64, mut found: Vec<str>) {
     let needles: Vec<str> = [
         "--ifm-color-primary:",
         "--vp-c-brand-1:",
@@ -345,60 +341,27 @@ pub fn detect_accent_color(site_css: str) -> str {
         "--accent-color:",
         "--primary-color:",
     ]
-    let found: Vec<str> = ["", "", "", "", "", "", "", "", ""]
-    let dark_stack: Vec<bool> = []
-    let dark_depth = 0u64
-
-    let n = site_css.len()
-    let i = 0u64
-    let header_start = 0u64
-
-    while i < n {
-        let b = site_css.byte(i)
-        if b == '/' && i + 1 < n && site_css.byte(i + 1) == '*' {
-            i = skip_css_comment(site_css, i, n)
+    let i = start
+    while i < end {
+        let b = css.byte(i)
+        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
+            i = skip_css_comment(css, i, end)
             continue
         }
         if b == '"' || b == '\'' {
-            i = skip_css_string(site_css, i, n)
+            i = skip_css_string(css, i, end)
             continue
         }
-        if b == '{' {
-            let is_dark = dark_depth == 0 && selector_contains_ascii_ci(site_css, header_start, i, "dark")
-            dark_stack.push(is_dark)
-            if is_dark {
-                dark_depth += 1
-            }
-            i += 1
-            header_start = i
-            continue
-        }
-        if b == '}' {
-            if !dark_stack.is_empty() {
-                let was_dark = try { dark_stack.pop()? } catch { NotFound => false }
-                if was_dark && dark_depth > 0 {
-                    dark_depth -= 1
-                }
-            }
-            i += 1
-            header_start = i
-            continue
-        }
-        if b == ';' {
-            i += 1
-            header_start = i
-            continue
-        }
-        if dark_depth == 0 && b == '-' && i + 1 < n && site_css.byte(i + 1) == '-' {
-            let at_decl = i == 0 || {
-                let prev = site_css.byte(i - 1)
+        if b == '-' && i + 1 < end && css.byte(i + 1) == '-' {
+            let at_decl = i == start || {
+                let prev = css.byte(i - 1)
                 prev == '{' || prev == ';' || is_ascii_ws(prev)
             }
             if at_decl {
                 let matched_opt: Option<u64> = .None
                 let needle_len = 0u64
                 for p in 0..needles.len() {
-                    if matches_ascii_at(site_css, i, needles[p]) {
+                    if matches_ascii_at(css, i, needles[p]) {
                         matched_opt = .Some(p)
                         needle_len = needles[p].len()
                         break
@@ -407,10 +370,14 @@ pub fn detect_accent_color(site_css: str) -> str {
                 if matched_opt is .Some(matched_idx) {
                     let val_start = i + needle_len
                     let val_end = val_start
-                    while val_end < n && site_css.byte(val_end) != ';' && site_css.byte(val_end) != '}' && site_css.byte(val_end) != '!' {
+                    while val_end < end
+                        && css.byte(val_end) != ';'
+                        && css.byte(val_end) != '}'
+                        && css.byte(val_end) != '!'
+                    {
                         val_end += 1
                     }
-                    let candidate = site_css[val_start..val_end].trim()
+                    let candidate = css[val_start..val_end].trim()
                     if is_safe_css_color(candidate) {
                         found[matched_idx] = candidate.clone()
                     }
@@ -421,7 +388,9 @@ pub fn detect_accent_color(site_css: str) -> str {
         }
         i += 1
     }
+}
 
+priv fn finalize_accent_color(found: Vec<str>) -> str {
     for c in found {
         if !c.is_empty() {
             return c.clone()
@@ -818,13 +787,20 @@ priv fn selector_targets_pseudo_content(css: str, start: u64, end: u64) -> bool 
     false
 }
 
-/// Single-pass streaming site-CSS sanitizer: strips dead print at-rules (`@font-face`,
-/// `@keyframes`, dark/hover/reduced-motion `@media`), non-print/interactive/dark selectors,
-/// unrenderable CSS `mask-image` icon pseudo-elements, comments, and external `@import ...;`;
-/// expands minified `list-style:outside` and `)var(` tokens; and neutralizes `</style` into `out`.
-pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
+/// Single-pass streaming site-CSS sanitizer & light-mode accent detector: strips dead print
+/// at-rules (`@font-face`, `@keyframes`, dark/hover/reduced-motion `@media`), non-print/interactive/
+/// dark selectors, unrenderable CSS `mask-image` icon pseudo-elements, comments, and external
+/// `@import ...;`; expands minified `list-style:outside` and `)var(` tokens; neutralizes `</style`
+/// into `out`; and returns the detected primary brand accent color (default `"#2563eb"`).
+pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
     let n = css.len()
+    if n == 0 {
+        return "#2563eb"
+    }
     let has_close_style = contains_ascii_ci(css, "</style")
+    let accent_found: Vec<str> = ["", "", "", "", "", "", "", "", ""]
+    let dark_stack: Vec<bool> = []
+    let dark_depth = 0u64
     let i = 0u64
     let seg_start = 0u64
     let seen_colon = false
@@ -865,6 +841,7 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
             let j = i + 1
             let has_nested = false
             let decl_needs_fixup = false
+            let decl_has_custom_prop = false
             while j < n {
                 let c = css.byte(j)
                 if c == '/' && j + 1 < n && css.byte(j + 1) == '*' {
@@ -878,6 +855,9 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
                 }
                 if c == ')' || c == 'l' || c == 'L' {
                     decl_needs_fixup = true
+                }
+                if c == '-' && j + 1 < n && css.byte(j + 1) == '-' {
+                    decl_has_custom_prop = true
                 }
                 if c == '{' {
                     has_nested = true
@@ -901,6 +881,12 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
                         true
                     }
                     if kept_sel {
+                        if decl_has_custom_prop
+                            && dark_depth == 0
+                            && !selector_contains_ascii_ci(css, seg_start, i, "dark")
+                        {
+                            scan_decl_block_for_accent(css, i + 1, j, mut accent_found)
+                        }
                         if decl_needs_fixup {
                             push_sanitized_decl_block(mut out, css, i, j + 1, has_close_style)
                         } else {
@@ -915,6 +901,11 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
                 seen_at = false
                 continue
             } else {
+                let is_dark_scope = dark_depth == 0 && selector_contains_ascii_ci(css, seg_start, i, "dark")
+                dark_stack.push(is_dark_scope)
+                if is_dark_scope {
+                    dark_depth += 1
+                }
                 push_style_slice_fast(mut out, css, seg_start, i + 1, has_close_style)
                 i += 1
                 seg_start = i
@@ -936,6 +927,12 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
             continue
         }
         if b == '}' {
+            if !dark_stack.is_empty() {
+                let was_dark = try { dark_stack.pop()? } catch { NotFound => false }
+                if was_dark && dark_depth > 0 {
+                    dark_depth -= 1
+                }
+            }
             push_style_slice_fast(mut out, css, seg_start, i + 1, has_close_style)
             i += 1
             seg_start = i
@@ -949,4 +946,5 @@ pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
     if seg_start < n {
         push_style_slice_fast(mut out, css, seg_start, n, has_close_style)
     }
+    finalize_accent_color(accent_found)
 }

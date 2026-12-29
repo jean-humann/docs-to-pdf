@@ -2,15 +2,18 @@
 
 A **100% pure-Blood** documentation-to-PDF 1.7 CLI generator powered by **[bloodpdf](https://github.com/ilyasakin/bloodpdf)** (`caps: []`, zero `unsafe`, deterministic PDF 1.7) — shipped both as **standalone native binaries** and as a **zero-dependency npm package** (`docs-to-pdf`) for seamless continuity with v1.
 
-Replaces the entire Node.js + TypeScript + Puppeteer + Headless Chromium + `pdf-lib` + Express stack (~1.74 GB runtime) with a **single 3.7 MB native binary** that crawls any documentation site (Docusaurus, VitePress, MkDocs Material, Starlight, Sphinx, plain HTML — or reads local static builds directly from disk) and renders publication-grade PDFs in **milliseconds**.
+Replaces the entire Node.js + TypeScript + Puppeteer + Headless Chromium + `pdf-lib` + Express stack (~1.74 GB runtime) with a **single 5.6 MB native binary** (including pure-Blood `bloodpdf v1.2.3`, `image`, and `mermaid`, all at `caps: []`) that crawls any documentation site (Docusaurus, VitePress, MkDocs Material, Starlight, Sphinx, plain HTML — or reads local static builds directly from disk) and renders publication-grade PDFs in **milliseconds**.
 
 See **[AVANT_APRES.md](AVANT_APRES.md)** for the full measured Before vs After benchmark and side-by-side visual comparison against `v1.4.0` (`master`).
 
 ## Highlights
 
-- **Single 3.7 MB standalone native binary + 9 KB zero-dependency npm wrapper** — zero Chromium, zero Puppeteer, zero `node_modules` bloat.
-- **Up to 310× faster locally, 21× faster on live HTTPS** — **63 ms** end-to-end on a 5-page local `--docsDir` build (**106 ms** with `--includeSiteCss`) vs **19.6 s** with Puppeteer + Chrome; **1.01 s** on live `docusaurus.io` with `--includeSiteCss` (parallel Wave 1 seed prefetch + unified Wave 2 asset batch) vs **20.9 s**.
-- **Up to 46× less memory & 194× less CPU** — ~55–73 MB peak RSS vs 1.7–2.5 GB for Headless Chrome.
+- **Single 5.6 MB standalone native binary + 9 KB zero-dependency npm wrapper** — zero Chromium, zero Puppeteer, zero `node_modules` bloat.
+- **High-throughput pure-Blood networking & parallel sidebar prefetch** — 5-minute DNS `HostCache`, exponential-backoff HTTP retry (`http.Client.Retry`), tuned HTTP/1.1+2 keep-alive connection pool (`16` idle/host), parallel Wave 1 seed & speculative sidebar prefetch (crawling 10 live HTTPS pages in ~1.5 s instead of `10 × RTT`), and unified Wave 2 asset hydration.
+- **End-to-end streaming & ultra-low memory (~14–17 MiB RSS)** — flat arena HTML5 DOM (`bloodpdf v1.2.3`), single-pass CSS sanitization + accent detection, incremental per-page DOM release, and 64 KiB UTF-8-aligned streaming straight into `bloodpdf.StreamingRenderer` (40 local pages rendered in ~23–32 ms at ~16 MiB peak RSS; 1,000-row table in 27 ms at 14 MiB RSS).
+- **Native WebP/GIF/BMP/QOI/PPM & Mermaid diagrams (zero FFI, `caps: []`)**:
+  - Pure-Blood `pkg/image` natively transcodes WebP, GIF, BMP, QOI, and PPM images (external and inline `data:` URIs) into lossless PNG with a 16M-pixel decompression-bomb cap.
+  - Pure-Blood `pkg/mermaid` natively renders unrendered Mermaid blocks (`<pre><code class="language-mermaid">`, `<pre class="mermaid">`, `<div class="mermaid">`) into crisp vector SVG 1.1 flowcharts, sequence, state, pie, and class diagrams.
 - **Full v1 CLI, npm & programmatic API continuity**:
   - Drop-in `npx docs-to-pdf ...` and `npm install -g docs-to-pdf` (downloads & SHA-256-verifies the matching native binary from GitHub Releases automatically; supports `DOCS_TO_PDF_BINARY` override and `DOCS_TO_PDF_DOWNLOAD_BASE_URL` for private mirrors).
   - Programmatic Node.js / TypeScript API (`generatePDF`, `generateDocusaurusPDF`) preserved with zero runtime dependencies.
@@ -23,7 +26,7 @@ See **[AVANT_APRES.md](AVANT_APRES.md)** for the full measured Before vs After b
   - **Inline vector emojis (`src/emoji.blood`)** — renders common documentation emojis as crisp inline vector `<svg>` icons with zero tofu boxes (`□`) while keeping PDF `/Outlines` clean plain text.
   - **Native CSS3 Paged Media via `bloodpdf`** — automatic PDF `/Outlines` bookmarks (`<h1>`–`<h6>`), opt-in `@page` & `@page :first` running headers/footers, clickable cross-page `#anchor` links (`#336`), TrueType UTF-8 font subsetting, and vector SVG cover logos.
 - **Zero-server `--docsDir`** — reads local static builds directly from disk via `std.sys.Fs` (no Express server, no port probing), resolving relative `--coverImage`, `--baseUrl` prefix, local CSS, and local iframes cleanly with 0 warnings.
-- **Capability-enforced security** — `bloodpdf` declares `caps: []` (mathematically SSRF-impossible rendering core), and Blood's `http.Client.Reactor` stays fail-closed (`allow_http: false, allow_private_ips: false`) for public HTTPS sites.
+- **Capability-enforced security** — `bloodpdf`, `image`, and `mermaid` all declare `caps: []` (mathematically SSRF-impossible rendering & media core), and Blood's `http.Client.Reactor` stays fail-closed (`allow_http: false, allow_private_ips: false`) for public HTTPS sites.
 
 ## Installation
 
@@ -75,7 +78,7 @@ Requires [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25` (and No
 
 ```sh
 blood pkg fetch
-blood check && blood test && blood lint   # 31 offline Blood tests, 0 lint findings
+blood check && blood test && blood lint   # 36 offline Blood tests, 0 lint findings
 blood build --release -o docs-to-pdf
 npm test                                  # 6 npm wrapper & programmatic API tests
 ```

@@ -9,6 +9,8 @@ Package {
     deps: [
         Dep { name: "bloodpdf", source: .Git { url: "https://github.com/ilyasakin/bloodpdf.git", tag: "v1.2.3", path: "core" }, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "mermaid", source: .Blood, caps: [] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
