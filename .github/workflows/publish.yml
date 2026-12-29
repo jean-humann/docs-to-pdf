@@ -19,13 +19,17 @@ on:
         description: 'Run verification & packaging checks without publishing'
         type: boolean
         default: true
+      skip_macos_build:
+        description: 'Skip macOS runner build on workflow_dispatch (requires docs-to-pdf-macos-arm64 already attached to release)'
+        type: boolean
+        default: false
 
 concurrency:
   group: publish-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-binaries:
+  build-linux-binaries:
     name: Build Release Binary (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -45,10 +49,6 @@ jobs:
             target: linux-arm64
             artifact: docs-to-pdf-linux-arm64
             sha256: '68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249'
-          - os: macos-latest
-            target: macos-arm64
-            artifact: docs-to-pdf-macos-arm64
-            sha256: 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566'
     steps:
       - uses: actions/checkout@v7
 
@@ -73,11 +73,7 @@ jobs:
           mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
           curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/blood.tar.gz \
             "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.target }}.tar.gz"
-          if command -v sha256sum >/dev/null 2>&1; then
-            echo "${{ matrix.sha256 }}  /tmp/blood.tar.gz" | sha256sum -c -
-          else
-            echo "${{ matrix.sha256 }}  /tmp/blood.tar.gz" | shasum -a 256 -c -
-          fi
+          echo "${{ matrix.sha256 }}  /tmp/blood.tar.gz" | sha256sum -c -
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
           rm -f /tmp/blood.tar.gz
 
@@ -91,11 +87,7 @@ jobs:
           blood pkg fetch
           blood check --frozen && blood test --frozen && blood lint --frozen
           blood build --release --frozen -o "$ARTIFACT"
-          if [ "$(uname -s)" = "Darwin" ]; then
-            strip -x "$ARTIFACT"
-          else
-            strip --strip-all "$ARTIFACT"
-          fi
+          strip --strip-all "$ARTIFACT"
           chmod +x "$ARTIFACT"
           ls -lh "$ARTIFACT"
           "./$ARTIFACT" --vers
@@ -107,9 +99,70 @@ jobs:
           path: ${{ matrix.artifact }}
           retention-days: 7
 
+  build-macos-binary:
+    name: Build Release Binary (macos-arm64)
+    if: github.event_name == 'release' || !inputs.skip_macos_build
+    runs-on: macos-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      BLOOD_VERSION: '0.0.25'
+      BLOOD_CPU: 'generic'
+      TARGET: 'macos-arm64'
+      ARTIFACT: 'docs-to-pdf-macos-arm64'
+      SHA256: 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.SHA256 }}
+
+      - name: Cache Blood packages & build store
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${TARGET}.tar.gz"
+          echo "${SHA256}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          rm -f /tmp/blood.tar.gz
+
+      - name: Add Blood toolchain to PATH
+        run: echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Fetch dependencies, check, test, lint & build release binary
+        run: |
+          blood pkg fetch
+          blood check --frozen && blood test --frozen && blood lint --frozen
+          blood build --release --frozen -o "$ARTIFACT"
+          strip -x "$ARTIFACT"
+          chmod +x "$ARTIFACT"
+          ls -lh "$ARTIFACT"
+          "./$ARTIFACT" --vers
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}
+          retention-days: 7
+
   publish-release-assets:
     name: Upload Binaries & SHA256SUMS to GitHub Release
-    needs: build-binaries
+    needs: [build-linux-binaries, build-macos-binary]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -141,13 +194,13 @@ jobs:
 
   publish-npm:
     name: Publish npm wrapper package (OIDC Trusted Publishing)
-    needs: [build-binaries, publish-release-assets]
+    needs: [build-linux-binaries, build-macos-binary, publish-release-assets]
     if: >-
       always() &&
-      needs.build-binaries.result == 'success' &&
+      needs.build-linux-binaries.result == 'success' &&
       (
-        (github.event_name == 'release' && needs.publish-release-assets.result == 'success') ||
-        (github.event_name == 'workflow_dispatch' && inputs.publish_npm)
+        (github.event_name == 'release' && needs.build-macos-binary.result == 'success' && needs.publish-release-assets.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_npm && (inputs.skip_macos_build || needs.build-macos-binary.result == 'success'))
       )
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -207,7 +260,7 @@ jobs:
 
   publish-docker:
     name: Publish Docker image to GHCR
-    needs: build-binaries
+    needs: build-linux-binaries
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_docker)
     runs-on: ubuntu-latest
     timeout-minutes: 30
