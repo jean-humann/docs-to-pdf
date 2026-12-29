@@ -1,110 +1,906 @@
 namespace docs_to_pdf
 
 // ============================================================================
-// Pure-Blood CSS Icon Extractor & Materializer (caps: [])
-// Extracts inline vector `<svg>` icons declared in site stylesheets (VitePress
-// `[data-title=...]:before { --icon: url("data:image/svg+xml,...") }`, MkDocs
-// Material / Zensical `--md-admonition-icon--<kind>: url('data:image/svg+xml...')`)
-// during the single-pass CSS sanitization scan, and materializes them as real
-// vector `<svg>` elements during DOM streaming so bloodpdf renders crisp icons
-// with 100% fidelity and zero extra HTTP requests or CSS passes.
+// Universal Pure-Blood CSS Pseudo-Element Icon Engine (caps: [])
+// Framework-agnostic CSS lowering engine that:
+//   1. Collects light-mode `:root` / `[data-theme=light]` / `@property` custom
+//      properties (CSS variables) during the single-pass CSS sanitization scan.
+//   2. Compiles light-mode `:before` / `::before` rules with exact CSS3
+//      specificity and O(1) rightmost-compound indexing.
+//   3. During DOM streaming, evaluates matching `:before` rules in true CSS
+//      cascade order, resolves `var(--*, fallback)` recursively, lowers CSS4/5
+//      colors (`oklch()`, `hsl()`, `color-mix()`) + `opacity` for `mask-image`
+//      tinting, honors CSS `width`/`height`, and materializes crisp vector
+//      `<svg>` icons with zero framework-specific hardcoding.
 // ============================================================================
 
-priv const MAX_CSS_DATA_TITLE_ICONS: u64 = 512
-priv const MAX_CSS_ADMONITION_ICONS: u64 = 64
+priv const MAX_ROOT_VARS: u64 = 2048
+priv const MAX_PSEUDO_RULES: u64 = 2048
+priv const MAX_VAR_DEPTH: u64 = 8
 
-pub struct CssIconRegistry {
-    pub data_title_icons: Map<str, str>
-    pub admonition_icons: Map<str, str>
-    pub has_md_admonition_icons: bool
+priv struct PseudoDecl {
+    local_vars: Vec<(str, str)>
+    mask_expr: str
+    bg_expr: str
+    color_expr: str
+    opacity_expr: str
+    width_expr: str
+    height_expr: str
+    hidden: bool
+    has_svg_direct: bool
+    has_var_image: bool
+    can_supply_svg: bool
 }
 
-pub fn CssIconRegistry.empty() -> CssIconRegistry {
-    CssIconRegistry {
-        data_title_icons: Map.new<str, str>()
-        admonition_icons: Map.new<str, str>()
-        has_md_admonition_icons: false
+priv struct PseudoRuleRef {
+    selector: CompiledSelectorSet
+    specificity: u32
+    order: u32
+    decl_idx: u64
+    hint: SelectorLeafHint
+}
+
+pub struct CssPseudoEngine {
+    pub root_vars: Map<str, str>
+    root_var_prio: Map<str, u8>
+    root_svg_var_names: Vec<str>
+    root_var_ref_entries: Vec<(str, str)>
+    decls: Vec<PseudoDecl>
+    rules: Vec<PseudoRuleRef>
+    pub has_escaped_classes: bool
+    pub has_site_css: bool
+    finalized: bool
+    pub has_any_rules: bool
+    rules_by_class: Map<str, Vec<u64>>
+    rules_by_tag: Map<str, Vec<u64>>
+    rules_by_attr: Map<str, Vec<u64>>
+    rules_by_attr_exact: Map<str, Vec<u64>>
+    indexed_attr_names: Vec<str>
+    wildcard_rules: Vec<u64>
+}
+
+pub fn CssPseudoEngine.empty() -> CssPseudoEngine {
+    CssPseudoEngine {
+        root_vars: Map.new<str, str>()
+        root_var_prio: Map.new<str, u8>()
+        root_svg_var_names: []
+        root_var_ref_entries: []
+        decls: []
+        rules: []
+        has_escaped_classes: false
+        has_site_css: false
+        finalized: false
+        has_any_rules: false
+        rules_by_class: Map.new<str, Vec<u64>>()
+        rules_by_tag: Map.new<str, Vec<u64>>()
+        rules_by_attr: Map.new<str, Vec<u64>>()
+        rules_by_attr_exact: Map.new<str, Vec<u64>>()
+        indexed_attr_names: []
+        wildcard_rules: []
     }
 }
 
-/// Maps admonition/callout kind aliases to a canonical kind key.
-pub fn canonical_admonition_kind(raw_kind: str) -> str {
-    let k = std.text.ascii_lower_str(raw_kind.trim())
-    match k {
-        "note" | "seealso" | "see-also" => "note"
-        "abstract" | "summary" | "tldr" => "abstract"
-        "info" | "todo" => "info"
-        "tip" | "hint" | "important" => "tip"
-        "success" | "check" | "done" => "success"
-        "question" | "help" | "faq" => "question"
-        "warning" | "caution" | "attention" => "warning"
-        "failure" | "fail" | "missing" => "failure"
-        "danger" | "error" => "danger"
-        "bug" => "bug"
-        "example" => "example"
-        "quote" | "cite" => "quote"
-        _ => k
+/// Inserts a root-level CSS custom property using 3-tier light-mode priority:
+///   0 = `@property` initial-value
+///   1 = generic root (`:root`, `html`, `body`, `*`, `:host`)
+///   2 = explicit light theme (`[data-theme=light]`, `[data-md-color-scheme=default]`)
+pub fn CssPseudoEngine.insert_root_var(mut engine: CssPseudoEngine, name: str, val: str, prio: u8) {
+    if name.is_empty() || val.is_empty() {
+        return
     }
-}
-
-/// Returns the semantic light-mode accent hex color for a canonical admonition kind.
-pub fn admonition_accent_color(kind: str) -> str {
-    match canonical_admonition_kind(kind) {
-        "note" | "info" => "#2563eb"
-        "abstract" => "#0284c7"
-        "tip" | "success" => "#059669"
-        "question" => "#0d9488"
-        "warning" => "#d97706"
-        "failure" | "danger" | "bug" => "#dc2626"
-        "example" => "#7c3aed"
-        "quote" => "#64748b"
-        _ => "#2563eb"
-    }
-}
-
-/// Built-in crisp vector fallback SVG icons for admonitions (used for Sphinx and default mode
-/// when the site stylesheet does not ship `--md-admonition-icon--*` variables).
-priv fn builtin_admonition_svg(kind: str) -> Option<str> {
-    let canon = canonical_admonition_kind(kind)
-    let col = admonition_accent_color(canon)
-    match canon {
-        "note" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z\"/></svg>")
-        "info" | "abstract" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9.5\"/><line x1=\"12\" y1=\"16\" x2=\"12\" y2=\"12\"/><circle cx=\"12\" cy=\"8.2\" r=\"0.8\" fill=\"$col\"/></svg>")
-        "tip" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2a7 7 0 0 0-4 12.7V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.3A7 7 0 0 0 12 2Z\"/><line x1=\"9.5\" y1=\"21\" x2=\"14.5\" y2=\"21\"/></svg>")
-        "success" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9.5\"/><polyline points=\"8 12.5 10.8 15.3 16.5 9.2\"/></svg>")
-        "question" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9.5\"/><path d=\"M9.2 9.2a3 3 0 0 1 5.6 1.2c0 2-2.8 2.4-2.8 4.2\"/><circle cx=\"12\" cy=\"17.5\" r=\"0.8\" fill=\"$col\"/></svg>")
-        "warning" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"12,2.5 22,20.5 2,20.5\"/><line x1=\"12\" y1=\"9.5\" x2=\"12\" y2=\"14.5\"/><circle cx=\"12\" cy=\"17.5\" r=\"0.8\" fill=\"$col\"/></svg>")
-        "danger" | "failure" | "bug" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"13,2 4,14 11.5,14 10.5,22 20,10 12.5,10\"/></svg>")
-        "example" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"8\" y1=\"6\" x2=\"20\" y2=\"6\"/><line x1=\"8\" y1=\"12\" x2=\"20\" y2=\"12\"/><line x1=\"8\" y1=\"18\" x2=\"20\" y2=\"18\"/><circle cx=\"4.5\" cy=\"6\" r=\"1\" fill=\"$col\"/><circle cx=\"4.5\" cy=\"12\" r=\"1\" fill=\"$col\"/><circle cx=\"4.5\" cy=\"18\" r=\"1\" fill=\"$col\"/></svg>")
-        "quote" => .Some("<svg class=\"dtp-admon-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"$col\"><path d=\"M5 7h5v6l-2.5 4H5.2l2-4H5V7zm9 0h5v6l-2.5 4h-2.3l2-4H14V7z\"/></svg>")
-        _ => .None
-    }
-}
-
-/// Looks up the inline vector SVG icon for an admonition kind (`"tip"`, `"note"`, `"warning"`, etc.),
-/// preferring the exact SVG extracted from the site's CSS before falling back to a crisp built-in vector.
-pub fn lookup_admonition_icon(reg: CssIconRegistry, kind: str, allow_fallback: bool) -> Option<str> {
-    let raw_lower = std.text.ascii_lower_str(kind.trim())
-    if !raw_lower.is_empty() {
-        if reg.admonition_icons.lookup(raw_lower) is .Some(svg) {
-            return .Some(svg)
+    if engine.root_var_prio.lookup(name) is .Some(existing) {
+        if prio < existing {
+            return
         }
-        let canon = canonical_admonition_kind(raw_lower)
-        if canon != raw_lower {
-            if reg.admonition_icons.lookup(canon) is .Some(svg) {
-                return .Some(svg)
+        if contains_ascii_ci(val, "image/svg+xml") {
+            engine.root_svg_var_names.push(name.clone())
+        } else if contains_ascii_ci(val, "var(--") {
+            engine.root_var_ref_entries.push((name.clone(), val.clone()))
+        }
+        engine.root_vars.insert(name.clone(), val.clone())
+        engine.root_var_prio.insert(name.clone(), prio)
+        return
+    }
+    if engine.root_vars.len() >= MAX_ROOT_VARS {
+        return
+    }
+    if contains_ascii_ci(val, "image/svg+xml") {
+        engine.root_svg_var_names.push(name.clone())
+    } else if contains_ascii_ci(val, "var(--") {
+        engine.root_var_ref_entries.push((name.clone(), val.clone()))
+    }
+    engine.root_vars.insert(name.clone(), val.clone())
+    engine.root_var_prio.insert(name.clone(), prio)
+}
+
+/// Strips a trailing `!important` annotation from a CSS declaration value.
+priv fn strip_important(val: str) -> str {
+    let t = val.trim()
+    let n = t.len()
+    if n < 10 {
+        return t
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if t.byte(i) == '!' {
+            let tail = t[(i + 1)..n].trim()
+            if eq_ascii_ci(tail, "important") {
+                return t[0..i].trim()
+            }
+            break
+        }
+    }
+    t
+}
+
+/// Returns true if a selector branch references dark mode outside `:not(...)`.
+pub fn selector_branch_is_dark(css: str, start: u64, end: u64) -> bool {
+    let p = start
+    while p < end {
+        let b = css.byte(p)
+        if b == '\\' && p + 1 < end {
+            p += 2
+            continue
+        }
+        if b == '/' && p + 1 < end && css.byte(p + 1) == '*' {
+            p = skip_css_comment(css, p, end)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            p = skip_css_string(css, p, end)
+            continue
+        }
+        if b == ':' && matches_ascii_at(css, p, ":not(") {
+            // Skip contents of `:not(...)` so `:not([data-theme='dark'])` is treated as light mode
+            let depth = 1u64
+            p += 5
+            while p < end && depth > 0 {
+                let c = css.byte(p)
+                if c == '"' || c == '\'' {
+                    p = skip_css_string(css, p, end)
+                    continue
+                }
+                if c == '(' { depth += 1 }
+                else if c == ')' { depth -= 1 }
+                p += 1
+            }
+            continue
+        }
+        if b == '[' {
+            if matches_ascii_at(css, p, "[data-theme='dark']")
+                || matches_ascii_at(css, p, "[data-theme=\"dark\"]")
+                || matches_ascii_at(css, p, "[data-theme=dark]")
+                || matches_ascii_at(css, p, "[data-md-color-scheme='slate']")
+                || matches_ascii_at(css, p, "[data-md-color-scheme=\"slate\"]")
+                || matches_ascii_at(css, p, "[data-md-color-scheme=slate]")
+            {
+                return true
             }
         }
-        if allow_fallback {
-            return builtin_admonition_svg(canon)
+        if b == '.' && matches_ascii_at(css, p, ".dark") {
+            let after = p + 5
+            if after >= end || !is_ident_tail_byte(css.byte(after)) {
+                return true
+            }
         }
+        p += 1
     }
-    .None
+    false
 }
 
-/// Crisp vector SVG for Astro Starlight / Expressive Code `.frame.is-terminal > .header` 3 dots.
-pub fn expressive_code_terminal_dots_svg() -> str {
-    "<span class=\"dtp-ec-dots\"><svg viewBox=\"0 0 36 10\" width=\"27\" height=\"7.5\"><circle cx=\"5\" cy=\"5\" r=\"3.3\" fill=\"#cbd5e1\"/><circle cx=\"17\" cy=\"5\" r=\"3.3\" fill=\"#cbd5e1\"/><circle cx=\"29\" cy=\"5\" r=\"3.3\" fill=\"#cbd5e1\"/></svg></span>"
+priv fn is_ident_tail_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_'
+}
+
+/// Classifies a single comma-separated selector branch for root variable collection:
+///   2 = explicit light-mode root (`:root[data-theme=light]`, `[data-theme='light']`, `[data-md-color-scheme=default]`)
+///   1 = generic root (`:root`, `html`, `body`, `*`, `:host`, `:where(:root)`, `:root:not([data-theme='dark'])`)
+///   0 = non-root or dark selector
+priv fn classify_root_selector_branch(branch: str) -> u8 {
+    let t = branch.trim()
+    if t.is_empty() {
+        return 0u8
+    }
+    if selector_branch_is_dark(t, 0, t.len()) {
+        return 0u8
+    }
+    // Reject descendant/child combinators targeting a sub-element (e.g. `:root .foo`)
+    let n = t.len()
+    let p = 0u64
+    let paren = 0u64
+    let brack = 0u64
+    while p < n {
+        let c = t.byte(p)
+        if c == '"' || c == '\'' {
+            p = skip_css_string(t, p, n)
+            continue
+        }
+        if c == '(' { paren += 1 }
+        else if c == ')' && paren > 0 { paren -= 1 }
+        else if c == '[' { brack += 1 }
+        else if c == ']' && brack > 0 { brack -= 1 }
+        else if paren == 0 && brack == 0 && (is_ascii_ws(c) || c == '>' || c == '+' || c == '~') {
+            return 0u8
+        }
+        p += 1
+    }
+
+    let low = std.text.ascii_lower_str(t)
+    if low == ":root[data-theme=light]"
+        || low == ":root[data-theme='light']"
+        || low == ":root[data-theme=\"light\"]"
+        || low == "html[data-theme=light]"
+        || low == "html[data-theme='light']"
+        || low == "html[data-theme=\"light\"]"
+        || low == "[data-theme=light]"
+        || low == "[data-theme='light']"
+        || low == "[data-theme=\"light\"]"
+        || low == "[data-md-color-scheme=default]"
+        || low == "[data-md-color-scheme='default']"
+        || low == "[data-md-color-scheme=\"default\"]"
+        || low == ":root[data-md-color-scheme=default]"
+        || low == ":root[data-md-color-scheme='default']"
+        || low == ":root[data-md-color-scheme=\"default\"]"
+        || low == "body[data-md-color-scheme=default]"
+        || low == "body[data-md-color-scheme='default']"
+        || low == "body[data-md-color-scheme=\"default\"]"
+    {
+        return 2u8
+    }
+    if low == ":root"
+        || low == "html"
+        || low == "body"
+        || low == "*"
+        || low == ":host"
+        || low == ":where(:root)"
+        || low == ":where(html)"
+        || low == ":root:not([data-theme='dark'])"
+        || low == ":root:not([data-theme=\"dark\"])"
+        || low == ":root:not([data-theme=dark])"
+        || low == ":root:not(.dark)"
+        || low == "html:not(.dark)"
+        || low == "html.light"
+        || low == ":root.light"
+    {
+        return 1u8
+    }
+    0u8
+}
+
+/// Scans a CSS declaration list `css[start..end]`, invoking `on_decl` logic cleanly while
+/// skipping comments and string literals (so `;charset=utf-8,` inside `url('...')` stays intact).
+priv fn parse_css_declarations(css: str, start: u64, end: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let p = start
+    while p < end {
+        // Skip leading whitespace, comments, semicolons
+        while p < end {
+            let b = css.byte(p)
+            if is_ascii_ws(b) || b == ';' {
+                p += 1
+                continue
+            }
+            if b == '/' && p + 1 < end && css.byte(p + 1) == '*' {
+                p = skip_css_comment(css, p, end)
+                continue
+            }
+            break
+        }
+        if p >= end {
+            break
+        }
+        let name_start = p
+        let colon = 0u64
+        let found_colon = false
+        while p < end {
+            let b = css.byte(p)
+            if b == '/' && p + 1 < end && css.byte(p + 1) == '*' {
+                p = skip_css_comment(css, p, end)
+                continue
+            }
+            if b == '"' || b == '\'' {
+                p = skip_css_string(css, p, end)
+                continue
+            }
+            if b == ':' {
+                colon = p
+                found_colon = true
+                p += 1
+                break
+            }
+            if b == ';' || b == '}' {
+                break
+            }
+            p += 1
+        }
+        if !found_colon {
+            if p < end && css.byte(p) == ';' {
+                p += 1
+            }
+            continue
+        }
+        let val_start = p
+        while p < end {
+            let b = css.byte(p)
+            if b == '/' && p + 1 < end && css.byte(p + 1) == '*' {
+                p = skip_css_comment(css, p, end)
+                continue
+            }
+            if b == '"' || b == '\'' {
+                p = skip_css_string(css, p, end)
+                continue
+            }
+            if b == ';' || b == '}' {
+                break
+            }
+            p += 1
+        }
+        let prop_name = css[name_start..colon].trim()
+        let prop_val = strip_important(css[val_start..p].trim())
+        if !prop_name.is_empty() && !prop_val.is_empty() {
+            out.push((prop_name, prop_val))
+        }
+        if p < end && css.byte(p) == ';' {
+            p += 1
+        }
+    }
+    out
+}
+
+/// Strips CSS comments from a selector slice and splits top-level comma-separated branches.
+priv fn strip_css_comments_str(s: str) -> str {
+    if !s.contains("/*") {
+        return s.trim()
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let p = 0u64
+    let run_start = 0u64
+    while p < n {
+        let b = s.byte(p)
+        if b == '"' || b == '\'' {
+            p = skip_css_string(s, p, n)
+            continue
+        }
+        if b == '/' && p + 1 < n && s.byte(p + 1) == '*' {
+            if p > run_start {
+                out.push_str(s[run_start..p])
+            }
+            p = skip_css_comment(s, p, n)
+            run_start = p
+            continue
+        }
+        p += 1
+    }
+    if run_start < n {
+        out.push_str(s[run_start..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+priv fn split_css_selector_branches(css: str, sel_start: u64, sel_end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let bstart = sel_start
+    let p = sel_start
+    let paren_depth = 0u64
+    let bracket_depth = 0u64
+    while p <= sel_end {
+        let at_split = p == sel_end
+        if !at_split {
+            let b = css.byte(p)
+            if b == '\\' && p + 1 < sel_end {
+                p += 2
+                continue
+            }
+            if b == '/' && p + 1 < sel_end && css.byte(p + 1) == '*' {
+                p = skip_css_comment(css, p, sel_end)
+                continue
+            }
+            if b == '"' || b == '\'' {
+                p = skip_css_string(css, p, sel_end)
+                continue
+            }
+            if b == '(' { paren_depth += 1; p += 1; continue }
+            if b == ')' && paren_depth > 0 { paren_depth -= 1; p += 1; continue }
+            if b == '[' { bracket_depth += 1; p += 1; continue }
+            if b == ']' && bracket_depth > 0 { bracket_depth -= 1; p += 1; continue }
+            if b == ',' && paren_depth == 0 && bracket_depth == 0 {
+                at_split = true
+            }
+        }
+        if at_split {
+            let raw = strip_css_comments_str(css[bstart..p])
+            if !raw.is_empty() {
+                out.push(raw)
+            }
+            bstart = p + 1
+        }
+        p += 1
+    }
+    out
+}
+
+/// Records light-mode root custom properties (`--*`) from a leaf rule if any comma-separated
+/// selector branch is a light-mode root selector (`:root`, `html`, `[data-theme=light]`, etc.).
+pub fn record_root_vars_from_rule(
+    mut engine: CssPseudoEngine,
+    css: str,
+    sel_start: u64,
+    sel_end: u64,
+    decl_start: u64,
+    decl_end: u64,
+) {
+    let best_prio = 0u8
+    for br in split_css_selector_branches(css, sel_start, sel_end) {
+        let pr = classify_root_selector_branch(br)
+        if pr > best_prio {
+            best_prio = pr
+        }
+    }
+    if best_prio == 0u8 {
+        return
+    }
+    for (name, val) in parse_css_declarations(css, decl_start, decl_end) {
+        if name.starts_with("--") {
+            let lowered = lower_css_colors_in_value(val)
+            let folded = if contains_ascii_ci(lowered, "calc(") {
+                match try_lower_css_calc_at(lowered, 0, 0, lowered.len(), engine.root_vars) {
+                    .Some((res, next_p)) if next_p == lowered.len() => res
+                    _ => lowered
+                }
+            } else {
+                lowered
+            }
+            CssPseudoEngine.insert_root_var(mut engine, name, folded, best_prio)
+        }
+    }
+}
+
+/// Strips `:before` / `::before` from a single selector branch. Returns `.None` if the branch
+/// is not a light-mode `:before` / `::before` selector (or contains interactive/non-print pseudos).
+priv fn strip_before_from_branch(branch: str) -> Option<str> {
+    let t = branch.trim()
+    let n = t.len()
+    if n < 7 {
+        return .None
+    }
+    if selector_branch_is_dark(t, 0, n) {
+        return .None
+    }
+    let found_before = false
+    let out = std.bytes.Bytes.with_capacity(n)
+    let p = 0u64
+    let paren = 0u64
+    let brack = 0u64
+    while p < n {
+        let b = t.byte(p)
+        if b == '\\' && p + 1 < n {
+            out.push_byte(b)
+            out.push_byte(t.byte(p + 1))
+            p += 2
+            continue
+        }
+        if b == '/' && p + 1 < n && t.byte(p + 1) == '*' {
+            p = skip_css_comment(t, p, n)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let next_p = skip_css_string(t, p, n)
+            out.push_str(t[p..next_p])
+            p = next_p
+            continue
+        }
+        if b == '(' { paren += 1; out.push_byte(b); p += 1; continue }
+        if b == ')' && paren > 0 { paren -= 1; out.push_byte(b); p += 1; continue }
+        if b == '[' { brack += 1; out.push_byte(b); p += 1; continue }
+        if b == ']' && brack > 0 { brack -= 1; out.push_byte(b); p += 1; continue }
+        if b == ':' && paren == 0 && brack == 0 {
+            let is_double = p + 1 < n && t.byte(p + 1) == ':'
+            let id_start = if is_double { p + 2 } else { p + 1 }
+            let id_end = id_start
+            while id_end < n && is_ident_tail_byte(t.byte(id_end)) {
+                id_end += 1
+            }
+            let pname = t[id_start..id_end]
+            if eq_ascii_ci(pname, "before") {
+                found_before = true
+                p = id_end
+                continue
+            }
+            if eq_ascii_ci(pname, "after")
+                || eq_ascii_ci(pname, "hover")
+                || eq_ascii_ci(pname, "focus")
+                || eq_ascii_ci(pname, "focus-visible")
+                || eq_ascii_ci(pname, "focus-within")
+                || eq_ascii_ci(pname, "active")
+            {
+                return .None
+            }
+            if is_double {
+                return .None
+            }
+        }
+        out.push_byte(b)
+        p += 1
+    }
+    if !found_before {
+        return .None
+    }
+    let clean = std.bytes.Bytes.into_str_lossy(move out).trim()
+    if clean.is_empty() || clean == "*" {
+        return .None
+    }
+    .Some(clean)
+}
+
+/// Parses a `::before` rule's declaration block into a compact `PseudoDecl`.
+priv fn parse_pseudo_decl(css: str, decl_start: u64, decl_end: u64) -> Option<PseudoDecl> {
+    let local_vars: Vec<(str, str)> = []
+    let mask_expr = ""
+    let bg_expr = ""
+    let bg_color_expr = ""
+    let fg_color_expr = ""
+    let opacity_expr = ""
+    let width_expr = ""
+    let height_expr = ""
+    let hidden = false
+    let has_svg_direct = false
+    let has_var_image = false
+
+    for (raw_name, val) in parse_css_declarations(css, decl_start, decl_end) {
+        if raw_name.starts_with("--") {
+            let val_has_svg = contains_ascii_ci(val, "image/svg+xml")
+            let val_has_var = contains_ascii_ci(val, "var(")
+            if val_has_svg || val_has_var || contains_ascii_ci(val, "url(") {
+                if val_has_svg {
+                    has_svg_direct = true
+                }
+                local_vars.push((raw_name.clone(), val.clone()))
+            }
+            continue
+        }
+        let name = std.text.ascii_lower_str(raw_name)
+        if name == "mask-image" || name == "-webkit-mask-image" || name == "mask" || name == "-webkit-mask" {
+            if eq_ascii_ci(val, "none") {
+                mask_expr = "none"
+            } else if contains_ascii_ci(val, "url(") || contains_ascii_ci(val, "var(") {
+                mask_expr = val.clone()
+                if contains_ascii_ci(val, "image/svg+xml") {
+                    has_svg_direct = true
+                }
+                if contains_ascii_ci(val, "var(") {
+                    has_var_image = true
+                }
+            }
+        } else if name == "background-image" || name == "background" {
+            if contains_ascii_ci(val, "image/svg+xml") || contains_ascii_ci(val, "var(") {
+                if contains_ascii_ci(val, "image/svg+xml") {
+                    bg_expr = val.clone()
+                    has_svg_direct = true
+                } else if contains_ascii_ci(val, "var(") {
+                    // Record both bg_expr (in case var resolves to url(svg)) and bg_color_expr (in case it's a color)
+                    bg_expr = val.clone()
+                    has_var_image = true
+                    if !contains_ascii_ci(val, "no-repeat") && !contains_ascii_ci(val, "gradient(") {
+                        bg_color_expr = val.clone()
+                    }
+                }
+            } else if name == "background" && !contains_ascii_ci(val, "url(") && !contains_ascii_ci(val, "gradient(") {
+                bg_color_expr = val.clone()
+            }
+        } else if name == "background-color" {
+            bg_color_expr = val.clone()
+        } else if name == "color" {
+            fg_color_expr = val.clone()
+        } else if name == "opacity" {
+            opacity_expr = val.clone()
+        } else if name == "width" {
+            width_expr = val.clone()
+        } else if name == "height" {
+            height_expr = val.clone()
+        } else if name == "display" && eq_ascii_ci(val, "none") {
+            hidden = true
+        } else if name == "content" && eq_ascii_ci(val, "none") {
+            hidden = true
+        }
+    }
+
+    let color_expr = if !bg_color_expr.is_empty() { bg_color_expr } else { fg_color_expr }
+    let interesting = has_svg_direct
+        || has_var_image
+        || !local_vars.is_empty()
+        || !color_expr.is_empty()
+        || !opacity_expr.is_empty()
+        || !width_expr.is_empty()
+        || !height_expr.is_empty()
+        || hidden
+    if !interesting {
+        return .None
+    }
+    .Some(PseudoDecl {
+        local_vars: move local_vars
+        mask_expr
+        bg_expr
+        color_expr
+        opacity_expr
+        width_expr
+        height_expr
+        hidden
+        has_svg_direct
+        has_var_image
+        can_supply_svg: has_svg_direct || has_var_image
+    })
+}
+
+/// Records any light-mode `:before` / `::before` rule into `engine` during the CSS scan.
+pub fn record_before_rule(
+    mut engine: CssPseudoEngine,
+    css: str,
+    sel_start: u64,
+    sel_end: u64,
+    decl_start: u64,
+    decl_end: u64,
+) {
+    if engine.rules.len() >= MAX_PSEUDO_RULES {
+        return
+    }
+    let clean_branches: Vec<str> = []
+    for br in split_css_selector_branches(css, sel_start, sel_end) {
+        if strip_before_from_branch(br) is .Some(stripped) {
+            clean_branches.push(stripped)
+        }
+    }
+    if clean_branches.is_empty() {
+        return
+    }
+    let .Some(decl) = parse_pseudo_decl(css, decl_start, decl_end) else {
+        return
+    }
+    let decl_idx = engine.decls.len()
+    engine.decls.push(move decl)
+
+    for br in clean_branches {
+        if engine.rules.len() >= MAX_PSEUDO_RULES {
+            break
+        }
+        let spec = compute_selector_specificity(br)
+        let compiled = compile_selectors([br.clone()])
+        if CompiledSelectorSet.is_empty(compiled) {
+            continue
+        }
+        let hint = extract_selector_leaf_hint(compiled)
+        let order = engine.rules.len().to_u32()
+        engine.rules.push(PseudoRuleRef {
+            selector: move compiled
+            specificity: spec
+            order
+            decl_idx
+            hint: move hint
+        })
+    }
+}
+
+priv fn push_index_entry(mut m: Map<str, Vec<u64>>, key: str, rule_idx: u64) {
+    if m.lookup(key) is .Some(existing) {
+        let next: Vec<u64> = []
+        for x in existing {
+            next.push(x)
+        }
+        next.push(rule_idx)
+        m.insert(key.clone(), move next)
+    } else {
+        m.insert(key.clone(), [rule_idx])
+    }
+}
+
+/// Finalizes the pseudo-icon engine after CSS sanitization finishes: determines which rules can
+/// actually resolve to an SVG data URI (directly or via `root_vars`/local vars) and builds the
+/// O(1) rightmost-compound dispatch index.
+pub fn CssPseudoEngine.finalize(mut engine: CssPseudoEngine) {
+    if engine.finalized {
+        return
+    }
+    engine.finalized = true
+
+    // Collect all custom property names known to hold or chain to an SVG data URI
+    let svg_var_list: Vec<str> = []
+    let svg_var_seen = Set.new<str>()
+    for k in engine.root_svg_var_names {
+        if !svg_var_seen.contains(k) {
+            svg_var_seen.insert(k.clone())
+            svg_var_list.push(k.clone())
+        }
+    }
+    for d in engine.decls {
+        for (lk, lv) in d.local_vars {
+            if contains_ascii_ci(lv, "image/svg+xml") && !svg_var_seen.contains(lk) {
+                svg_var_seen.insert(lk.clone())
+                svg_var_list.push(lk.clone())
+            }
+        }
+    }
+    // 2nd pass to catch indirect `--a: var(--b)` chains in root_vars
+    let direct_count = svg_var_list.len()
+    for (k, v) in engine.root_var_ref_entries {
+        if !svg_var_seen.contains(k) {
+            for si in 0..direct_count {
+                if v.contains(svg_var_list[si]) {
+                    svg_var_seen.insert(k.clone())
+                    svg_var_list.push(k.clone())
+                    break
+                }
+            }
+        }
+    }
+
+    let any_svg_rule = false
+    for i in 0..engine.decls.len() {
+        let can = engine.decls[i].has_svg_direct
+        if !can && engine.decls[i].has_var_image {
+            let expr = if !engine.decls[i].mask_expr.is_empty() {
+                engine.decls[i].mask_expr.clone()
+            } else {
+                engine.decls[i].bg_expr.clone()
+            }
+            for sv in svg_var_list {
+                if expr.contains(sv) {
+                    can = true
+                    break
+                }
+            }
+        }
+        engine.decls[i].can_supply_svg = can
+        if can {
+            any_svg_rule = true
+        }
+    }
+
+    if !any_svg_rule {
+        engine.has_any_rules = false
+        return
+    }
+
+    let seen_attr_names = Set.new<str>()
+    for ridx in 0..engine.rules.len() {
+        let h = engine.rules[ridx].hint
+        if h.has_attr_exact && !h.attr_name.is_empty() {
+            let exact_key = "${h.attr_name}\0${h.attr_exact_val}"
+            push_index_entry(mut engine.rules_by_attr_exact, exact_key, ridx)
+            if !seen_attr_names.contains(h.attr_name) {
+                seen_attr_names.insert(h.attr_name.clone())
+                engine.indexed_attr_names.push(h.attr_name.clone())
+            }
+        } else if !h.class_name.is_empty() {
+            push_index_entry(mut engine.rules_by_class, h.class_name.clone(), ridx)
+        } else if !h.attr_name.is_empty() {
+            push_index_entry(mut engine.rules_by_attr, h.attr_name.clone(), ridx)
+            if !seen_attr_names.contains(h.attr_name) {
+                seen_attr_names.insert(h.attr_name.clone())
+                engine.indexed_attr_names.push(h.attr_name.clone())
+            }
+        } else if !h.tag_lower.is_empty() {
+            push_index_entry(mut engine.rules_by_tag, h.tag_lower.clone(), ridx)
+        } else {
+            engine.wildcard_rules.push(ridx)
+        }
+    }
+    engine.has_any_rules = !engine.rules.is_empty()
+}
+
+/// Expands `var(--name[, fallback])` recursively against `:root` custom properties only.
+pub fn resolve_root_vars_only(expr: str, root_vars: Map<str, str>) -> str {
+    let empty_local = Map.new<str, str>()
+    resolve_css_vars_depth(expr, empty_local, root_vars, 0)
+}
+
+/// Recursively expands `var(--name[, fallback])` against `local_vars` then `root_vars`.
+priv fn resolve_css_vars_depth(
+    expr: str,
+    local_vars: Map<str, str>,
+    root_vars: Map<str, str>,
+    depth: u64,
+) -> str {
+    if depth >= MAX_VAR_DEPTH || !contains_ascii_ci(expr, "var(") {
+        return expr.clone()
+    }
+    let n = expr.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let i = 0u64
+    let run_start = 0u64
+    while i + 4 < n {
+        let b = expr.byte(i)
+        if b == '"' || b == '\'' {
+            i = skip_css_string(expr, i, n)
+            continue
+        }
+        if (b == 'v' || b == 'V') && matches_ascii_at(expr, i, "var(") {
+            // Find matching closing paren
+            let p = i + 4
+            let pdepth = 1u64
+            let comma_pos = 0u64
+            let has_comma = false
+            while p < n && pdepth > 0 {
+                let c = expr.byte(p)
+                if c == '"' || c == '\'' {
+                    p = skip_css_string(expr, p, n)
+                    continue
+                }
+                if c == '(' {
+                    pdepth += 1
+                } else if c == ')' {
+                    pdepth -= 1
+                    if pdepth == 0 {
+                        break
+                    }
+                } else if c == ',' && pdepth == 1 && !has_comma {
+                    comma_pos = p
+                    has_comma = true
+                }
+                p += 1
+            }
+            if p < n && expr.byte(p) == ')' {
+                let name_end = if has_comma { comma_pos } else { p }
+                let var_name = expr[(i + 4)..name_end].trim()
+                let resolved_opt: Option<str> = if local_vars.lookup(var_name) is .Some(lv) {
+                    .Some(lv)
+                } else if root_vars.lookup(var_name) is .Some(rv) {
+                    .Some(rv)
+                } else if has_comma {
+                    .Some(expr[(comma_pos + 1)..p].trim())
+                } else {
+                    .None
+                }
+                if resolved_opt is .Some(raw_rep) {
+                    if i > run_start {
+                        out.push_str(expr[run_start..i])
+                    }
+                    let expanded = resolve_css_vars_depth(raw_rep, local_vars, root_vars, depth + 1)
+                    out.push_str(expanded)
+                    i = p + 1
+                    run_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if run_start < n {
+        out.push_str(expr[run_start..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parses a CSS length expression (`1em`, `1.2rem`, `16px`, `0.56rem`, `12pt`) into pixels.
+priv fn parse_icon_css_len_px(raw: str) -> Option<f64> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t.is_empty() || t == "auto" || t == "none" || t.contains("%") || t.contains("calc(") {
+        return .None
+    }
+    if t.ends_with("rem") {
+        let .Some(v) = parse_f64_opt(t[0..(t.len() - 3)]) else { return .None }
+        if v <= 0.0 { return .None }
+        return .Some(v * 12.5)
+    }
+    if t.ends_with("em") {
+        let .Some(v) = parse_f64_opt(t[0..(t.len() - 2)]) else { return .None }
+        if v <= 0.0 { return .None }
+        return .Some(v * 11.2)
+    }
+    if t.ends_with("px") {
+        let .Some(v) = parse_f64_opt(t[0..(t.len() - 2)]) else { return .None }
+        if v <= 0.0 { return .None }
+        return .Some(v)
+    }
+    if t.ends_with("pt") {
+        let .Some(v) = parse_f64_opt(t[0..(t.len() - 2)]) else { return .None }
+        if v <= 0.0 { return .None }
+        return .Some(v * 1.3333)
+    }
+    .None
 }
 
 priv fn push_svg_tinted_rest(mut out: std.bytes.Bytes, svg: str, start: u64, end: u64, color: str) {
@@ -129,9 +925,15 @@ priv fn push_svg_tinted_rest(mut out: std.bytes.Bytes, svg: str, start: u64, end
 }
 
 /// Normalizes a preprocessed `<svg ...>...</svg>` root tag to exact pixel `width`/`height`
-/// (preserving `viewBox` aspect ratio for non-square icons like `firebase.json`), adds `css_class`,
-/// and optionally tints monochrome mask icons (`tint_color`).
-priv fn normalize_icon_svg(svg: str, css_class: str, icon_h_px: u64, tint_color: Option<str>) -> str {
+/// (honoring CSS `width`/`height` and `viewBox` aspect ratio), sets `css_class`, and optionally
+/// tints monochrome mask icons (`tint_color`).
+priv fn normalize_icon_svg_sized(
+    svg: str,
+    css_class: str,
+    explicit_w: Option<f64>,
+    explicit_h: Option<f64>,
+    tint_color: Option<str>,
+) -> str {
     let n = svg.len()
     let gt_opt = find_svg_tag_gt(svg, 0, n)
     let .Some(gt) = gt_opt else {
@@ -145,23 +947,14 @@ priv fn normalize_icon_svg(svg: str, css_class: str, icon_h_px: u64, tint_color:
     let attr_str = if inner_end > 4 { svg[4..inner_end].clone() } else { "" }
     let attrs = parse_svg_tag_attrs(attr_str)
 
-    let icon_w_px = icon_h_px
+    let ratio_opt: Option<f64> = .None
     let has_fill = false
     let has_stroke = false
     for a in attrs {
         if a.name_lower == "viewbox" {
             if parse_svg_viewbox(a.value) is .Some((_, _, vbw, vbh)) {
                 if vbh > 0.0 && vbw > 0.0 {
-                    let ratio = vbw / vbh
-                    let w_calc = (icon_h_px.to_f64() * ratio + 0.5).to_u64()
-                    let max_w = icon_h_px * 4
-                    icon_w_px = if w_calc < icon_h_px {
-                        icon_h_px
-                    } else if w_calc > max_w {
-                        max_w
-                    } else {
-                        w_calc
-                    }
+                    ratio_opt = .Some(vbw / vbh)
                 }
             }
         } else if a.name_lower == "fill" {
@@ -170,6 +963,39 @@ priv fn normalize_icon_svg(svg: str, css_class: str, icon_h_px: u64, tint_color:
             has_stroke = true
         }
     }
+
+    let h_f = match explicit_h {
+        .Some(v) => std.f64.clamp(v, 6.0, 28.0)
+        .None => match explicit_w {
+            .Some(w) => match ratio_opt {
+                .Some(r) => std.f64.clamp(w / r, 6.0, 28.0)
+                .None => std.f64.clamp(w, 6.0, 28.0)
+            }
+            .None => 12.0
+        }
+    }
+    let w_f = match explicit_w {
+        .Some(w) => {
+            // If CSS gives a square box (e.g. `1em x 1em`) but SVG has a wider viewBox (e.g. `firebase.json`),
+            // preserve the SVG's aspect ratio when `bg` `contain` or `ratio > 1.25`
+            match ratio_opt {
+                .Some(r) => {
+                    if std.f64.abs(w - h_f) < 1.5 && r > 1.25 {
+                        std.f64.clamp(h_f * r, 6.0, 48.0)
+                    } else {
+                        std.f64.clamp(w, 6.0, 64.0)
+                    }
+                }
+                .None => std.f64.clamp(w, 6.0, 64.0)
+            }
+        }
+        .None => match ratio_opt {
+            .Some(r) => std.f64.clamp(h_f * r, 6.0, 64.0)
+            .None => h_f
+        }
+    }
+    let icon_w_px = (w_f + 0.5).to_u64()
+    let icon_h_px = (h_f + 0.5).to_u64()
 
     let out = std.bytes.Bytes.with_capacity(svg.len() + 64)
     out.push_str("<svg class=\"")
@@ -212,35 +1038,30 @@ priv fn normalize_icon_svg(svg: str, css_class: str, icon_h_px: u64, tint_color:
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// Extracts the inner URI of the first `url(...)` starting at or after `start` in `css[start..end]`,
-/// returning `(uri, next_pos_after_paren)`. Properly handles double-quoted, single-quoted, and
-/// unquoted `url(...)` values (including embedded `;charset=utf-8,` semicolons).
-priv fn extract_next_css_svg_data_url(css: str, start: u64, end: u64) -> Option<(str, u64)> {
-    let i = start
-    while i + 4 < end {
-        let b = css.byte(i)
-        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
-            i = skip_css_comment(css, i, end)
-            continue
-        }
-        if (b == 'u' || b == 'U') && matches_ascii_at(css, i, "url(") {
+/// Extracts the inner URI of the first `url("data:image/svg+xml...")` in `s`.
+priv fn extract_svg_data_url_from_str(s: str) -> Option<str> {
+    let n = s.len()
+    let i = 0u64
+    while i + 4 < n {
+        let b = s.byte(i)
+        if (b == 'u' || b == 'U') && matches_ascii_at(s, i, "url(") {
             let p = i + 4
-            while p < end && is_ascii_ws(css.byte(p)) {
+            while p < n && is_ascii_ws(s.byte(p)) {
                 p += 1
             }
-            if p >= end {
+            if p >= n {
                 return .None
             }
-            let q = css.byte(p)
+            let q = s.byte(p)
             let vstart = p
             let vend = p
             let after = p
             if q == '"' || q == '\'' {
                 p += 1
                 vstart = p
-                while p < end {
-                    let c = css.byte(p)
-                    if c == '\\' && p + 1 < end {
+                while p < n {
+                    let c = s.byte(p)
+                    if c == '\\' && p + 1 < n {
                         p += 2
                         continue
                     }
@@ -250,28 +1071,22 @@ priv fn extract_next_css_svg_data_url(css: str, start: u64, end: u64) -> Option<
                     p += 1
                 }
                 vend = p
-                if p < end && css.byte(p) == q {
-                    p += 1
-                }
-                while p < end && is_ascii_ws(css.byte(p)) {
-                    p += 1
-                }
-                if p < end && css.byte(p) == ')' {
-                    p += 1
-                }
+                if p < n && s.byte(p) == q { p += 1 }
+                while p < n && is_ascii_ws(s.byte(p)) { p += 1 }
+                if p < n && s.byte(p) == ')' { p += 1 }
                 after = p
             } else {
                 vstart = p
-                while p < end && css.byte(p) != ')' {
+                while p < n && s.byte(p) != ')' {
                     p += 1
                 }
                 vend = p
-                after = if p < end { p + 1 } else { p }
+                after = if p < n { p + 1 } else { p }
             }
             if vend > vstart {
-                let raw_uri = css[vstart..vend].trim()
+                let raw_uri = s[vstart..vend].trim()
                 if matches_ascii_at(raw_uri, 0, "data:image/svg+xml") {
-                    return .Some((raw_uri, after))
+                    return .Some(raw_uri)
                 }
             }
             i = after
@@ -282,253 +1097,294 @@ priv fn extract_next_css_svg_data_url(css: str, start: u64, end: u64) -> Option<
     .None
 }
 
-/// Unescapes CSS backslash escapes inside an attribute value (e.g. `package\.json` -> `package.json`).
-priv fn unescape_css_attr_value(raw: str) -> str {
-    if !raw.contains("\\") {
-        return raw.clone()
+priv fn is_non_content_icon_tag(tag_lower: str) -> bool {
+    tag_lower == "button"
+        || tag_lower == "input"
+        || tag_lower == "select"
+        || tag_lower == "textarea"
+        || tag_lower == "option"
+        || tag_lower == "th"
+        || tag_lower == "svg"
+        || tag_lower == "img"
+        || tag_lower == "pre"
+        || tag_lower == "code"
+        || tag_lower == "script"
+        || tag_lower == "style"
+}
+
+/// Evaluates all matching `:before` / `::before` CSS rules for `node_id` in exact CSS3
+/// specificity + source order, resolves CSS custom properties & CSS4/5 tint colors, and returns
+/// `<span class="dtp-css-icon"><svg ...>...</svg></span>` if a vector SVG icon applies.
+pub fn CssPseudoEngine.materialize_before_icon(
+    engine: CssPseudoEngine,
+    tree: bloodpdf.DomTree,
+    node_id: u32,
+    tag_lower: str,
+    cls_opt: Option<str>,
+) -> Option<str> {
+    if !engine.has_any_rules || is_non_content_icon_tag(tag_lower) {
+        return .None
     }
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let n = raw.len()
-    let i = 0u64
-    while i < n {
-        let c = raw.byte(i)
-        if c == '\\' && i + 1 < n {
-            out.push_byte(raw.byte(i + 1))
-            i += 2
+
+    // O(1) candidate gathering from rightmost-compound dispatch tables
+    let candidates: Vec<u64> = []
+    for r in engine.wildcard_rules {
+        candidates.push(r)
+    }
+    if engine.rules_by_tag.lookup(tag_lower) is .Some(tag_rules) {
+        for r in tag_rules {
+            candidates.push(r)
+        }
+    }
+    if cls_opt is .Some(cls) && !cls.is_empty() && !engine.rules_by_class.is_empty() {
+        let pos = 0u64
+        let n = cls.len()
+        while pos < n {
+            while pos < n && is_ascii_ws(cls.byte(pos)) { pos += 1 }
+            let start = pos
+            while pos < n && !is_ascii_ws(cls.byte(pos)) { pos += 1 }
+            if pos > start {
+                if engine.rules_by_class.lookup(cls[start..pos]) is .Some(cls_rules) {
+                    for r in cls_rules {
+                        candidates.push(r)
+                    }
+                }
+            }
+        }
+    }
+    for aname in engine.indexed_attr_names {
+        if bloodpdf.DomTree.node_get_attr(tree, node_id, aname) is .Some(aval) {
+            if engine.rules_by_attr.lookup(aname) is .Some(arules) {
+                for r in arules {
+                    candidates.push(r)
+                }
+            }
+            let exact_key = "$aname\0$aval"
+            if engine.rules_by_attr_exact.lookup(exact_key) is .Some(erules) {
+                for r in erules {
+                    candidates.push(r)
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return .None
+    }
+
+    // Fast-reject: if NO candidate rule can possibly supply an SVG image, skip selector matching
+    let any_svg_candidate = for ridx in candidates {
+        let didx = engine.rules[ridx].decl_idx
+        if engine.decls[didx].can_supply_svg {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_svg_candidate {
+        return .None
+    }
+
+    // Evaluate matching rules
+    let matched: Vec<u64> = []
+    for ridx in candidates {
+        // Deduplicate if an element had repeated class tokens
+        let already = for m in matched {
+            if m == ridx {
+                break true
+            }
         } else {
-            out.push_byte(c)
-            i += 1
+            false
+        }
+        if already {
+            continue
+        }
+        if matches_compiled_set(tree, node_id, engine.rules[ridx].selector, cls_opt) {
+            matched.push(ridx)
         }
     }
-    std.bytes.Bytes.into_str_lossy(move out)
+    if matched.is_empty() {
+        return .None
+    }
+
+    // Insertion-sort matched rules by (specificity ASC, source order ASC) for true CSS cascade
+    let mlen = matched.len()
+    for i in 1..mlen {
+        let key_idx = matched[i]
+        let key_spec = engine.rules[key_idx].specificity
+        let key_ord = engine.rules[key_idx].order
+        let j = i
+        while j > 0 {
+            let prev_idx = matched[j - 1]
+            let ps = engine.rules[prev_idx].specificity
+            let po = engine.rules[prev_idx].order
+            if ps > key_spec || (ps == key_spec && po > key_ord) {
+                matched[j] = prev_idx
+                j -= 1
+            } else {
+                break
+            }
+        }
+        matched[j] = key_idx
+    }
+
+    // Cascade all properties
+    let local_vars = Map.new<str, str>()
+    let mask_expr = ""
+    let bg_expr = ""
+    let color_expr = ""
+    let opacity_expr = ""
+    let width_expr = ""
+    let height_expr = ""
+    let hidden = false
+
+    for ridx in matched {
+        let d = engine.decls[engine.rules[ridx].decl_idx]
+        for (lk, lv) in d.local_vars {
+            local_vars.insert(lk.clone(), lv.clone())
+        }
+        if !d.mask_expr.is_empty() {
+            mask_expr = d.mask_expr.clone()
+        }
+        if !d.bg_expr.is_empty() {
+            bg_expr = d.bg_expr.clone()
+        }
+        if !d.color_expr.is_empty() {
+            color_expr = d.color_expr.clone()
+        }
+        if !d.opacity_expr.is_empty() {
+            opacity_expr = d.opacity_expr.clone()
+        }
+        if !d.width_expr.is_empty() {
+            width_expr = d.width_expr.clone()
+        }
+        if !d.height_expr.is_empty() {
+            height_expr = d.height_expr.clone()
+        }
+        if d.hidden {
+            hidden = true
+        }
+    }
+    if hidden {
+        return .None
+    }
+
+    // Resolve mask-image (monochrome tinted) or background-image (full-color)
+    let use_mask = false
+    let data_uri_opt: Option<str> = .None
+    if !mask_expr.is_empty() && !eq_ascii_ci(mask_expr, "none") {
+        let resolved_mask = resolve_css_vars_depth(mask_expr, local_vars, engine.root_vars, 0)
+        if extract_svg_data_url_from_str(resolved_mask) is .Some(uri) {
+            data_uri_opt = .Some(uri)
+            use_mask = true
+        }
+    }
+    if data_uri_opt.is_none() && !bg_expr.is_empty() {
+        let resolved_bg = resolve_css_vars_depth(bg_expr, local_vars, engine.root_vars, 0)
+        if extract_svg_data_url_from_str(resolved_bg) is .Some(uri) {
+            data_uri_opt = .Some(uri)
+            use_mask = false
+        }
+    }
+    let .Some(data_uri) = data_uri_opt else {
+        return .None
+    }
+    let .Some(decoded_svg) = decode_svg_data_uri(data_uri) else {
+        return .None
+    }
+
+    // Compute tint color for CSS mask-image icons (resolving var(--*), hsl(), oklch(), color-mix(), opacity)
+    let tint_opt: Option<str> = if use_mask {
+        let op_opt: Option<f64> = if !opacity_expr.is_empty() {
+            let ro = resolve_css_vars_depth(opacity_expr, local_vars, engine.root_vars, 0)
+            parse_f64_opt(ro)
+        } else {
+            .None
+        }
+        let col_str = if !color_expr.is_empty() {
+            resolve_css_vars_depth(color_expr, local_vars, engine.root_vars, 0)
+        } else {
+            ""
+        }
+        if resolve_svg_tint_color(col_str, op_opt) is .Some(hex) {
+            .Some(hex)
+        } else {
+            .Some("#475569")
+        }
+    } else {
+        .None
+    }
+
+    let w_opt: Option<f64> = if !width_expr.is_empty() {
+        parse_icon_css_len_px(resolve_css_vars_depth(width_expr, local_vars, engine.root_vars, 0))
+    } else {
+        .None
+    }
+    let h_opt: Option<f64> = if !height_expr.is_empty() {
+        parse_icon_css_len_px(resolve_css_vars_depth(height_expr, local_vars, engine.root_vars, 0))
+    } else {
+        .None
+    }
+
+    let norm_svg = normalize_icon_svg_sized(decoded_svg, "dtp-css-svg", w_opt, h_opt, tint_opt)
+    .Some("<span class=\"dtp-css-icon\">$norm_svg</span>")
 }
 
-/// Extracts all light-mode `[data-title=...]:before` / `[data-title=...]::before` attribute
-/// values from selector list `css[sel_start..sel_end]`. Skips any selector branch referencing
-/// dark mode (`html.dark`, `.dark`, `[data-theme='dark']`, `slate`).
-priv fn extract_light_data_titles(css: str, sel_start: u64, sel_end: u64) -> Vec<str> {
-    let titles: Vec<str> = []
-    let bstart = sel_start
-    let p = sel_start
-    let paren_depth = 0u64
-    let bracket_depth = 0u64
+// ============================================================================
+// Default-Mode Built-In Admonition Fallback Icons (used ONLY when --includeSiteCss
+// is NOT set and no site stylesheet is present).
+// ============================================================================
 
-    while p <= sel_end {
-        let at_split = p == sel_end
-        if !at_split {
-            let b = css.byte(p)
-            if b == '/' && p + 1 < sel_end && css.byte(p + 1) == '*' {
-                p = skip_css_comment(css, p, sel_end)
-                continue
-            }
-            if b == '"' || b == '\'' {
-                p = skip_css_string(css, p, sel_end)
-                continue
-            }
-            if b == '(' {
-                paren_depth += 1
-                p += 1
-                continue
-            }
-            if b == ')' && paren_depth > 0 {
-                paren_depth -= 1
-                p += 1
-                continue
-            }
-            if b == '[' {
-                bracket_depth += 1
-                p += 1
-                continue
-            }
-            if b == ']' && bracket_depth > 0 {
-                bracket_depth -= 1
-                p += 1
-                continue
-            }
-            if b == ',' && paren_depth == 0 && bracket_depth == 0 {
-                at_split = true
-            }
-        }
-        if at_split {
-            if p > bstart
-                && !selector_contains_ascii_ci(css, bstart, p, "dark")
-                && !selector_contains_ascii_ci(css, bstart, p, "slate")
-                && selector_targets_pseudo_content(css, bstart, p)
-            {
-                let k = bstart
-                while k + 12 < p {
-                    let ck = css.byte(k)
-                    if ck == '/' && k + 1 < p && css.byte(k + 1) == '*' {
-                        k = skip_css_comment(css, k, p)
-                        continue
-                    }
-                    if ck == '[' && matches_ascii_at(css, k, "[data-title=") {
-                        let v = k + 12
-                        while v < p && is_ascii_ws(css.byte(v)) {
-                            v += 1
-                        }
-                        if v < p {
-                            let q = css.byte(v)
-                            if q == '"' || q == '\'' {
-                                let vstart = v + 1
-                                let vend = vstart
-                                while vend < p {
-                                    let vc = css.byte(vend)
-                                    if vc == '\\' && vend + 1 < p {
-                                        vend += 2
-                                        continue
-                                    }
-                                    if vc == q {
-                                        break
-                                    }
-                                    vend += 1
-                                }
-                                if vend > vstart {
-                                    let unesc = unescape_css_attr_value(css[vstart..vend].clone())
-                                    if !unesc.is_empty() {
-                                        titles.push(unesc)
-                                    }
-                                }
-                                k = vend + 1
-                                continue
-                            } else {
-                                let vstart = v
-                                let vend = vstart
-                                while vend < p {
-                                    let vc = css.byte(vend)
-                                    if vc == '\\' && vend + 1 < p {
-                                        vend += 2
-                                        continue
-                                    }
-                                    if vc == ']' || is_ascii_ws(vc) {
-                                        break
-                                    }
-                                    vend += 1
-                                }
-                                if vend > vstart {
-                                    let unesc = unescape_css_attr_value(css[vstart..vend].clone())
-                                    if !unesc.is_empty() {
-                                        titles.push(unesc)
-                                    }
-                                }
-                                k = vend + 1
-                                continue
-                            }
-                        }
-                    }
-                    k += 1
-                }
-            }
-            bstart = p + 1
-        }
-        p += 1
+priv fn canonical_admonition_kind(raw_kind: str) -> str {
+    let k = std.text.ascii_lower_str(raw_kind.trim())
+    match k {
+        "note" | "seealso" | "see-also" => "note"
+        "abstract" | "summary" | "tldr" => "abstract"
+        "info" | "todo" => "info"
+        "tip" | "hint" | "important" => "tip"
+        "success" | "check" | "done" => "success"
+        "question" | "help" | "faq" => "question"
+        "warning" | "caution" | "attention" => "warning"
+        "failure" | "fail" | "missing" => "failure"
+        "danger" | "error" => "danger"
+        "bug" => "bug"
+        "example" => "example"
+        "quote" | "cite" => "quote"
+        _ => k
     }
-    titles
 }
 
-/// Scans a single light-mode CSS rule (`css[sel_start..sel_end] { css[decl_start..decl_end] }`)
-/// for SVG data-URI icons and registers them in `reg`. Called from `push_sanitized_site_css`
-/// only for leaf rules whose declaration body contains `svg+xml`.
-pub fn extract_css_icons_from_rule(
-    mut reg: CssIconRegistry,
-    css: str,
-    sel_start: u64,
-    sel_end: u64,
-    decl_start: u64,
-    decl_end: u64,
-) {
-    // 1. VitePress / Shiki `[data-title=...]:before { --icon / background: url("data:image/svg+xml,...") }`
-    if reg.data_title_icons.len() < MAX_CSS_DATA_TITLE_ICONS
-        && selector_contains_ascii_ci(css, sel_start, sel_end, "data-title=")
-    {
-        let titles = extract_light_data_titles(css, sel_start, sel_end)
-        if !titles.is_empty() {
-            if extract_next_css_svg_data_url(css, decl_start, decl_end) is .Some((data_uri, _)) {
-                if decode_svg_data_uri(data_uri) is .Some(decoded_svg) {
-                    let norm_svg = normalize_icon_svg(decoded_svg, "dtp-tab-svg", 11u64, .None)
-                    for t in titles {
-                        if reg.data_title_icons.len() >= MAX_CSS_DATA_TITLE_ICONS {
-                            break
-                        }
-                        if !reg.data_title_icons.contains(t) {
-                            reg.data_title_icons.insert(t.clone(), norm_svg.clone())
-                        }
-                    }
-                }
-            }
-        }
+priv fn default_admonition_accent(kind: str) -> str {
+    match canonical_admonition_kind(kind) {
+        "note" | "info" => "#2563eb"
+        "abstract" => "#0284c7"
+        "tip" | "success" => "#059669"
+        "question" => "#0d9488"
+        "warning" => "#d97706"
+        "failure" | "danger" | "bug" => "#dc2626"
+        "example" => "#7c3aed"
+        "quote" => "#64748b"
+        _ => "#2563eb"
     }
+}
 
-    // 2. MkDocs Material / Zensical `--md-admonition-icon--<kind>: url('data:image/svg+xml...')`
-    if reg.admonition_icons.len() < MAX_CSS_ADMONITION_ICONS
-        && !selector_contains_ascii_ci(css, sel_start, sel_end, "dark")
-        && !selector_contains_ascii_ci(css, sel_start, sel_end, "slate")
-    {
-        let i = decl_start
-        let prefix = "--md-admonition-icon--"
-        let plen = prefix.len()
-        while i + plen < decl_end && reg.admonition_icons.len() < MAX_CSS_ADMONITION_ICONS {
-            let b = css.byte(i)
-            if b == '/' && i + 1 < decl_end && css.byte(i + 1) == '*' {
-                i = skip_css_comment(css, i, decl_end)
-                continue
-            }
-            if b == '"' || b == '\'' {
-                i = skip_css_string(css, i, decl_end)
-                continue
-            }
-            if b == '-' && matches_ascii_at(css, i, prefix) {
-                let kstart = i + plen
-                let kend = kstart
-                while kend < decl_end {
-                    let kc = css.byte(kend)
-                    let ok = (kc >= 'a' && kc <= 'z')
-                        || (kc >= 'A' && kc <= 'Z')
-                        || (kc >= '0' && kc <= '9')
-                        || kc == '-' || kc == '_'
-                    if !ok {
-                        break
-                    }
-                    kend += 1
-                }
-                let colon = kend
-                while colon < decl_end && is_ascii_ws(css.byte(colon)) {
-                    colon += 1
-                }
-                if kend > kstart && colon < decl_end && css.byte(colon) == ':' {
-                    let kind = std.text.ascii_lower_str(css[kstart..kend].clone())
-                    // Find end of this declaration (skipping strings so `;charset=utf-8,` is preserved)
-                    let dend = colon + 1
-                    while dend < decl_end {
-                        let dc = css.byte(dend)
-                        if dc == '/' && dend + 1 < decl_end && css.byte(dend + 1) == '*' {
-                            dend = skip_css_comment(css, dend, decl_end)
-                            continue
-                        }
-                        if dc == '"' || dc == '\'' {
-                            dend = skip_css_string(css, dend, decl_end)
-                            continue
-                        }
-                        if dc == ';' || dc == '}' {
-                            break
-                        }
-                        dend += 1
-                    }
-                    if !reg.admonition_icons.contains(kind) {
-                        if extract_next_css_svg_data_url(css, colon + 1, dend) is .Some((data_uri, _)) {
-                            if decode_svg_data_uri(data_uri) is .Some(decoded_svg) {
-                                let col = admonition_accent_color(kind)
-                                let norm_svg = normalize_icon_svg(decoded_svg, "dtp-admon-svg", 12u64, .Some(col))
-                                reg.admonition_icons.insert(kind, norm_svg)
-                                reg.has_md_admonition_icons = true
-                            }
-                        }
-                    }
-                    i = dend + 1
-                    continue
-                }
-            }
-            i += 1
-        }
+/// Built-in crisp vector SVG icon for default publication mode (when `--includeSiteCss` is off).
+pub fn builtin_default_admonition_icon_html(kind: str) -> Option<str> {
+    let canon = canonical_admonition_kind(kind)
+    let col = default_admonition_accent(canon)
+    let svg_opt: Option<str> = match canon {
+        "note" => .Some("<svg class=\"dtp-css-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z\"/></svg>")
+        "info" | "abstract" => .Some("<svg class=\"dtp-css-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9.5\"/><line x1=\"12\" y1=\"16\" x2=\"12\" y2=\"12\"/><circle cx=\"12\" cy=\"8.2\" r=\"0.8\" fill=\"$col\"/></svg>")
+        "tip" => .Some("<svg class=\"dtp-css-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2a7 7 0 0 0-4 12.7V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.3A7 7 0 0 0 12 2Z\"/><line x1=\"9.5\" y1=\"21\" x2=\"14.5\" y2=\"21\"/></svg>")
+        "success" => .Some("<svg class=\"dtp-css-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9.5\"/><polyline points=\"8 12.5 10.8 15.3 16.5 9.2\"/></svg>")
+        "question" => .Some("<svg class=\"dtp-css-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9.5\"/><path d=\"M9.2 9.2a3 3 0 0 1 5.6 1.2c0 2-2.8 2.4-2.8 4.2\"/><circle cx=\"12\" cy=\"17.5\" r=\"0.8\" fill=\"$col\"/></svg>")
+        "warning" => .Some("<svg class=\"dtp-css-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"12,2.5 22,20.5 2,20.5\"/><line x1=\"12\" y1=\"9.5\" x2=\"12\" y2=\"14.5\"/><circle cx=\"12\" cy=\"17.5\" r=\"0.8\" fill=\"$col\"/></svg>")
+        "danger" | "failure" | "bug" => .Some("<svg class=\"dtp-css-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polygon points=\"13,2 4,14 11.5,14 10.5,22 20,10 12.5,10\"/></svg>")
+        "example" => .Some("<svg class=\"dtp-css-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"8\" y1=\"6\" x2=\"20\" y2=\"6\"/><line x1=\"8\" y1=\"12\" x2=\"20\" y2=\"12\"/><line x1=\"8\" y1=\"18\" x2=\"20\" y2=\"18\"/><circle cx=\"4.5\" cy=\"6\" r=\"1\" fill=\"$col\"/><circle cx=\"4.5\" cy=\"12\" r=\"1\" fill=\"$col\"/><circle cx=\"4.5\" cy=\"18\" r=\"1\" fill=\"$col\"/></svg>")
+        "quote" => .Some("<svg class=\"dtp-css-svg\" viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"$col\"><path d=\"M5 7h5v6l-2.5 4H5.2l2-4H5V7zm9 0h5v6l-2.5 4h-2.3l2-4H14V7z\"/></svg>")
+        _ => .None
+    }
+    match svg_opt {
+        .Some(svg) => .Some("<span class=\"dtp-css-icon\">$svg</span>")
+        .None => .None
     }
 }

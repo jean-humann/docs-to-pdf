@@ -517,7 +517,7 @@ priv fn strip_origin_prefix(url: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn is_known_admonition_kind_token(tok: str) -> bool {
+priv fn is_default_admonition_kind_token(tok: str) -> bool {
     let k = std.text.ascii_lower_str(tok)
     match k {
         "note" | "abstract" | "summary" | "tldr" | "info" | "todo"
@@ -529,7 +529,8 @@ priv fn is_known_admonition_kind_token(tok: str) -> bool {
     }
 }
 
-priv fn detect_admonition_container_kind(tag: str, cls_opt: Option<str>, has_md_icons: bool) -> str {
+/// Used ONLY in default publication mode (when `--includeSiteCss` is off and no site CSS is loaded).
+priv fn detect_default_admonition_kind(tag: str, cls_opt: Option<str>) -> str {
     let is_div = eq_ascii_ci(tag, "div")
     let is_details = !is_div && eq_ascii_ci(tag, "details")
     if !is_div && !is_details {
@@ -541,7 +542,7 @@ priv fn detect_admonition_container_kind(tag: str, cls_opt: Option<str>, has_md_
         for tok in std.text.split_whitespace(cls) {
             if eq_ascii_ci(tok, "admonition") {
                 has_admon_cls = true
-            } else if found_kind.is_empty() && is_known_admonition_kind_token(tok) {
+            } else if found_kind.is_empty() && is_default_admonition_kind_token(tok) {
                 found_kind = std.text.ascii_lower_str(tok)
             }
         }
@@ -552,15 +553,82 @@ priv fn detect_admonition_container_kind(tag: str, cls_opt: Option<str>, has_md_
         }
         return ""
     }
-    // <details>: materialize Material/Sphinx admonition icons when kind/admonition class is present
-    // or when the site ships `--md-admonition-icon--*` (MkDocs Material / Zensical / FastAPI).
     if !found_kind.is_empty() {
         return found_kind
     }
-    if has_admon_cls || has_md_icons {
+    if has_admon_cls {
         return "note"
     }
     ""
+}
+
+/// Streams an HTML `class="..."` attribute value into `out`, encoding any non-CSS3-ident class
+/// tokens (e.g. Tailwind `x:flex`, `2xl:grid-cols-2`, `start-0.5`) via `push_encoded_css_class_token`
+/// when `encode_classes` is enabled.
+priv fn push_html_class_attr_value(mut out: std.bytes.Bytes, raw: str, encode_classes: bool) {
+    if !encode_classes {
+        push_escaped_html_attr(mut out, raw)
+        return
+    }
+    let n = raw.len()
+    let pos = 0u64
+    let emitted = 0u64
+    while pos < n {
+        while pos < n && is_ascii_ws(raw.byte(pos)) {
+            pos += 1
+        }
+        let start = pos
+        while pos < n && !is_ascii_ws(raw.byte(pos)) {
+            pos += 1
+        }
+        if pos > start {
+            if emitted > 0 {
+                out.push_byte(' ')
+            }
+            let tok = raw[start..pos]
+            if needs_css_class_encoding(tok) {
+                push_encoded_css_class_token(mut out, tok)
+            } else {
+                push_escaped_html_attr(mut out, tok)
+            }
+            emitted += 1
+        }
+    }
+}
+
+/// Rewrites any `class="..."` attribute inside a pre-serialized opening-tag attribute fragment
+/// (such as `<html ...>` or `<body ...>`) when escaped CSS class lowering is active.
+priv fn push_encoded_tag_attrs(mut out: std.bytes.Bytes, attrs_frag: str, encode_classes: bool) {
+    if !encode_classes || !contains_ascii_ci(attrs_frag, "class=") {
+        out.push_str(attrs_frag)
+        return
+    }
+    let n = attrs_frag.len()
+    let i = 0u64
+    let run_start = 0u64
+    while i + 7 < n {
+        if (attrs_frag.byte(i) == 'c' || attrs_frag.byte(i) == 'C')
+            && matches_ascii_at(attrs_frag, i, "class=\"")
+            && (i == 0 || is_ascii_ws(attrs_frag.byte(i - 1)))
+        {
+            let vstart = i + 7
+            let vend = vstart
+            while vend < n && attrs_frag.byte(vend) != '"' {
+                vend += 1
+            }
+            if vend < n {
+                out.push_str(attrs_frag[run_start..vstart])
+                push_html_class_attr_value(mut out, attrs_frag[vstart..vend], true)
+                i = vend
+                run_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if run_start < n {
+        out.push_str(attrs_frag[run_start..n])
+    }
 }
 
 priv fn element_has_svg_child(tree: bloodpdf.DomTree, node_id: u32) -> bool {
@@ -601,9 +669,8 @@ priv fn reserialize_with_overrides(
     node_id: u32,
     id_overrides: Map<u32, str>,
     href_overrides: Map<u32, str>,
-    css_icons: CssIconRegistry,
+    css_engine: CssPseudoEngine,
     parent_admon_kind: str,
-    in_ec_terminal: bool,
     mut out: std.bytes.Bytes,
     depth: u64,
 ) {
@@ -630,7 +697,7 @@ priv fn reserialize_with_overrides(
         let cid = n.first_child
         while cid != bloodpdf.DOM_NONE {
             reserialize_with_overrides(
-                tree, cid, id_overrides, href_overrides, css_icons, "", false, mut out, depth + 1,
+                tree, cid, id_overrides, href_overrides, css_engine, "", mut out, depth + 1,
             )
             let cidx = cid.to_u64()
             if cidx >= tree.nodes.len() {
@@ -654,61 +721,56 @@ priv fn reserialize_with_overrides(
         .None
     }
 
-    let is_div = eq_ascii_ci(tag, "div")
-    let is_details = !is_div && eq_ascii_ci(tag, "details")
-    let is_p = !is_div && !is_details && eq_ascii_ci(tag, "p")
-    let is_summary = !is_div && !is_details && !is_p && eq_ascii_ci(tag, "summary")
-    let is_figure = !is_div && !is_details && !is_p && !is_summary && eq_ascii_ci(tag, "figure")
-    let is_figcaption = !is_div && !is_details && !is_p && !is_summary && !is_figure && eq_ascii_ci(tag, "figcaption")
-
-    let cls_opt: Option<str> = if is_div || is_details || is_p || is_summary || is_figure || is_figcaption {
-        bloodpdf.DomTree.node_get_attr(tree, node_id, "class")
-    } else {
-        .None
-    }
-    let child_admon_kind = if is_div || is_details {
-        detect_admonition_container_kind(tag, cls_opt, css_icons.has_md_admonition_icons)
-    } else {
-        ""
-    }
-    let child_in_ec_terminal = is_figure
-        && match cls_opt {
-            .Some(c) => has_class_token(c, "frame") && has_class_token(c, "is-terminal")
-            .None => false
-        }
-
-    // Materialize CSS-only icons (VitePress [data-title], MkDocs/Sphinx admonitions, Expressive Code terminal dots)
+    // Universal CSS `::before` icon materialization (site CSS mode) or default-mode admonition fallback
     let injected_prefix = ""
     let rewrite_summary_to_div = false
-    if !css_icons.data_title_icons.is_empty() {
-        if bloodpdf.DomTree.node_get_attr(tree, node_id, "data-title") is .Some(dt) {
-            if css_icons.data_title_icons.lookup(dt) is .Some(svg) {
-                injected_prefix = "<span class=\"dtp-css-icon\">$svg</span>"
+    let child_admon_kind = ""
+    if !n.is_svg {
+        if css_engine.has_site_css {
+            if css_engine.has_any_rules {
+                let cls_opt = bloodpdf.DomTree.node_get_attr(tree, node_id, "class")
+                if CssPseudoEngine.materialize_before_icon(css_engine, tree, node_id, tag, cls_opt) is .Some(icon_html) {
+                    if !element_has_svg_child(tree, node_id) {
+                        injected_prefix = icon_html
+                        if eq_ascii_ci(tag, "summary") {
+                            rewrite_summary_to_div = true
+                        }
+                    }
+                }
             }
-        }
-    }
-    if injected_prefix.is_empty() && !parent_admon_kind.is_empty() {
-        let is_admon_title = is_summary
-            || (is_p && match cls_opt {
-                .Some(c) => has_class_token(c, "admonition-title")
-                .None => false
-            })
-        if is_admon_title && !element_has_svg_child(tree, node_id) {
-            if lookup_admonition_icon(css_icons, parent_admon_kind, true) is .Some(svg) {
-                injected_prefix = "<span class=\"dtp-admon-icon\">$svg</span>"
-                if is_summary {
-                    rewrite_summary_to_div = true
+        } else {
+            let is_div = eq_ascii_ci(tag, "div")
+            let is_details = !is_div && eq_ascii_ci(tag, "details")
+            let is_p = !is_div && !is_details && eq_ascii_ci(tag, "p")
+            let is_summary = !is_div && !is_details && !is_p && eq_ascii_ci(tag, "summary")
+            let cls_opt: Option<str> = if is_div || is_details || is_p || is_summary {
+                bloodpdf.DomTree.node_get_attr(tree, node_id, "class")
+            } else {
+                .None
+            }
+            if is_div || is_details {
+                child_admon_kind = detect_default_admonition_kind(tag, cls_opt)
+            }
+            if !parent_admon_kind.is_empty() {
+                let is_admon_title = is_summary
+                    || (is_p && match cls_opt {
+                        .Some(c) => has_class_token(c, "admonition-title")
+                        .None => false
+                    })
+                if is_admon_title && !element_has_svg_child(tree, node_id) {
+                    if builtin_default_admonition_icon_html(parent_admon_kind) is .Some(icon_html) {
+                        injected_prefix = icon_html
+                        if is_summary {
+                            rewrite_summary_to_div = true
+                        }
+                    }
                 }
             }
         }
     }
-    if injected_prefix.is_empty() && in_ec_terminal && is_figcaption {
-        if cls_opt is .Some(c) && has_class_token(c, "header") {
-            injected_prefix = expressive_code_terminal_dots_svg()
-        }
-    }
 
     let emit_tag: view str = if rewrite_summary_to_div { "div" } else { tag }
+    let encode_cls = css_engine.has_escaped_classes && !n.is_svg
     out.push_byte('<')
     out.push_str(emit_tag)
     let wrote_id = false
@@ -729,14 +791,31 @@ priv fn reserialize_with_overrides(
                 wrote_id = true
             } else if override_href is .Some(new_href) && eq_ascii_ci(aname, "href") {
                 push_escaped_html_attr(mut out, new_href)
-            } else if rewrite_summary_to_div && eq_ascii_ci(aname, "class") {
-                out.push_str("dtp-summary")
-                if a.val_len > 0u32 {
+            } else if eq_ascii_ci(aname, "class") {
+                let extra_prefix = if rewrite_summary_to_div && !injected_prefix.is_empty() {
+                    "dtp-summary dtp-has-before-icon"
+                } else if rewrite_summary_to_div {
+                    "dtp-summary"
+                } else if !injected_prefix.is_empty() {
+                    "dtp-has-before-icon"
+                } else {
+                    ""
+                }
+                if !extra_prefix.is_empty() {
+                    out.push_str(extra_prefix)
+                    if a.val_len > 0u32 {
+                        let vs = a.val_start.to_u64()
+                        let ve = vs + a.val_len.to_u64()
+                        if ve <= tree.text_buf.len() {
+                            out.push_byte(' ')
+                            push_html_class_attr_value(mut out, tree.text_buf[vs..ve], encode_cls)
+                        }
+                    }
+                } else if a.val_len > 0u32 {
                     let vs = a.val_start.to_u64()
                     let ve = vs + a.val_len.to_u64()
                     if ve <= tree.text_buf.len() {
-                        out.push_byte(' ')
-                        push_escaped_html_attr(mut out, tree.text_buf[vs..ve])
+                        push_html_class_attr_value(mut out, tree.text_buf[vs..ve], encode_cls)
                     }
                 }
                 wrote_class = true
@@ -751,8 +830,14 @@ priv fn reserialize_with_overrides(
         }
         ai += 1
     }
-    if rewrite_summary_to_div && !wrote_class {
-        out.push_str(" class=\"dtp-summary\"")
+    if !wrote_class {
+        if rewrite_summary_to_div && !injected_prefix.is_empty() {
+            out.push_str(" class=\"dtp-summary dtp-has-before-icon\"")
+        } else if rewrite_summary_to_div {
+            out.push_str(" class=\"dtp-summary\"")
+        } else if !injected_prefix.is_empty() {
+            out.push_str(" class=\"dtp-has-before-icon\"")
+        }
     }
     if !wrote_id {
         if override_id is .Some(new_id) {
@@ -777,9 +862,8 @@ priv fn reserialize_with_overrides(
             cid,
             id_overrides,
             href_overrides,
-            css_icons,
+            css_engine,
             child_admon_kind,
-            child_in_ec_terminal,
             mut out,
             depth + 1,
         )
@@ -817,7 +901,7 @@ pub struct PreparedDocument {
     pub est_total_bytes: u64
     anchor_map: Map<str, PageAnchorEntry>
     indexed_pages: Vec<IndexedPage>
-    css_icons: CssIconRegistry
+    css_engine: CssPseudoEngine
 }
 
 priv fn empty_indexed_page() -> IndexedPage {
@@ -831,10 +915,16 @@ priv fn empty_indexed_page() -> IndexedPage {
     }
 }
 
-priv fn write_document_head(mut html_buf: std.bytes.Bytes, args: DocumentHeadArgs, mut css_icons: CssIconRegistry) {
+priv fn write_document_head(mut html_buf: std.bytes.Bytes, args: DocumentHeadArgs, mut css_engine: CssPseudoEngine) {
+    let site_style_buf = std.bytes.Bytes.new()
+    let accent = "#2563eb"
+    if !args.site_css.is_empty() {
+        accent = push_sanitized_site_css_with_engine(mut site_style_buf, args.site_css, mut css_engine)
+    }
+
     html_buf.push_str("<!DOCTYPE html>\n<html")
     if !args.site_css.is_empty() && !args.html_attrs.is_empty() {
-        html_buf.push_str(args.html_attrs)
+        push_encoded_tag_attrs(mut html_buf, args.html_attrs, css_engine.has_escaped_classes)
     } else {
         html_buf.push_str(" lang=\"en\" data-theme=\"light\"")
     }
@@ -843,7 +933,7 @@ priv fn write_document_head(mut html_buf: std.bytes.Bytes, args: DocumentHeadArg
     html_buf.push_str("</title>\n")
     if !args.site_css.is_empty() {
         html_buf.push_str("<style>\n")
-        let accent = push_sanitized_site_css_with_icons(mut html_buf, args.site_css, mut css_icons)
+        html_buf.push_bytes(site_style_buf.view_of())
         html_buf.push_str("\n</style>\n<style>\n")
         html_buf.push_str(site_css_print_hardening_css(accent))
     } else {
@@ -860,7 +950,7 @@ priv fn write_document_head(mut html_buf: std.bytes.Bytes, args: DocumentHeadArg
     }
     html_buf.push_str("\n</style>\n</head>\n<body")
     if !args.site_css.is_empty() && !args.body_attrs.is_empty() {
-        html_buf.push_str(args.body_attrs)
+        push_encoded_tag_attrs(mut html_buf, args.body_attrs, css_engine.has_escaped_classes)
     }
     html_buf.push_str(">\n")
 }
@@ -954,7 +1044,7 @@ pub fn prepare_document(move crawl: CrawlResult, cfg: Config) -> PreparedDocumen
         est_total_bytes
         anchor_map: move anchor_map
         indexed_pages: move indexed_pages
-        css_icons: CssIconRegistry.empty()
+        css_engine: CssPseudoEngine.empty()
     }
 }
 
@@ -979,7 +1069,7 @@ pub fn write_prepared_preamble(mut prep: PreparedDocument, cfg: Config, mut buf:
             page_css: move page_css
             user_css_style: cfg.css_style.clone()
         },
-        mut prep.css_icons,
+        mut prep.css_engine,
     )
     if !prep.cover_html.is_empty() {
         buf.push_str(prep.cover_html)
@@ -1032,9 +1122,8 @@ pub fn stream_prepared_page(
                 cid,
                 prep.indexed_pages[page_idx].id_overrides,
                 href_overrides,
-                prep.css_icons,
+                prep.css_engine,
                 "",
-                false,
                 mut buf,
                 0,
             )
@@ -1055,7 +1144,7 @@ pub fn stream_prepared_page(
 pub fn clear_prepared_pages(mut prep: PreparedDocument) {
     prep.indexed_pages.clear()
     prep.anchor_map.clear()
-    prep.css_icons = CssIconRegistry.empty()
+    prep.css_engine = CssPseudoEngine.empty()
 }
 
 /// Builds the complete, self-contained HTML5 + CSS3 Paged Media document ready for `bloodpdf`.

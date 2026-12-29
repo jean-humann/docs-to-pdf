@@ -204,41 +204,21 @@ priv fn shared_dtp_print_css(accent: str) -> str {
       vertical-align: -1.5pt !important;
       margin: 0 1.5pt 0 0 !important;
     }
-    /* Materialized CSS SVG Icons (VitePress [data-title], MkDocs/Sphinx admonitions, Starlight terminal dots) */
+    /* Materialized CSS ::before Vector SVG Icons (universal across all frameworks) */
+    .dtp-has-before-icon::before,
+    .dtp-has-before-icon:before {
+      display: none !important;
+      content: none !important;
+    }
     .dtp-css-icon {
       display: inline-block !important;
       vertical-align: -1.8pt !important;
-      margin-right: 4pt !important;
+      margin-right: 4.5pt !important;
       line-height: 1 !important;
     }
-    .dtp-css-icon svg.dtp-tab-svg {
+    .dtp-css-icon svg.dtp-css-svg {
       display: inline-block !important;
-      height: 10pt !important;
-      width: auto !important;
-      max-width: 36pt !important;
       vertical-align: middle !important;
-    }
-    .dtp-admon-icon {
-      display: inline-block !important;
-      vertical-align: -2pt !important;
-      margin-right: 5.5pt !important;
-      line-height: 1 !important;
-    }
-    .dtp-admon-icon svg.dtp-admon-svg {
-      display: inline-block !important;
-      width: 11.5pt !important;
-      height: 11.5pt !important;
-      vertical-align: middle !important;
-    }
-    .dtp-ec-dots {
-      display: inline-block !important;
-      line-height: 1 !important;
-      vertical-align: middle !important;
-    }
-    .dtp-ec-dots svg {
-      display: block !important;
-      width: 27pt !important;
-      height: 7.5pt !important;
     }
     [class*="themedComponent--dark"],
     .dark-only,
@@ -530,7 +510,6 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       page-break-after: avoid;
       break-after: avoid;
     }
-    .expressive-code .frame.is-terminal > .header::before,
     .expressive-code .frame.is-terminal > .header::after {
       display: none !important;
       content: none !important;
@@ -614,35 +593,10 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       border: none !important;
       background: transparent !important;
     }
-    [data-title]:before,
-    [data-title]::before,
-    .vp-code-group .tabs label:before,
-    .vp-code-group .tabs label::before,
     .vp-code-group .tabs label:after,
     .vp-code-group .tabs label::after {
       display: none !important;
       content: none !important;
-      width: 0 !important;
-      height: 0 !important;
-      margin: 0 !important;
-    }
-    /* Nextra v4 breadcrumb & heading polish */
-    .nextra-breadcrumb {
-      display: flex !important;
-      align-items: center !important;
-      gap: 4pt !important;
-      font-size: 8.5pt !important;
-      color: #64748b !important;
-      margin: 0 0 10pt 0 !important;
-    }
-    .nextra-breadcrumb svg {
-      width: 10pt !important;
-      height: 10pt !important;
-      display: inline-block !important;
-      vertical-align: -1.5pt !important;
-    }
-    .nextra-border[class*="float-end"] {
-      display: none !important;
     }
     .vp-code-group .tabs label:first-of-type {
       color: #0f172a !important;
@@ -675,11 +629,6 @@ pub fn site_css_print_hardening_css(accent: str) -> str {
       min-width: 0 !important;
       max-width: none !important;
       width: auto !important;
-    }
-    p.admonition-title::before,
-    summary.admonition-title::before {
-      display: none !important;
-      content: none !important;
     }
     div.admonition > p.admonition-title,
     details.admonition > summary.admonition-title {

@@ -45,6 +45,7 @@ priv struct CompiledSelector {
 
 pub struct CompiledSelectorSet {
     pub pure_classes: Set<str>
+    first_pure_class: str
     selectors: Vec<CompiledSelector>
     pub any_needs_class: bool
     pub required_tag: str // non-empty when every selector requires this exact rightmost tag
@@ -121,15 +122,197 @@ pub fn has_class_token(class_attr: str, wanted: str) -> bool {
     false
 }
 
+pub struct SelectorLeafHint {
+    pub tag_lower: str
+    pub class_name: str
+    pub attr_name: str
+    pub attr_exact_val: str
+    pub has_attr_exact: bool
+}
+
+priv fn is_plain_css_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_'
+}
+
+/// Returns true if an HTML class token requires deterministic CSS3 identifier encoding
+/// (contains non-ASCII-ident characters like `:`, `/`, `[`, `]`, `.`, `%`, `@`, `!`,
+/// starts with a digit or `-<digit>`, or starts with our reserved `"c__"` prefix).
+pub fn needs_css_class_encoding(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0 {
+        return false
+    }
+    let b0 = raw.byte(0)
+    if (b0 >= '0' && b0 <= '9')
+        || (b0 == '-' && n >= 2 && raw.byte(1) >= '0' && raw.byte(1) <= '9')
+        || (n >= 3 && b0 == 'c' && raw.byte(1) == '_' && raw.byte(2) == '_')
+    {
+        return true
+    }
+    for i in 0..n {
+        if !is_plain_css_ident_byte(raw.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Bijective, deterministic CSS3-safe identifier encoder for HTML class tokens
+/// (e.g. Tailwind `"x:flex"` -> `"c__x_3a_flex"`, `"2xl:grid-cols-2"` -> `"c__2xl_3a_grid-cols-2"`).
+/// Identity for all ordinary `[a-zA-Z_-][a-zA-Z0-9_-]*` class names not starting with `"c__"`.
+pub fn push_encoded_css_class_token(mut out: std.bytes.Bytes, raw: str) {
+    if !needs_css_class_encoding(raw) {
+        out.push_str(raw)
+        return
+    }
+    out.push_str("c__")
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+        {
+            out.push_byte(b)
+        } else if b == '_' {
+            out.push_str("__")
+        } else {
+            out.push_byte('_')
+            let hi = b >> 4u8
+            let lo = b & 0x0Fu8
+            out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+            out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+            out.push_byte('_')
+        }
+    }
+}
+
+/// Pushes a UTF-8 encoded Unicode scalar value into `out` (for CSS `\<hex>` escapes).
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        out.push_str("\u{FFFD}")
+    } else if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decodes CSS Syntax Level 3 backslash escapes (`\:` -> `:`, `\32 ` -> `2`, `\.` -> `.`)
+/// inside a CSS identifier or attribute value.
+pub fn decode_css_escapes(raw: str) -> str {
+    if !raw.contains("\\") {
+        return raw.clone()
+    }
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < n {
+            let next = raw.byte(i + 1)
+            if is_ascii_hex_digit(next) {
+                let cp = 0u32
+                let digits = 0u64
+                let p = i + 1
+                while p < n && digits < 6 && is_ascii_hex_digit(raw.byte(p)) {
+                    let c = raw.byte(p)
+                    let d = if c >= '0' && c <= '9' {
+                        (c - '0').to_u32()
+                    } else if c >= 'a' && c <= 'f' {
+                        (c - 'a').to_u32() + 10u32
+                    } else {
+                        (c - 'A').to_u32() + 10u32
+                    }
+                    cp = (cp << 4u32) | d
+                    p += 1
+                    digits += 1
+                }
+                // CSS Syntax Level 3: optional single trailing whitespace after hex escape
+                if p < n && is_ascii_ws(raw.byte(p)) {
+                    if raw.byte(p) == '\r' && p + 1 < n && raw.byte(p + 1) == '\n' {
+                        p += 2
+                    } else {
+                        p += 1
+                    }
+                }
+                push_utf8_codepoint(mut out, cp)
+                i = p
+                continue
+            }
+            out.push_byte(next)
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Scans a single CSS class identifier starting at `start` (right after `.`) inside `css[start..end]`,
+/// returning `(decoded_raw_token, end_pos, had_backslash_escape)`.
+pub fn scan_css_class_ident(css: str, start: u64, end: u64) -> (str, u64, bool) {
+    let p = start
+    let had_esc = false
+    while p < end {
+        let c = css.byte(p)
+        if c == '\\' && p + 1 < end {
+            had_esc = true
+            let nx = css.byte(p + 1)
+            if is_ascii_hex_digit(nx) {
+                let digits = 0u64
+                p += 1
+                while p < end && digits < 6 && is_ascii_hex_digit(css.byte(p)) {
+                    p += 1
+                    digits += 1
+                }
+                if p < end && is_ascii_ws(css.byte(p)) {
+                    if css.byte(p) == '\r' && p + 1 < end && css.byte(p + 1) == '\n' {
+                        p += 2
+                    } else {
+                        p += 1
+                    }
+                }
+            } else {
+                p += 2
+            }
+            continue
+        }
+        if is_plain_css_ident_byte(c) || c >= 0x80u8 {
+            p += 1
+            continue
+        }
+        break
+    }
+    if !had_esc {
+        return (css[start..p].clone(), p, false)
+    }
+    (decode_css_escapes(css[start..p].clone()), p, true)
+}
+
 priv fn strip_quotes(s: str) -> str {
     if s.len() >= 2 {
         let first = s.byte(0)
         let last = s.byte(s.len() - 1)
         if (first == '\'' && last == '\'') || (first == '"' && last == '"') {
-            return s[1..(s.len() - 1)].clone()
+            return decode_css_escapes(s[1..(s.len() - 1)].clone())
         }
     }
-    s.clone()
+    decode_css_escapes(s)
 }
 
 priv fn compile_attr_expr(expr: str) -> Option<CompiledAttrCheck> {
@@ -201,31 +384,31 @@ priv fn compile_compound(raw: str) -> Option<CompiledCompound> {
         let ch = s.byte(i)
         if ch == '.' {
             i += 1
-            let start = i
-            while i < n && s.byte(i) != '.' && s.byte(i) != '#' && s.byte(i) != '[' {
-                i += 1
-            }
-            if i == start {
+            let (cls_tok, next_i, _) = scan_css_class_ident(s, i, n)
+            if next_i == i || cls_tok.is_empty() {
                 return .None
             }
-            classes.push(s[start..i].clone())
+            classes.push(cls_tok)
             needs_class = true
+            i = next_i
         } else if ch == '#' {
             i += 1
-            let start = i
-            while i < n && s.byte(i) != '.' && s.byte(i) != '#' && s.byte(i) != '[' {
-                i += 1
-            }
-            if i == start {
+            let (id_tok, next_i, _) = scan_css_class_ident(s, i, n)
+            if next_i == i || id_tok.is_empty() {
                 return .None
             }
-            id = s[start..i].clone()
+            id = id_tok
+            i = next_i
         } else if ch == '[' {
             i += 1
             let start = i
             let in_q = 0u8
             while i < n {
                 let c = s.byte(i)
+                if c == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
                 if in_q == 0u8 && (c == '\'' || c == '"') {
                     in_q = c
                 } else if in_q != 0u8 && c == in_q {
@@ -259,12 +442,53 @@ priv fn compile_compound(raw: str) -> Option<CompiledCompound> {
     })
 }
 
+priv fn selector_has_unescaped_fallback_syntax(sel: str) -> bool {
+    let n = sel.len()
+    let i = 0u64
+    let bracket_depth = 0u64
+    let in_q = 0u8
+    while i < n {
+        let b = sel.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if in_q != 0u8 {
+            if b == in_q {
+                in_q = 0u8
+            }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            in_q = b
+            i += 1
+            continue
+        }
+        if b == '[' {
+            bracket_depth += 1
+            i += 1
+            continue
+        }
+        if b == ']' && bracket_depth > 0 {
+            bracket_depth -= 1
+            i += 1
+            continue
+        }
+        if bracket_depth == 0 && (b == ':' || b == '+' || b == '~') {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn compile_single_selector(raw_sel: str) -> Option<CompiledSelector> {
     let sel = raw_sel.trim()
     if sel.is_empty() {
         return .None
     }
-    if sel.contains(":") || sel.contains("+") || sel.contains("~") {
+    if selector_has_unescaped_fallback_syntax(sel) {
         return .Some(CompiledSelector {
             compounds: []
             combinators: []
@@ -281,6 +505,12 @@ priv fn compile_single_selector(raw_sel: str) -> Option<CompiledSelector> {
     let pending_comb: Option<Combinator> = .None
     while i < n {
         let b = sel.byte(i)
+        if b == '\\' && i + 1 < n {
+            cur.push_byte(b)
+            cur.push_byte(sel.byte(i + 1))
+            i += 2
+            continue
+        }
         if b == '[' {
             bracket_depth += 1
             cur.push_byte(b)
@@ -344,6 +574,7 @@ priv fn compile_single_selector(raw_sel: str) -> Option<CompiledSelector> {
 /// tag/class hints (`required_tag`, `any_needs_class`).
 pub fn compile_selectors(selectors: [str]) -> CompiledSelectorSet {
     let pure_classes = Set.new<str>()
+    let first_pure_class = ""
     let compiled: Vec<CompiledSelector> = []
     for raw_list in selectors {
         for part in split_selector_csv(raw_list) {
@@ -355,7 +586,11 @@ pub fn compile_selectors(selectors: [str]) -> CompiledSelectorSet {
                     && cs.compounds[0].attrs.is_empty()
                     && cs.compounds[0].classes.len() == 1
                 {
-                    pure_classes.insert(cs.compounds[0].classes[0].clone())
+                    let cname = cs.compounds[0].classes[0].clone()
+                    if first_pure_class.is_empty() {
+                        first_pure_class = cname.clone()
+                    }
+                    pure_classes.insert(cname)
                 } else {
                     compiled.push(move cs)
                 }
@@ -392,6 +627,7 @@ pub fn compile_selectors(selectors: [str]) -> CompiledSelectorSet {
 
     CompiledSelectorSet {
         pure_classes: move pure_classes
+        first_pure_class
         selectors: move compiled
         any_needs_class
         required_tag
@@ -609,4 +845,145 @@ pub fn query_first(tree: bloodpdf.DomTree, root_id: u32, selector: str) -> Optio
     }
     let set = compile_selectors([selector.clone()])
     query_first_compiled(tree, root_id, set)
+}
+
+/// Computes standard CSS3 selector specificity `(ids << 16) | (classes_attrs_pseudos << 8) | tags`
+/// for a single selector branch (outside commas).
+pub fn compute_selector_specificity(sel: str) -> u32 {
+    let ids = 0u32
+    let cls_attrs = 0u32
+    let tags = 0u32
+    let n = sel.len()
+    let i = 0u64
+    while i < n {
+        let b = sel.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '"' || b == '\'' {
+            i = skip_css_string(sel, i, n)
+            continue
+        }
+        if b == '#' {
+            ids += 1u32
+            let (_, next_i, _) = scan_css_class_ident(sel, i + 1, n)
+            i = if next_i > i + 1 { next_i } else { i + 1 }
+            continue
+        }
+        if b == '.' {
+            cls_attrs += 1u32
+            let (_, next_i, _) = scan_css_class_ident(sel, i + 1, n)
+            i = if next_i > i + 1 { next_i } else { i + 1 }
+            continue
+        }
+        if b == '[' {
+            cls_attrs += 1u32
+            i += 1
+            let in_q = 0u8
+            while i < n {
+                let c = sel.byte(i)
+                if c == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if in_q == 0u8 && (c == '"' || c == '\'') {
+                    in_q = c
+                } else if in_q != 0u8 && c == in_q {
+                    in_q = 0u8
+                } else if in_q == 0u8 && c == ']' {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == ':' {
+            if i + 1 < n && sel.byte(i + 1) == ':' {
+                tags += 1u32
+                i += 2
+            } else {
+                // Skip `:where(...)` which has 0 specificity per CSS Selectors Level 4
+                if matches_ascii_at(sel, i, ":where(") {
+                    let depth = 1u64
+                    i += 7
+                    while i < n && depth > 0 {
+                        if sel.byte(i) == '(' { depth += 1 }
+                        else if sel.byte(i) == ')' { depth -= 1 }
+                        i += 1
+                    }
+                    continue
+                }
+                cls_attrs += 1u32
+                i += 1
+            }
+            while i < n && (is_plain_css_ident_byte(sel.byte(i))) {
+                i += 1
+            }
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            tags += 1u32
+            while i < n && is_plain_css_ident_byte(sel.byte(i)) {
+                i += 1
+            }
+            continue
+        }
+        i += 1
+    }
+    if ids > 255u32 { ids = 255u32 }
+    if cls_attrs > 255u32 { cls_attrs = 255u32 }
+    if tags > 255u32 { tags = 255u32 }
+    (ids << 16u32) | (cls_attrs << 8u32) | tags
+}
+
+/// Extracts an O(1) indexing hint from the rightmost compound of a compiled selector set
+/// (preferring exact attribute match `[attr=val]`, then class `.foo`, then attribute `[attr]`, then tag).
+pub fn extract_selector_leaf_hint(set: CompiledSelectorSet) -> SelectorLeafHint {
+    if set.pure_classes.len() == 1 && !set.first_pure_class.is_empty() {
+        return SelectorLeafHint {
+            tag_lower: ""
+            class_name: set.first_pure_class.clone()
+            attr_name: ""
+            attr_exact_val: ""
+            has_attr_exact: false
+        }
+    }
+    if set.selectors.len() == 1 {
+        let cs = set.selectors[0]
+        if !cs.compounds.is_empty() {
+            let leaf = cs.compounds[cs.compounds.len() - 1]
+            let exact_attr_name = ""
+            let exact_attr_val = ""
+            let has_exact = false
+            let any_attr_name = ""
+            for a in leaf.attrs {
+                if any_attr_name.is_empty() {
+                    any_attr_name = a.name_lower.clone()
+                }
+                if !has_exact && a.op == .Exact {
+                    exact_attr_name = a.name_lower.clone()
+                    exact_attr_val = a.val.clone()
+                    has_exact = true
+                }
+            }
+            let cls_name = if !leaf.classes.is_empty() { leaf.classes[0].clone() } else { "" }
+            let tag_l = if leaf.tag_lower != "*" { leaf.tag_lower.clone() } else { "" }
+            return SelectorLeafHint {
+                tag_lower: tag_l
+                class_name: cls_name
+                attr_name: if has_exact { exact_attr_name } else { any_attr_name }
+                attr_exact_val: exact_attr_val
+                has_attr_exact: has_exact
+            }
+        }
+    }
+    SelectorLeafHint {
+        tag_lower: ""
+        class_name: ""
+        attr_name: ""
+        attr_exact_val: ""
+        has_attr_exact: false
+    }
 }

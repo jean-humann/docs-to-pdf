@@ -1,8 +1,14 @@
 namespace docs_to_pdf
 
 priv fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
-    let icons = CssIconRegistry.empty()
-    push_sanitized_site_css_with_icons(mut out, css, mut icons)
+    let engine = CssPseudoEngine.empty()
+    push_sanitized_site_css_with_engine(mut out, css, mut engine)
+}
+
+priv fn encode_css_class_token(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 12)
+    push_encoded_css_class_token(mut out, raw)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 // ============================================================================
@@ -443,13 +449,14 @@ test "MkDocs Material slate stripping, @page margin stripping, root accent prese
     assert emitted.contains("background-color:#009485;color:#D3D7CF")
 }
 
-test "Cross-framework fidelity: Tailwind heading reset stripped and oversized img dims omitted" {
-    let tw_css = "h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit} h1.hero{font-size:2rem;font-weight:700}"
+test "Cross-framework fidelity: Tailwind escaped heading utilities lowered and oversized img dims omitted" {
+    let tw_css = "@layer base{h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}} @layer utilities{.x\\:text-4xl{font-size:2.25rem}.x\\:font-bold{font-weight:700}}"
     let clean_buf = std.bytes.Bytes.new()
     push_sanitized_site_css(mut clean_buf, tw_css)
     let clean = std.text.from_utf8_lossy(clean_buf.view_of())
-    assert !clean.contains("font-size:inherit")
-    assert clean.contains("h1.hero{font-size:2rem;font-weight:700}")
+    assert !clean.contains("@layer")
+    assert clean.contains(".c__x_3a_text-4xl{font-size:2.25rem}")
+    assert clean.contains(".c__x_3a_font-bold{font-weight:700}")
 
     let img_html = "<article><img width=\"2800\" height=\"1574\" src=\"data:image/png;base64,iVBORw0KGgo=\"><img width=\"24\" height=\"24\" src=\"data:image/png;base64,iVBORw0KGgo=\"></article>"
     let tree = bloodpdf.parse_html(img_html)
@@ -1524,16 +1531,44 @@ test "End-to-end streaming render_prepared_to_file matches assemble_document + r
     }
 }
 
-test "CSS icon extractor & materializer renders VitePress [data-title], MkDocs admonitions, and Starlight terminal dots" {
+test "Universal CssPseudoEngine resolves VitePress, MkDocs, Sphinx, Starlight, and unseen frameworks without hardcoding" {
     let site_css = """
-    :root {
-      --vp-c-brand-1: #3451b2;
-      --md-admonition-icon--note: url('data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>');
-      --md-admonition-icon--tip: url('data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2L2 22h20z"/></svg>');
+    @layer theme {
+      :root {
+        --vp-c-brand-1: #3451b2;
+        --md-admonition-icon--note: url('data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>');
+        --md-admonition-icon--tip: url('data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2L2 22h20z"/></svg>');
+        --sphinx-note-fg: hsl(219.5, 84%, 50%);
+        --sphinx-icon-pencil: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94"/></svg>');
+        --sl-color-gray-5: #272727;
+      }
+      :root[data-theme=light] {
+        --sl-color-gray-5: #c1c3c8;
+      }
+      :root,:root:not([data-theme='dark']) .expressive-code[data-theme='dark'] {
+        --ec-frm-trmTtbDotsFg: color-mix(in srgb, var(--sl-color-gray-5), transparent 25%);
+        --ec-frm-trmTtbDotsOpa: 0.75;
+        --ec-frm-trmIcon: url("data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 60 16'%3E%3Ccircle cx='8' cy='8' r='5'%2F%3E%3Ccircle cx='28' cy='8' r='5'%2F%3E%3Ccircle cx='48' cy='8' r='5'%2F%3E%3C%2Fsvg%3E");
+      }
     }
+    /* VitePress pattern: local --icon + background: var(--icon) */
+    .vp-code-group [data-title]:before { display: inline-block; width: 1em; height: 1em; background: var(--icon) no-repeat center / contain; }
     [data-title=npm]:before{content:"";--icon:url("data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' width='1em' height='1em' viewBox='0 0 32 32'%3E%3Cpath fill='%23c12127' d='M2 2h28v28H2'%2F%3E%3C%2Fsvg%3E")}
     html.dark [data-title=npm]:before{content:"";--icon:url("data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' width='1em' height='1em' viewBox='0 0 32 32'%3E%3Cpath fill='%23ffffff' d='M2 2h28v28H2'%2F%3E%3C%2Fsvg%3E")}
     [data-title=package\\.json]:before,[data-title=".vitepress/config.js"]:before{content:"";--icon:url("data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' width='1em' height='1em' viewBox='0 0 32 32'%3E%3Cpath fill='%2383cd29' d='M4 4h24v24H4'%2F%3E%3C%2Fsvg%3E")}
+
+    /* MkDocs Material pattern: mask-image + specificity override */
+    .md-typeset .admonition-title:before, .md-typeset summary:before { background-color: #448aff; -webkit-mask-image: var(--md-admonition-icon--note); }
+    .md-typeset .tip > .admonition-title:before, .md-typeset .tip > summary:before { background-color: #00bfa5; -webkit-mask-image: var(--md-admonition-icon--tip); }
+
+    /* Sphinx pattern: hsl() color var + custom mask var */
+    div.sphinx-note > p.sphinx-title::before { background-color: var(--sphinx-note-fg); -webkit-mask-image: var(--sphinx-icon-pencil); }
+
+    /* Starlight Expressive Code pattern: color-mix + opacity + rem dimensions */
+    .expressive-code .frame.is-terminal .header::before { width: 2.1rem; height: 0.56rem; background-color: var(--ec-frm-trmTtbDotsFg); opacity: var(--ec-frm-trmTtbDotsOpa); -webkit-mask-image: var(--ec-frm-trmIcon); }
+
+    /* Completely unseen custom framework using oklch() tint */
+    .acme-callout-head::before { width: 14px; height: 14px; background-color: oklch(63.7% .237 25.331); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16'%2F%3E%3C%2Fsvg%3E"); }
     """
 
     let page_html = """
@@ -1544,9 +1579,13 @@ test "CSS icon extractor & materializer renders VitePress [data-title], MkDocs a
         <label data-title=".vitepress/config.js">.vitepress/config.js</label>
       </div>
     </div>
-    <details open="open"><summary>AI coding agents</summary><p>Use uvx.</p></details>
-    <div class="admonition tip"><p class="admonition-title">Tip</p><p>Fast tip.</p></div>
-    <figure class="frame is-terminal"><figcaption class="header"><span class="title"></span></figcaption><pre><code>npm run dev</code></pre></figure>
+    <article class="md-typeset">
+      <details open="open"><summary>AI coding agents</summary><p>Use uvx.</p></details>
+      <div class="admonition tip"><p class="admonition-title">Tip</p><p>Fast tip.</p></div>
+    </article>
+    <div class="sphinx-note"><p class="sphinx-title">Sphinx Note</p></div>
+    <div class="expressive-code"><figure class="frame is-terminal"><figcaption class="header"><span class="title"></span></figcaption><pre><code>npm run dev</code></pre></figure></div>
+    <div class="acme-callout"><div class="acme-callout-head">Unseen Framework</div></div>
     """
 
     let cfg = Config.default()
@@ -1567,24 +1606,123 @@ test "CSS icon extractor & materializer renders VitePress [data-title], MkDocs a
         cfg,
     )
 
-    // VitePress light-mode SVG icons injected into [data-title] labels (dark #ffffff variant ignored)
-    assert doc.html.contains("<label data-title=\"npm\"><span class=\"dtp-css-icon\"><svg class=\"dtp-tab-svg\"")
+    // 1. VitePress light-mode SVG icons (dark #ffffff variant ignored)
+    assert doc.html.contains("data-title=\"npm\" class=\"dtp-has-before-icon\"><span class=\"dtp-css-icon\"><svg class=\"dtp-css-svg\"")
     assert doc.html.contains("fill=\"#c12127\"")
-    assert !doc.html.contains("<label data-title=\"npm\"><span class=\"dtp-css-icon\"><svg class=\"dtp-tab-svg\" width=\"11\" height=\"11\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><path fill=\"#ffffff\"")
-    assert doc.html.contains("<label data-title=\"package.json\"><span class=\"dtp-css-icon\"><svg class=\"dtp-tab-svg\"")
-    assert doc.html.contains("<label data-title=\".vitepress/config.js\"><span class=\"dtp-css-icon\"><svg class=\"dtp-tab-svg\"")
+    assert !doc.html.contains("fill=\"#ffffff\"")
+    assert doc.html.contains("data-title=\"package.json\" class=\"dtp-has-before-icon\"><span class=\"dtp-css-icon\"><svg class=\"dtp-css-svg\"")
+    assert doc.html.contains("data-title=\".vitepress/config.js\" class=\"dtp-has-before-icon\"><span class=\"dtp-css-icon\"><svg class=\"dtp-css-svg\"")
 
-    // MkDocs Material <details><summary> rewritten to <div class="dtp-summary"> with blue-tinted Lucide icon (no hardcoded ▼)
-    assert doc.html.contains("<div class=\"dtp-summary\"><span class=\"dtp-admon-icon\"><svg class=\"dtp-admon-svg\"")
-    assert doc.html.contains("stroke=\"#2563eb\"")
+    // 2. MkDocs Material <details><summary> auto-rewritten to <div class="dtp-summary dtp-has-before-icon"> with real site color #448aff
+    assert doc.html.contains("<div class=\"dtp-summary dtp-has-before-icon\"><span class=\"dtp-css-icon\"><svg class=\"dtp-css-svg\"")
+    assert doc.html.contains("stroke=\"#448aff\"")
     assert !doc.html.contains("<summary>AI coding agents</summary>")
 
-    // Classic uncolored MDI tip SVG gets emerald semantic fill injected
-    assert doc.html.contains("<p class=\"admonition-title\"><span class=\"dtp-admon-icon\"><svg class=\"dtp-admon-svg\"")
-    assert doc.html.contains("fill=\"#059669\"")
+    // 3. Specificity cascade: `.md-typeset .tip > .admonition-title:before` beats `.md-typeset .admonition-title:before` -> #00bfa5
+    assert doc.html.contains("<p class=\"dtp-has-before-icon admonition-title\"><span class=\"dtp-css-icon\"><svg class=\"dtp-css-svg\"")
+    assert doc.html.contains("fill=\"#00bfa5\"")
 
-    // Starlight Expressive Code terminal frame header gets 3 subtle macOS dots SVG
-    assert doc.html.contains("<figcaption class=\"header\"><span class=\"dtp-ec-dots\"><svg")
+    // 4. Sphinx real hsl(219.5, 84%, 50%) -> #145eeb with real site pencil SVG
+    assert doc.html.contains("<p class=\"dtp-has-before-icon sphinx-title\"><span class=\"dtp-css-icon\"><svg class=\"dtp-css-svg\"")
+    assert doc.html.contains("fill=\"#145eeb\"")
+
+    // 5. Starlight Expressive Code terminal dots from @layer :root + color-mix + opacity + 2.1rem x 0.56rem (26x7)
+    assert doc.html.contains("<figcaption class=\"dtp-has-before-icon header\"><span class=\"dtp-css-icon\"><svg class=\"dtp-css-svg\" width=\"26\" height=\"7\"")
+    assert doc.html.contains("viewBox=\"0 0 60 16\"")
+
+    // 6. Unseen framework with oklch() color tint & explicit 14x14 size
+    assert doc.html.contains("<div class=\"dtp-has-before-icon acme-callout-head\"><span class=\"dtp-css-icon\"><svg class=\"dtp-css-svg\" width=\"14\" height=\"14\"")
+}
+
+test "CSS4 color lowering (oklch, oklab, hsl, rgb/alpha, color-mix) and @layer / @property / Tailwind escaped class lowering" {
+    // CSS4 color math verification
+    let red_oklch = lower_css_colors_in_value("oklch(63.7% .237 25.331)")
+    assert red_oklch.starts_with("#") && red_oklch.len() == 7
+    assert lower_css_colors_in_value("hsl(219.5, 84%, 50%)") == "#145eeb"
+    assert lower_css_colors_in_value("rgb(255 0 128 / 50%)") == "rgba(255,0,128,0.5)"
+    assert lower_css_colors_in_value("color-mix(in srgb, #000000 50%, transparent)") == "rgba(0,0,0,0.5)"
+    assert lower_css_colors_in_value("color-mix(in oklab, #ff0000 50%, #0000ff 50%)") == "#800080"
+
+    // Bijective class token encoder
+    assert encode_css_class_token("plain-class_1") == "plain-class_1"
+    assert encode_css_class_token("x:flex") == "c__x_3a_flex"
+    assert encode_css_class_token("2xl:grid-cols-2") == "c__2xl_3a_grid-cols-2"
+    assert encode_css_class_token("start-0.5") == "c__start-0_2e_5"
+    assert encode_css_class_token("w-1/2") == "c__w-1_2f_2"
+
+    // Full Tailwind v4 stylesheet lowering: @layer, @property, oklch(), calc(), repeat(auto-fill), escaped classes
+    let tw_css = """
+    /* Leading comment before :root */
+    @layer theme, base, components, utilities;
+    @layer theme {
+      /* Theme vars */
+      :root { --color-red-500: oklch(63.7% .237 25.331); --spacing: .25rem; --text-4xl: 2.25rem; --text-sm--line-height: calc(1.25 / .875); }
+    }
+    @layer utilities {
+      .x\\:flex { display: flex; }
+      .x\\:h-3\\.5 { height: calc(var(--spacing) * 3.5); }
+      .x\\:p-4 { padding: calc(var(--spacing) * 4); }
+      .x\\:-mt-2 { margin-top: calc(var(--spacing) * -2); }
+      .\\32 xl\\:text-4xl { font-size: var(--text-4xl); }
+      .x\\:hover\\:bg-red:hover { background: red; }
+      .dark\\:block:where(.dark,.dark *) { display: block; }
+      .card-grid { grid-template-columns: repeat(auto-fill, minmax(max(250px, calc((100% - 2rem)/3)), 1fr)); }
+      @media print { .x\\:print\\:hidden { display: none; } }
+    }
+    @property --tw-border-style { syntax: "*"; inherits: false; initial-value: solid; }
+    """
+    let out = std.bytes.Bytes.new()
+    let engine = CssPseudoEngine.empty()
+    let _ = push_sanitized_site_css_with_engine(mut out, tw_css, mut engine)
+    let sanitized = std.bytes.Bytes.into_str_lossy(move out)
+
+    assert !sanitized.contains("@layer")
+    assert !sanitized.contains("@property")
+    assert !sanitized.contains("oklch(")
+    assert sanitized.contains("--color-red-500: #")
+    assert sanitized.contains("--text-sm--line-height: 1.4286")
+    assert sanitized.contains(".c__x_3a_flex { display: flex; }")
+    assert sanitized.contains(".c__x_3a_h-3_2e_5 { height: 0.875rem; }")
+    assert sanitized.contains(".c__x_3a_p-4 { padding: 1rem; }")
+    assert sanitized.contains(".c__x_3a_-mt-2 { margin-top: -0.5rem; }")
+    assert sanitized.contains(".c__2xl_3a_text-4xl { font-size: var(--text-4xl); }")
+    assert sanitized.contains(".card-grid { grid-template-columns: 1fr 1fr; }")
+    assert sanitized.contains("@media print { .c__x_3a_print_3a_hidden { display: none; } }")
+    assert !sanitized.contains("hover")
+    assert !sanitized.contains("dark")
+    assert sanitized.contains(":root{--tw-border-style:solid}")
+    assert engine.has_escaped_classes
+
+    // HTML document assembly applies the exact same bijective encoding to class="..." attributes
+    let cfg = Config.default()
+    cfg.disable_cover = true
+    cfg.disable_toc = true
+    let doc = assemble_document(
+        CrawlResult {
+            pages: [CrawledPage {
+                url: "https://tw.example.com/docs"
+                title: "TW"
+                content_html: "<div class=\"x:flex 2xl:text-4xl plain-cls x:print:hidden\">Hello</div>"
+            }]
+            site_css: tw_css
+            html_attrs: " lang=\"en\" class=\"x:antialiased\""
+            body_attrs: ""
+            cover_image_html: ""
+            pages_visited: 1
+            pages_kept: 1
+            assets_inlined: 0
+            warnings: []
+        },
+        cfg,
+    )
+    assert doc.html.contains("class=\"c__x_3a_antialiased\"")
+    assert doc.html.contains("class=\"c__x_3a_flex c__2xl_3a_text-4xl plain-cls c__x_3a_print_3a_hidden\"")
+
+    // SVG2 intrinsic aspect ratio completion when only height + viewBox are provided
+    let chevron = preprocess_svg_markup("<svg viewBox=\"0 0 24 24\" height=\"14\"><path d=\"M9 5l7 7-7 7\"/></svg>")
+    assert chevron.contains("width=\"14\"")
+    let wide_svg = preprocess_svg_markup("<svg viewBox=\"0 0 60 20\" width=\"30\"><rect width=\"60\" height=\"20\"/></svg>")
+    assert wide_svg.contains("height=\"10\"")
 }
 
 test "FastAPI Termynal emits macOS window header bar and crisp inline vector emojis" {

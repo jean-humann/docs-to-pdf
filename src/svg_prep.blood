@@ -908,14 +908,38 @@ pub fn preprocess_svg_markup_into(raw_svg: str, mut out: std.bytes.Bytes) {
             push_escaped_html_attr(mut out, merged_style)
             out.push_byte('"')
         }
-        if tag_lower == "svg" && !is_nested_svg && !has_viewbox {
-            if parse_plain_dim(width_val) is .Some(w_num) {
-                if parse_plain_dim(height_val) is .Some(h_num) {
-                    out.push_str(" viewBox=\"0 0 ")
-                    out.push_str(w_num)
-                    out.push_byte(' ')
-                    out.push_str(h_num)
-                    out.push_byte('"')
+        if tag_lower == "svg" && !is_nested_svg {
+            if !has_viewbox {
+                if parse_plain_dim(width_val) is .Some(w_num) {
+                    if parse_plain_dim(height_val) is .Some(h_num) {
+                        out.push_str(" viewBox=\"0 0 ")
+                        out.push_str(w_num)
+                        out.push_byte(' ')
+                        out.push_str(h_num)
+                        out.push_byte('"')
+                    }
+                }
+            } else if width_val.is_empty() && !height_val.is_empty() {
+                if parse_svg_len_f64(height_val) is .Some(h_px) && h_px > 0.0 {
+                    if parse_svg_viewbox(viewbox_val) is .Some((_, _, vbw, vbh)) && vbw > 0.0 && vbh > 0.0 {
+                        let w_px = (h_px * (vbw / vbh) + 0.5).to_u64()
+                        if w_px > 0 {
+                            out.push_str(" width=\"")
+                            out.push_u64(w_px)
+                            out.push_byte('"')
+                        }
+                    }
+                }
+            } else if height_val.is_empty() && !width_val.is_empty() {
+                if parse_svg_len_f64(width_val) is .Some(w_px) && w_px > 0.0 {
+                    if parse_svg_viewbox(viewbox_val) is .Some((_, _, vbw, vbh)) && vbw > 0.0 && vbh > 0.0 {
+                        let h_px = (w_px * (vbh / vbw) + 0.5).to_u64()
+                        if h_px > 0 {
+                            out.push_str(" height=\"")
+                            out.push_u64(h_px)
+                            out.push_byte('"')
+                        }
+                    }
                 }
             }
         }
