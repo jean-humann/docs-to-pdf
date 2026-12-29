@@ -3,8 +3,7 @@ namespace docs_to_pdf
 // ============================================================================
 // Pure Document Assembler (caps: [])
 // Builds Cover, Table of Contents, deterministic heading IDs, cross-page
-// internal PDF jump links (#336), native CSS3 @page / @page :first headers &
-// footers, and generic publication-grade print stylesheets for bloodpdf.
+// internal PDF jump links (#336), and demand-driven TrueType font hints.
 // ============================================================================
 
 pub struct TocEntry {
@@ -14,9 +13,35 @@ pub struct TocEntry {
     pub html: str
 }
 
-pub struct PageAnchorEntry {
-    pub page_top_id: str
-    pub headings: Map<str, str>
+priv struct PageAnchorEntry {
+    page_top_id: str
+    headings: Map<str, str>
+}
+
+@derive(Copy)
+pub struct FontDemand {
+    pub need_mono: bool
+    pub need_italic: bool
+    pub need_bold_italic: bool
+    pub need_mono_italic: bool
+}
+
+pub fn FontDemand.default() -> FontDemand {
+    FontDemand {
+        need_mono: false
+        need_italic: false
+        need_bold_italic: false
+        need_mono_italic: false
+    }
+}
+
+pub fn FontDemand.all() -> FontDemand {
+    FontDemand {
+        need_mono: true
+        need_italic: true
+        need_bold_italic: true
+        need_mono_italic: true
+    }
 }
 
 pub struct AssembledDocument {
@@ -24,6 +49,7 @@ pub struct AssembledDocument {
     pub title: str
     pub toc_entries: Vec<TocEntry>
     pub internal_links_rewritten: u64
+    pub font_demand: FontDemand
 }
 
 priv struct IndexedPage {
@@ -33,6 +59,13 @@ priv struct IndexedPage {
     tree: bloodpdf.DomTree
     body_id: u32
     id_overrides: Map<u32, str>
+}
+
+priv struct PageIndexMeta {
+    url: str
+    key: str
+    slug: str
+    top_id: str
 }
 
 priv fn heading_level_from_tag(tag: str) -> u8 {
@@ -50,14 +83,57 @@ priv fn heading_level_from_tag(tag: str) -> u8 {
     0u8
 }
 
+/// Serializes an element subtree verbatim without any ID/href override lookups
+/// (used for inline `<svg>` vector emojis inside TOC headings).
+priv fn reserialize_raw_element(
+    tree: bloodpdf.DomTree,
+    node_id: u32,
+    mut out: std.bytes.Bytes,
+    depth: u64,
+) {
+    if depth > 64 {
+        return
+    }
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    let kind = tree.nodes[idx].kind
+    if kind == bloodpdf.NodeKind.Comment {
+        return
+    }
+    if kind == bloodpdf.NodeKind.Text {
+        push_escaped_html_raw(mut out, tree.nodes[idx].text)
+        return
+    }
+    let tag = tree.nodes[idx].tag
+    out.push_byte('<')
+    out.push_str(tag)
+    for attr in tree.nodes[idx].attrs {
+        out.push_byte(' ')
+        out.push_str(attr.name)
+        out.push_str("=\"")
+        push_escaped_html_attr(mut out, attr.value)
+        out.push_byte('"')
+    }
+    out.push_byte('>')
+    if !tree.nodes[idx].is_svg && is_void_tag(tag) {
+        return
+    }
+    for cid in tree.nodes[idx].children {
+        reserialize_raw_element(tree, cid, mut out, depth + 1)
+    }
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_byte('>')
+}
+
 /// Serializes the inner contents of a heading for TOC display, preserving inline
 /// `<svg class="dtp-emoji">` vector icons and inline `<code>`, while unwrapping `<a>` tags
 /// so TOC links never nest `<a>` inside `<a>`.
 priv fn serialize_heading_inner_for_toc(
     tree: bloodpdf.DomTree,
     node_id: u32,
-    empty_ids: Map<u32, str>,
-    empty_hrefs: Map<u32, str>,
     mut out: std.bytes.Bytes,
     depth: u64,
 ) {
@@ -79,20 +155,20 @@ priv fn serialize_heading_inner_for_toc(
     if kind == bloodpdf.NodeKind.Element {
         let tag = tree.nodes[idx].tag
         if eq_ascii_ci(tag, "svg") {
-            reserialize_with_overrides(tree, node_id, empty_ids, empty_hrefs, mut out, 0)
+            reserialize_raw_element(tree, node_id, mut out, 0)
             return
         }
         if eq_ascii_ci(tag, "code") {
             out.push_str("<code>")
             for cid in tree.nodes[idx].children {
-                serialize_heading_inner_for_toc(tree, cid, empty_ids, empty_hrefs, mut out, depth + 1)
+                serialize_heading_inner_for_toc(tree, cid, mut out, depth + 1)
             }
             out.push_str("</code>")
             return
         }
     }
     for cid in tree.nodes[idx].children {
-        serialize_heading_inner_for_toc(tree, cid, empty_ids, empty_hrefs, mut out, depth + 1)
+        serialize_heading_inner_for_toc(tree, cid, mut out, depth + 1)
     }
 }
 
@@ -116,17 +192,32 @@ priv fn lookup_heading_fragment(headings: Map<str, str>, frag: str) -> Option<st
     if headings.lookup(frag) is .Some(target) {
         return .Some(target)
     }
-    let decoded = if frag.contains("%") { percent_decode_path(frag) } else { frag.clone() }
-    if decoded != frag {
-        if headings.lookup(decoded) is .Some(target) {
+    if frag.contains("%") {
+        let decoded = percent_decode_path(frag)
+        if decoded != frag {
+            if headings.lookup(decoded) is .Some(target) {
+                return .Some(target)
+            }
+        }
+        let lower_dec = std.text.ascii_lower_str(decoded)
+        if headings.lookup(lower_dec) is .Some(target) {
+            return .Some(target)
+        }
+        let slug_dec = slugify(decoded, 40)
+        if !slug_dec.is_empty() {
+            if headings.lookup(slug_dec) is .Some(target) {
+                return .Some(target)
+            }
+        }
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(frag)
+    if lower != frag {
+        if headings.lookup(lower) is .Some(target) {
             return .Some(target)
         }
     }
-    let lower = std.text.ascii_lower_str(decoded)
-    if headings.lookup(lower) is .Some(target) {
-        return .Some(target)
-    }
-    let slug = slugify(decoded, 40)
+    let slug = slugify(frag, 40)
     if !slug.is_empty() {
         if headings.lookup(slug) is .Some(target) {
             return .Some(target)
@@ -135,30 +226,21 @@ priv fn lookup_heading_fragment(headings: Map<str, str>, frag: str) -> Option<st
     .None
 }
 
-priv struct PageIndexMeta {
-    url: str
-    key: str
-    slug: str
-    top_id: str
-}
-
 /// Parses a single page's HTML ONCE into a `DomTree`, assigns deterministic page-namespaced
 /// heading IDs (`{page_slug}--{slug}-{idx}`), indexes heading + parent Sphinx `<section id>`
-/// anchors (tracking section node IDs with zero per-node string clones), and collects TOC entries.
+/// anchors, collects TOC entries, and tracks TrueType font-face demand.
 priv fn parse_and_index_page(
     page_html: str,
-    meta: PageIndexMeta,
+    move meta: PageIndexMeta,
     mut heading_counter: u64,
     mut toc: Vec<TocEntry>,
-    empty_ids: Map<u32, str>,
-    empty_hrefs: Map<u32, str>,
+    mut demand: FontDemand,
 ) -> (IndexedPage, Map<str, str>) {
     let tree = bloodpdf.parse_html(page_html)
     let body_id = bloodpdf.dom_find_body(tree)
     let heading_map = Map.new<str, str>()
     let id_overrides = Map.new<u32, str>()
 
-    // Track enclosing `<section id="...">` / `<div class="section" id="...">` via node ID (zero per-node clones)
     let stack: Vec<(u32, Option<u32>)> = [(body_id, .None)]
     while !stack.is_empty() {
         let (id, section_node_opt) = try { stack.pop()? } catch { NotFound => break }
@@ -169,21 +251,34 @@ priv fn parse_and_index_page(
         let child_section_opt = section_node_opt
         if tree.nodes[idx].kind == bloodpdf.NodeKind.Element {
             let tag = tree.nodes[idx].tag
-            if eq_ascii_ci(tag, "section") {
-                if bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") is .Some(sid) {
-                    if !sid.trim().is_empty() {
-                        child_section_opt = .Some(id)
+            if !demand.need_mono && (eq_ascii_ci(tag, "code") || eq_ascii_ci(tag, "pre") || eq_ascii_ci(tag, "kbd") || eq_ascii_ci(tag, "samp")) {
+                demand.need_mono = true
+            }
+            if !demand.need_italic && (eq_ascii_ci(tag, "em") || eq_ascii_ci(tag, "i") || eq_ascii_ci(tag, "cite") || eq_ascii_ci(tag, "var") || eq_ascii_ci(tag, "dfn")) {
+                demand.need_italic = true
+                demand.need_bold_italic = true
+                demand.need_mono_italic = true
+            }
+            if !demand.need_italic {
+                if bloodpdf.DomNode.get_attr(tree.nodes[idx], "style") is .Some(st) {
+                    if contains_ascii_ci(st, "italic") || contains_ascii_ci(st, "oblique") {
+                        demand.need_italic = true
+                        demand.need_bold_italic = true
+                        demand.need_mono_italic = true
                     }
                 }
+            }
+            if eq_ascii_ci(tag, "section") {
+                if bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") is .Some(sid) && !sid.trim().is_empty() {
+                    child_section_opt = .Some(id)
+                }
             } else if eq_ascii_ci(tag, "div") {
-                if bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") is .Some(sid) {
-                    if !sid.trim().is_empty() {
-                        if bloodpdf.DomNode.get_attr(tree.nodes[idx], "class") is .Some(cls) {
-                            if contains_ascii_ci(cls, "section") {
-                                child_section_opt = .Some(id)
-                            }
-                        }
-                    }
+                if bloodpdf.DomNode.get_attr(tree.nodes[idx], "id") is .Some(sid)
+                    && !sid.trim().is_empty()
+                    && bloodpdf.DomNode.get_attr(tree.nodes[idx], "class") is .Some(cls)
+                    && contains_ascii_ci(cls, "section")
+                {
+                    child_section_opt = .Some(id)
                 }
             } else {
                 let lvl = heading_level_from_tag(tag)
@@ -223,14 +318,7 @@ priv fn parse_and_index_page(
                         if lvl <= 4u8 {
                             let toc_inner_buf = std.bytes.Bytes.new()
                             for cid in tree.nodes[idx].children {
-                                serialize_heading_inner_for_toc(
-                                    tree,
-                                    cid,
-                                    empty_ids,
-                                    empty_hrefs,
-                                    mut toc_inner_buf,
-                                    0,
-                                )
+                                serialize_heading_inner_for_toc(tree, cid, mut toc_inner_buf, 0)
                             }
                             let rich_html = std.bytes.Bytes.into_str_lossy(move toc_inner_buf).trim()
                             toc.push(TocEntry {
@@ -253,9 +341,9 @@ priv fn parse_and_index_page(
 
     (
         IndexedPage {
-            url: meta.url.clone()
-            page_key: meta.key.clone()
-            page_top_id: meta.top_id.clone()
+            url: move meta.url
+            page_key: move meta.key
+            page_top_id: move meta.top_id
             tree: move tree
             body_id: body_id
             id_overrides: move id_overrides
@@ -307,7 +395,10 @@ priv fn collect_href_overrides(
                                 rewritten += 1
                             }
                         }
-                    } else if !trimmed.is_empty() {
+                    } else if !trimmed.is_empty()
+                        && !matches_ascii_at(trimmed, 0, "mailto:")
+                        && !matches_ascii_at(trimmed, 0, "tel:")
+                    {
                         let resolved_key = if parsed_base_opt is .Some(pb) {
                             normalize_page_key_with_base(trimmed, pb, base_origin)
                         } else {
@@ -337,7 +428,6 @@ priv fn collect_href_overrides(
                                     href_overrides.insert(id, remapped)
                                 }
                             } else if is_synthetic_local && trimmed.starts_with("http://docs.local") {
-                                // Never leak synthetic placeholder origin into non-captured PDF links
                                 href_overrides.insert(id, strip_origin_prefix(trimmed))
                             }
                         }
@@ -423,13 +513,12 @@ priv fn reserialize_with_overrides(
         out.push_byte(' ')
         out.push_str(attr.name)
         out.push_str("=\"")
-        if eq_ascii_ci(attr.name, "id") && override_id is .Some(new_id) {
+        if override_id is .Some(new_id) && eq_ascii_ci(attr.name, "id") {
             push_escaped_html_attr(mut out, new_id)
             wrote_id = true
-        } else if eq_ascii_ci(attr.name, "href") && override_href is .Some(new_href) {
+        } else if override_href is .Some(new_href) && eq_ascii_ci(attr.name, "href") {
             push_escaped_html_attr(mut out, new_href)
         } else {
-            // Borrow attr.value directly without cloning huge base64 data URIs
             push_escaped_html_attr(mut out, attr.value)
         }
         out.push_byte('"')
@@ -456,869 +545,53 @@ priv fn reserialize_with_overrides(
     out.push_byte('>')
 }
 
-/// Collapses runs of ASCII whitespace into single spaces and trims ends.
-pub fn collapse_whitespace(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let in_space = true
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
-        let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
-        if ws {
-            if !in_space {
-                out.push_byte(' ')
-                in_space = true
-            }
-        } else {
-            out.push_byte(b)
-            in_space = false
-        }
-    }
-    std.bytes.Bytes.into_str_lossy(move out).trim()
+priv struct DocumentHeadArgs {
+    doc_title: str
+    site_css: str
+    html_attrs: str
+    body_attrs: str
+    page_css: str
+    user_css_style: str
 }
 
-priv fn extract_template_text(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes.Bytes, depth: u64) {
-    if depth > 64 {
-        return
-    }
-    let idx = node_id.to_u64()
-    if idx >= tree.nodes.len() {
-        return
-    }
-    let kind = tree.nodes[idx].kind
-    if kind == bloodpdf.NodeKind.Comment {
-        return
-    }
-    if kind == bloodpdf.NodeKind.Text {
-        out.push_str(tree.nodes[idx].text)
-        return
-    }
-    if kind == bloodpdf.NodeKind.Element {
-        let tag = tree.nodes[idx].tag
-        if eq_ascii_ci(tag, "style") || eq_ascii_ci(tag, "script") {
-            return
-        }
-        if bloodpdf.DomNode.get_attr(tree.nodes[idx], "class") is .Some(cls) {
-            for t in std.text.split_whitespace(cls) {
-                if t == "pageNumber" {
-                    out.push_str("{page}")
-                    return
-                }
-                if t == "totalPages" {
-                    out.push_str("{pages}")
-                    return
-                }
-                if t == "title" {
-                    out.push_str("{title}")
-                    return
-                }
-            }
-        }
-    }
-    for cid in tree.nodes[idx].children {
-        extract_template_text(tree, cid, mut out, depth + 1)
-    }
-}
-
-/// Detects whether a header/footer template actually contains HTML markup rather than
-/// literal angle brackets like `"A < B"` or `"Docs <2.0>"`.
-priv fn looks_like_html_template(s: str) -> bool {
-    let n = s.len()
-    let i = 0u64
-    while i < n {
-        if s.byte(i) == '<' && i + 1 < n {
-            let next = s.byte(i + 1)
-            if next == '/'
-                || matches_ascii_at(s, i, "<span")
-                || matches_ascii_at(s, i, "<div")
-                || matches_ascii_at(s, i, "<style")
-                || matches_ascii_at(s, i, "<p>")
-                || matches_ascii_at(s, i, "<p ")
-                || matches_ascii_at(s, i, "<br")
-                || matches_ascii_at(s, i, "<strong")
-                || matches_ascii_at(s, i, "<em")
-                || matches_ascii_at(s, i, "<small")
-                || matches_ascii_at(s, i, "<b ")
-                || matches_ascii_at(s, i, "<b>")
-                || matches_ascii_at(s, i, "<i ")
-                || matches_ascii_at(s, i, "<i>")
-            {
-                return true
-            }
-        }
-        i += 1
-    }
-    false
-}
-
-/// Converts a user header/footer template (plain text, `{page}`/`{pages}`/`{title}`,
-/// or legacy Puppeteer `<span class="pageNumber">`/`totalPages`/`title`, including `<style>` blocks)
-/// into a CSS3 `content:` expression for `@page` margin boxes.
-pub fn template_to_css_content(raw_template: str, doc_title: str) -> str {
-    let trimmed = raw_template.trim()
-    if trimmed.is_empty() {
-        return "none"
-    }
-    let extracted = if looks_like_html_template(trimmed) {
-        let tree = bloodpdf.parse_html(trimmed)
-        let body = bloodpdf.dom_find_body(tree)
-        let tbuf = std.bytes.Bytes.new()
-        extract_template_text(tree, body, mut tbuf, 0)
-        std.bytes.Bytes.into_str_lossy(move tbuf)
+priv fn write_document_head(mut html_buf: std.bytes.Bytes, args: DocumentHeadArgs) {
+    let accent = if !args.site_css.is_empty() { detect_accent_color(args.site_css) } else { "#2563eb" }
+    html_buf.push_str("<!DOCTYPE html>\n<html")
+    if !args.site_css.is_empty() && !args.html_attrs.is_empty() {
+        html_buf.push_str(args.html_attrs)
     } else {
-        trimmed
+        html_buf.push_str(" lang=\"en\" data-theme=\"light\"")
     }
-    let plain = collapse_whitespace(sanitize_pdf_text(extracted))
-    if plain.is_empty() {
-        return "none"
-    }
-    let safe_title = sanitize_pdf_text(doc_title)
-    let with_title = plain.replace("{title}", safe_title)
-
-    // Split around {page} and {pages} tokens into CSS content parts (UTF-8 safe via matches_ascii_at)
-    let parts: Vec<str> = []
-    let pos = 0u64
-    let buf = std.bytes.Bytes.new()
-    while pos < with_title.len() {
-        let b = with_title.byte(pos)
-        if b == '{' && matches_ascii_at(with_title, pos, "{page}") {
-            if !buf.is_empty() {
-                parts.push(css_quote(std.text.from_utf8_lossy(buf.view_of())))
-                buf.clear()
-            }
-            parts.push("counter(page)")
-            pos += 6
-        } else if b == '{' && matches_ascii_at(with_title, pos, "{pages}") {
-            if !buf.is_empty() {
-                parts.push(css_quote(std.text.from_utf8_lossy(buf.view_of())))
-                buf.clear()
-            }
-            parts.push("counter(pages)")
-            pos += 7
-        } else {
-            buf.push_byte(b)
-            pos += 1
-        }
-    }
-    if !buf.is_empty() {
-        parts.push(css_quote(std.bytes.Bytes.into_str_lossy(move buf)))
-    }
-    if parts.is_empty() {
-        return "none"
-    }
-    std.text.join(parts, " ")
-}
-
-priv fn css_quote(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
-    out.push_byte('"')
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '"' || b == '\\' {
-            out.push_byte('\\')
-            out.push_byte(b)
-        } else if b == '<' {
-            // CSS escape for `<` so untrusted strings can never form `</style>` in `<style>`
-            out.push_str("\\3c ")
-        } else if b == '\n' || b == '\r' || b == 0x0Cu8 || b == 0u8 {
-            out.push_byte(' ')
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.push_byte('"')
-    std.bytes.Bytes.into_str_lossy(move out)
-}
-
-priv fn is_safe_css_color(candidate: str) -> bool {
-    if candidate.is_empty() || candidate.len() > 64 {
-        return false
-    }
-    if candidate.starts_with("#") {
-        let n = candidate.len()
-        if n != 4 && n != 5 && n != 7 && n != 9 {
-            return false
-        }
-        for i in 1..n {
-            let b = candidate.byte(i)
-            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-            if !is_hex {
-                return false
-            }
-        }
-        return true
-    }
-    let lower = std.text.ascii_lower_str(candidate)
-    let open_idx = if lower.starts_with("rgb(") || lower.starts_with("hsl(") {
-        3u64
-    } else if lower.starts_with("rgba(") || lower.starts_with("hsla(") {
-        4u64
+    html_buf.push_str(">\n<head>\n<meta charset=\"utf-8\">\n<title>")
+    push_escaped_html_text(mut html_buf, args.doc_title)
+    html_buf.push_str("</title>\n")
+    if !args.site_css.is_empty() {
+        html_buf.push_str("<style>\n")
+        push_sanitized_site_css(mut html_buf, args.site_css)
+        html_buf.push_str("\n</style>\n<style>\n")
+        html_buf.push_str(site_css_print_hardening_css(accent))
     } else {
-        return false
+        html_buf.push_str("<style>\n")
+        html_buf.push_str(default_print_css(accent))
     }
-    if !lower.ends_with(")") || lower.len() <= open_idx + 2 {
-        return false
+    if !args.page_css.is_empty() {
+        html_buf.push_str("\n")
+        html_buf.push_str(escape_style_rawtext(args.page_css))
     }
-    // Enforce exactly one balanced `(...)` with strict numeric/unit characters inside
-    let inner_end = lower.len() - 1
-    for i in (open_idx + 1)..inner_end {
-        let b = lower.byte(i)
-        let ok = (b >= '0' && b <= '9')
-            || (b >= 'a' && b <= 'z')
-            || b == ',' || b == '.' || b == '%' || b == '/' || b == ' ' || b == '-' || b == '+'
-        if !ok {
-            return false
-        }
+    if !args.user_css_style.is_empty() {
+        html_buf.push_str("\n/* User --cssStyle */\n")
+        push_escaped_style_slice(mut html_buf, args.user_css_style, 0, args.user_css_style.len())
     }
-    true
-}
-
-/// Streams `css[start..end]` into `out`, neutralizing case-insensitive `</style` sequences
-/// so embedded CSS can never break out of an HTML5 `<style>...</style>` rawtext element.
-priv fn push_escaped_style_slice(mut out: std.bytes.Bytes, css: str, start: u64, end: u64) {
-    let i = start
-    let run_start = start
-    while i < end {
-        if css.byte(i) == '<' && i + 7 <= end && matches_ascii_at(css, i, "</style") {
-            if i > run_start {
-                out.push_str(css[run_start..i])
-            }
-            out.push_str("<\\/style")
-            i += 7
-            run_start = i
-            continue
-        }
-        i += 1
+    html_buf.push_str("\n</style>\n</head>\n<body")
+    if !args.site_css.is_empty() && !args.body_attrs.is_empty() {
+        html_buf.push_str(args.body_attrs)
     }
-    if run_start < end {
-        out.push_str(css[run_start..end])
-    }
-}
-
-/// Neutralizes case-insensitive `</style` sequences so CSS embedded in `<style>...</style>`
-/// can never break out of HTML5 rawtext context.
-pub fn escape_style_rawtext(css: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(css.len())
-    push_escaped_style_slice(mut out, css, 0, css.len())
-    std.bytes.Bytes.into_str_lossy(move out)
-}
-
-/// Advances past a CSS `/* ... */` comment starting at `pos` (where `s[pos..pos+2] == "/*"`).
-priv fn skip_css_comment(s: str, pos: u64, end: u64) -> u64 {
-    let p = pos + 2
-    while p + 1 < end && !(s.byte(p) == '*' && s.byte(p + 1) == '/') {
-        p += 1
-    }
-    if p + 1 < end { p + 2 } else { end }
-}
-
-/// Advances past a quoted CSS string starting at `pos` (where `s[pos]` is `"` or `'`).
-priv fn skip_css_string(s: str, pos: u64, end: u64) -> u64 {
-    let q = s.byte(pos)
-    let p = pos + 1
-    while p < end {
-        let c = s.byte(p)
-        if c == '\\' && p + 1 < end {
-            p += 2
-            continue
-        }
-        p += 1
-        if c == q {
-            break
-        }
-    }
-    p
-}
-
-/// Advances past a brace-balanced CSS block starting at the opening `{` at `open_brace`.
-priv fn skip_balanced_css_block(css: str, open_brace: u64, n: u64) -> u64 {
-    let p = open_brace + 1
-    let depth = 1u64
-    while p < n && depth > 0 {
-        let c = css.byte(p)
-        if c == '/' && p + 1 < n && css.byte(p + 1) == '*' {
-            p = skip_css_comment(css, p, n)
-            continue
-        }
-        if c == '"' || c == '\'' {
-            p = skip_css_string(css, p, n)
-            continue
-        }
-        if c == '{' {
-            depth += 1
-        } else if c == '}' {
-            depth -= 1
-        }
-        p += 1
-    }
-    p
-}
-
-/// Single-pass brace-aware extractor for the light-mode primary brand/accent color across
-/// documentation frameworks (Infima/Docusaurus, VitePress, MkDocs Material, Starlight,
-/// Tailwind/Mintlify/Nextra, generic CSS vars), skipping dark-theme scopes at any nesting depth.
-pub fn detect_accent_color(site_css: str) -> str {
-    if site_css.is_empty() {
-        return "#2563eb"
-    }
-    let needles: Vec<str> = [
-        "--ifm-color-primary:",
-        "--vp-c-brand-1:",
-        "--vp-c-brand:",
-        "--md-primary-fg-color:",
-        "--sl-color-accent:",
-        "--color-primary:",
-        "--brand-color:",
-        "--accent-color:",
-        "--primary-color:",
-    ]
-    let found: Vec<str> = ["", "", "", "", "", "", "", "", ""]
-    let dark_stack: Vec<bool> = []
-    let dark_depth = 0u64
-
-    let n = site_css.len()
-    let i = 0u64
-    let header_start = 0u64
-
-    while i < n {
-        let b = site_css.byte(i)
-        if b == '/' && i + 1 < n && site_css.byte(i + 1) == '*' {
-            i = skip_css_comment(site_css, i, n)
-            continue
-        }
-        if b == '"' || b == '\'' {
-            i = skip_css_string(site_css, i, n)
-            continue
-        }
-        if b == '{' {
-            let is_dark = selector_contains_ascii_ci(site_css, header_start, i, "dark")
-            dark_stack.push(is_dark)
-            if is_dark {
-                dark_depth += 1
-            }
-            i += 1
-            header_start = i
-            continue
-        }
-        if b == '}' {
-            if !dark_stack.is_empty() {
-                let was_dark = try { dark_stack.pop()? } catch { NotFound => false }
-                if was_dark && dark_depth > 0 {
-                    dark_depth -= 1
-                }
-            }
-            i += 1
-            header_start = i
-            continue
-        }
-        if b == ';' {
-            i += 1
-            header_start = i
-            continue
-        }
-        // Only inspect custom property declarations at declaration start outside dark-mode scopes
-        let at_decl = i == 0 || {
-            let prev = site_css.byte(i - 1)
-            prev == '{' || prev == ';' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r'
-        }
-        if dark_depth == 0 && at_decl && b == '-' && i + 1 < n && site_css.byte(i + 1) == '-' {
-            let matched_opt: Option<u64> = .None
-            let needle_len = 0u64
-            for p in 0..needles.len() {
-                if matches_ascii_at(site_css, i, needles[p]) {
-                    matched_opt = .Some(p)
-                    needle_len = needles[p].len()
-                    break
-                }
-            }
-            if matched_opt is .Some(matched_idx) {
-                let val_start = i + needle_len
-                let val_end = val_start
-                while val_end < n && site_css.byte(val_end) != ';' && site_css.byte(val_end) != '}' && site_css.byte(val_end) != '!' {
-                    val_end += 1
-                }
-                let candidate = site_css[val_start..val_end].trim()
-                if is_safe_css_color(candidate) {
-                    found[matched_idx] = candidate.clone()
-                }
-                i = val_end
-                continue
-            }
-        }
-        i += 1
-    }
-
-    for c in found {
-        if !c.is_empty() {
-            return c.clone()
-        }
-    }
-    "#2563eb"
-}
-
-/// Zero-allocation ASCII case-insensitive substring check inside selector slice `hay[start..end]`,
-/// skipping CSS comments `/* ... */` so commented text never triggers a false positive.
-priv fn selector_contains_ascii_ci(hay: str, start: u64, end: u64, needle_lower: str) -> bool {
-    let nlen = needle_lower.len()
-    if nlen == 0 || end <= start || (end - start) < nlen {
-        return false
-    }
-    let p = start
-    while p < end {
-        if hay.byte(p) == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
-            p = skip_css_comment(hay, p, end)
-            continue
-        }
-        if p + nlen > end {
-            return false
-        }
-        let ok = for k in 0..nlen {
-            let b = hay.byte(p + k)
-            let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-            if lb != needle_lower.byte(k) {
-                break false
-            }
-        } else {
-            true
-        }
-        if ok {
-            return true
-        }
-        p += 1
-    }
-    false
-}
-
-/// Checks if a statement slice `hay[start..end]` starts (after leading whitespace/comments)
-/// with `@import` (case-insensitive).
-priv fn statement_is_at_import(hay: str, start: u64, end: u64) -> bool {
-    let p = start
-    while p < end {
-        let b = hay.byte(p)
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-            p += 1
-            continue
-        }
-        if b == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
-            p = skip_css_comment(hay, p, end)
-            continue
-        }
-        return p + 7 <= end && matches_ascii_at(hay, p, "@import")
-    }
-    false
-}
-
-/// Checks if an at-rule header `hay[start..end]` is dead for static light-mode print
-/// (`@font-face`, `@keyframes`, `@-webkit-keyframes`, or `@media` targeting dark mode,
-/// reduced motion, or hover pointers).
-priv fn at_rule_header_is_dead_for_print(hay: str, start: u64, end: u64) -> bool {
-    let p = start
-    while p < end {
-        let b = hay.byte(p)
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-            p += 1
-            continue
-        }
-        if b == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
-            p = skip_css_comment(hay, p, end)
-            continue
-        }
-        if b != '@' {
-            return false
-        }
-        if matches_ascii_at(hay, p, "@font-face")
-            || matches_ascii_at(hay, p, "@keyframes")
-            || matches_ascii_at(hay, p, "@-webkit-keyframes")
-        {
-            return true
-        }
-        if matches_ascii_at(hay, p, "@media") {
-            return (selector_contains_ascii_ci(hay, p, end, "prefers-color-scheme")
-                    && selector_contains_ascii_ci(hay, p, end, "dark"))
-                || selector_contains_ascii_ci(hay, p, end, "prefers-reduced-motion")
-                || selector_contains_ascii_ci(hay, p, end, "hover:")
-                || selector_contains_ascii_ci(hay, p, end, "hover :")
-        }
-        return false
-    }
-    false
-}
-
-/// Checks if a single CSS selector branch `hay[start..end]` contains any browser-UI / non-print
-/// pseudo-element (`::-webkit-*`, `::-moz-*`, `::-ms-*`, `::marker`, `::backdrop`, `::placeholder`,
-/// etc.), interactive-only pseudo-class (`:hover`, `:focus`, `:focus-visible`, `:focus-within`,
-/// `:active`), or explicit dark-theme selector (`[data-theme='dark']` / `[data-theme="dark"]`).
-priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> bool {
-    let p = start
-    while p < end {
-        let b = hay.byte(p)
-        if b == '/' && p + 1 < end && hay.byte(p + 1) == '*' {
-            p = skip_css_comment(hay, p, end)
-            continue
-        }
-        if b == '"' || b == '\'' {
-            p = skip_css_string(hay, p, end)
-            continue
-        }
-        if b == '[' {
-            if matches_ascii_at(hay, p, "[data-theme='dark']")
-                || matches_ascii_at(hay, p, "[data-theme=\"dark\"]")
-                || matches_ascii_at(hay, p, "[data-theme=dark]")
-            {
-                return true
-            }
-        }
-        if b == ':' {
-            if p + 1 < end && hay.byte(p + 1) == ':' {
-                let id_start = p + 2
-                let id_end = id_start
-                while id_end < end {
-                    let c = hay.byte(id_end)
-                    let ok = (c >= 'a' && c <= 'z')
-                        || (c >= 'A' && c <= 'Z')
-                        || (c >= '0' && c <= '9')
-                        || c == '-' || c == '_'
-                    if !ok {
-                        break
-                    }
-                    id_end += 1
-                }
-                if id_end > id_start {
-                    let name = hay[id_start..id_end]
-                    let is_print_pseudo = eq_ascii_ci(name, "before")
-                        || eq_ascii_ci(name, "after")
-                        || eq_ascii_ci(name, "first-line")
-                        || eq_ascii_ci(name, "first-letter")
-                    if !is_print_pseudo {
-                        return true
-                    }
-                }
-                p = id_end
-                continue
-            }
-            if matches_ascii_at(hay, p, ":-webkit-")
-                || matches_ascii_at(hay, p, ":-moz-")
-                || matches_ascii_at(hay, p, ":-ms-")
-            {
-                return true
-            }
-            let id_start = p + 1
-            let id_end = id_start
-            while id_end < end {
-                let c = hay.byte(id_end)
-                let ok = (c >= 'a' && c <= 'z')
-                    || (c >= 'A' && c <= 'Z')
-                    || (c >= '0' && c <= '9')
-                    || c == '-' || c == '_'
-                if !ok {
-                    break
-                }
-                id_end += 1
-            }
-            if id_end > id_start {
-                let pname = hay[id_start..id_end]
-                if eq_ascii_ci(pname, "hover")
-                    || eq_ascii_ci(pname, "focus")
-                    || eq_ascii_ci(pname, "focus-visible")
-                    || eq_ascii_ci(pname, "focus-within")
-                    || eq_ascii_ci(pname, "active")
-                {
-                    return true
-                }
-            }
-        }
-        p += 1
-    }
-    false
-}
-
-/// Filters a comma-separated CSS selector list `css[start..end]`, dropping only the individual
-/// selector branches that contain non-print / interactive / dark-theme selectors while preserving
-/// valid sibling selectors. Returns `true` if at least one valid selector remains.
-priv fn emit_filtered_selector_list(mut out: std.bytes.Bytes, css: str, start: u64, end: u64) -> bool {
-    if !selector_branch_has_non_print_pseudo(css, start, end) {
-        push_escaped_style_slice(mut out, css, start, end)
-        return true
-    }
-    let kept = 0u64
-    let bstart = start
-    let p = start
-    let paren_depth = 0u64
-    let bracket_depth = 0u64
-
-    while p <= end {
-        let at_split = p == end
-        if !at_split {
-            let b = css.byte(p)
-            if b == '/' && p + 1 < end && css.byte(p + 1) == '*' {
-                p = skip_css_comment(css, p, end)
-                continue
-            }
-            if b == '"' || b == '\'' {
-                p = skip_css_string(css, p, end)
-                continue
-            }
-            if b == '(' {
-                paren_depth += 1
-                p += 1
-                continue
-            }
-            if b == ')' && paren_depth > 0 {
-                paren_depth -= 1
-                p += 1
-                continue
-            }
-            if b == '[' {
-                bracket_depth += 1
-                p += 1
-                continue
-            }
-            if b == ']' && bracket_depth > 0 {
-                bracket_depth -= 1
-                p += 1
-                continue
-            }
-            if b == ',' && paren_depth == 0 && bracket_depth == 0 {
-                at_split = true
-            }
-        }
-        if at_split {
-            let trimmed = css[bstart..p].trim()
-            if !trimmed.is_empty() && !selector_branch_has_non_print_pseudo(css, bstart, p) {
-                if kept > 0 {
-                    out.push_byte(',')
-                }
-                push_escaped_style_slice(mut out, css, bstart, p)
-                kept += 1
-            }
-            bstart = p + 1
-        }
-        p += 1
-    }
-    kept > 0
-}
-
-/// Streams a leaf CSS declaration block `css[start..end]` (`{ ... }`) into `out`,
-/// flushing every slice via `push_escaped_style_slice` (immune to `\</style>` RAWTEXT breakouts),
-/// expanding lightningcss-minified `list-style:outside`, and separating adjacent minified `)var(`.
-priv fn push_sanitized_decl_block(mut out: std.bytes.Bytes, css: str, start: u64, end: u64) {
-    let i = start
-    let run_start = start
-    while i < end {
-        let b = css.byte(i)
-        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
-            if i > run_start {
-                push_escaped_style_slice(mut out, css, run_start, i)
-            }
-            i = skip_css_comment(css, i, end)
-            run_start = i
-            continue
-        }
-        if b == '"' || b == '\'' {
-            i = skip_css_string(css, i, end)
-            continue
-        }
-        // Expand lightningcss-minified `list-style:outside` -> `list-style:disc outside`
-        // (CSS spec shorthand resets list-style-type to `disc`, needed over Tailwind preflight `none`)
-        let at_decl_start = i == start || {
-            let prev = css.byte(i - 1)
-            prev == '{' || prev == ';' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r'
-        }
-        if at_decl_start && matches_ascii_at(css, i, "list-style:") {
-            let j = i + 11
-            while j < end && (css.byte(j) == ' ' || css.byte(j) == '\t') {
-                j += 1
-            }
-            if j + 7 <= end && matches_ascii_at(css, j, "outside") {
-                let after = j + 7
-                let k = after
-                while k < end && (css.byte(k) == ' ' || css.byte(k) == '\t') {
-                    k += 1
-                }
-                if k >= end || css.byte(k) == ';' || css.byte(k) == '}' || css.byte(k) == '!' {
-                    if i > run_start {
-                        push_escaped_style_slice(mut out, css, run_start, i)
-                    }
-                    out.push_str("list-style:disc outside")
-                    i = after
-                    run_start = i
-                    continue
-                }
-            }
-        }
-        // Minified CSS like `font:var(--w)var(--sz)/var(--lh)var(--fam)` or `var(--w)solid`:
-        // insert a space after `)` when immediately followed by an ident/number/color token
-        if b == ')' && i + 1 < end {
-            let nx = css.byte(i + 1)
-            let needs_space = (nx >= 'a' && nx <= 'z')
-                || (nx >= 'A' && nx <= 'Z')
-                || (nx >= '0' && nx <= '9')
-                || nx == '#'
-            if needs_space {
-                push_escaped_style_slice(mut out, css, run_start, i + 1)
-                out.push_byte(' ')
-                i += 1
-                run_start = i
-                continue
-            }
-        }
-        i += 1
-    }
-    if run_start < end {
-        push_escaped_style_slice(mut out, css, run_start, end)
-    }
-}
-
-/// Returns true if a CSS declaration block `css[start..end]` uses `mask-image` or
-/// `-webkit-mask-image` (used by icon-mask frameworks like MkDocs Material / Sphinx Furo),
-/// which would otherwise paint solid unmasked colored squares in engines without CSS masking.
-priv fn decl_block_has_mask_image(css: str, start: u64, end: u64) -> bool {
-    let i = start
-    while i < end {
-        let b = css.byte(i)
-        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
-            i = skip_css_comment(css, i, end)
-            continue
-        }
-        if b == '"' || b == '\'' {
-            i = skip_css_string(css, i, end)
-            continue
-        }
-        let at_prop_start = i == start || {
-            let prev = css.byte(i - 1)
-            prev == '{' || prev == ';' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r'
-        }
-        if at_prop_start {
-            if matches_ascii_at(css, i, "mask-image:") || matches_ascii_at(css, i, "-webkit-mask-image:") {
-                return true
-            }
-            if matches_ascii_at(css, i, "mask-image ") || matches_ascii_at(css, i, "-webkit-mask-image ") {
-                return true
-            }
-        }
-        i += 1
-    }
-    false
-}
-
-/// Returns true if a CSS selector slice `css[start..end]` targets `:before`, `::before`,
-/// `:after`, or `::after` pseudo-elements outside strings/comments.
-priv fn selector_targets_pseudo_content(css: str, start: u64, end: u64) -> bool {
-    let i = start
-    while i < end {
-        let b = css.byte(i)
-        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
-            i = skip_css_comment(css, i, end)
-            continue
-        }
-        if b == '"' || b == '\'' {
-            i = skip_css_string(css, i, end)
-            continue
-        }
-        if b == ':' {
-            let p = if i + 1 < end && css.byte(i + 1) == ':' { i + 2 } else { i + 1 }
-            if matches_ascii_at(css, p, "before") || matches_ascii_at(css, p, "after") {
-                return true
-            }
-        }
-        i += 1
-    }
-    false
-}
-
-/// Single-pass streaming site-CSS sanitizer: strips dead print at-rules (`@font-face`,
-/// `@keyframes`, dark/hover/reduced-motion `@media`), non-print/interactive/dark selectors,
-/// unrenderable CSS `mask-image` icon pseudo-elements, comments, and external `@import ...;`;
-/// expands minified `list-style:outside` and `)var(` tokens; and neutralizes `</style` into `out`.
-pub fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) {
-    let n = css.len()
-    let i = 0u64
-    let seg_start = 0u64
-
-    while i < n {
-        let b = css.byte(i)
-        if b == '/' && i + 1 < n && css.byte(i + 1) == '*' {
-            if i == seg_start {
-                i = skip_css_comment(css, i, n)
-                seg_start = i
-            } else {
-                i = skip_css_comment(css, i, n)
-            }
-            continue
-        }
-        if b == '"' || b == '\'' {
-            i = skip_css_string(css, i, n)
-            continue
-        }
-        if b == '{' {
-            if at_rule_header_is_dead_for_print(css, seg_start, i) {
-                i = skip_balanced_css_block(css, i, n)
-                seg_start = i
-                continue
-            }
-            let j = i + 1
-            let has_nested = false
-            while j < n {
-                let c = css.byte(j)
-                if c == '/' && j + 1 < n && css.byte(j + 1) == '*' {
-                    j = skip_css_comment(css, j, n)
-                    continue
-                }
-                if c == '"' || c == '\'' {
-                    j = skip_css_string(css, j, n)
-                    continue
-                }
-                if c == '{' {
-                    has_nested = true
-                    break
-                }
-                if c == '}' {
-                    break
-                }
-                j += 1
-            }
-
-            if !has_nested && j < n && css.byte(j) == '}' {
-                // Check short selector first (eliminates ~98% of declaration-block mask scans)
-                let is_masked_pseudo = selector_targets_pseudo_content(css, seg_start, i)
-                    && decl_block_has_mask_image(css, i, j + 1)
-                if !is_masked_pseudo && emit_filtered_selector_list(mut out, css, seg_start, i) {
-                    push_sanitized_decl_block(mut out, css, i, j + 1)
-                }
-                i = j + 1
-                seg_start = i
-                continue
-            } else {
-                push_escaped_style_slice(mut out, css, seg_start, i + 1)
-                i += 1
-                seg_start = i
-                continue
-            }
-        }
-        if b == ';' {
-            if !statement_is_at_import(css, seg_start, i) {
-                push_escaped_style_slice(mut out, css, seg_start, i + 1)
-            }
-            i += 1
-            seg_start = i
-            continue
-        }
-        if b == '}' {
-            push_escaped_style_slice(mut out, css, seg_start, i + 1)
-            i += 1
-            seg_start = i
-            continue
-        }
-        i += 1
-    }
-    if seg_start < n {
-        push_escaped_style_slice(mut out, css, seg_start, n)
-    }
+    html_buf.push_str(">\n")
 }
 
 /// Builds the complete, self-contained HTML5 + CSS3 Paged Media document ready for `bloodpdf`.
-/// Single-parse architecture: each page is parsed ONCE, indexed, and streamed directly into the
-/// pre-sized final HTML buffer with heading ID + hyperlink overrides applied in a single pass.
-pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
+/// Takes ownership of `crawl` so source pages and raw CSS are freed immediately after assembly.
+pub fn assemble_document(move crawl: CrawlResult, cfg: Config) -> AssembledDocument {
     let doc_title = if !cfg.cover_title.is_empty() {
         cfg.cover_title.clone()
     } else if !crawl.pages.is_empty() && !crawl.pages[0].title.is_empty() {
@@ -1327,19 +600,29 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
         "Documentation"
     }
 
-    // Pass 1: parse each page ONCE, collect deterministic heading IDs, TOC & anchor map
     let toc: Vec<TocEntry> = []
     let anchor_map = Map.new<str, PageAnchorEntry>()
     let indexed_pages: Vec<IndexedPage> = []
-    let empty_ids = Map.new<u32, str>()
-    let empty_hrefs = Map.new<u32, str>()
     let heading_counter = 0u64
     let est_pages_bytes = 0u64
+    let demand = FontDemand.default()
+    if !crawl.site_css.is_empty() || !cfg.css_style.is_empty() {
+        if contains_ascii_ci(crawl.site_css, "italic")
+            || contains_ascii_ci(crawl.site_css, "oblique")
+            || contains_ascii_ci(cfg.css_style, "italic")
+            || contains_ascii_ci(cfg.css_style, "oblique")
+        {
+            demand.need_italic = true
+            demand.need_bold_italic = true
+            demand.need_mono_italic = true
+        }
+    }
 
+    // Pass 1: parse each page ONCE, collect deterministic heading IDs, TOC, anchor map & font demand
     for i in 0..crawl.pages.len() {
         let page = crawl.pages[i]
         est_pages_bytes += page.content_html.len() + 64
-        let page_key = normalize_page_key(page.url, page.url) ?? canonicalize_path(url_pathname(page.url))
+        let page_key = canonicalize_path(url_pathname(page.url))
         let page_slug = build_page_slug(page_key)
         let page_top_id = "page-${page_slug}-${i}"
 
@@ -1353,20 +636,21 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
             },
             mut heading_counter,
             mut toc,
-            empty_ids,
-            empty_hrefs,
+            mut demand,
         )
 
         if !anchor_map.contains(page_key) {
             anchor_map.insert(page_key, PageAnchorEntry {
-                page_top_id: page_top_id.clone()
+                page_top_id: move page_top_id
                 headings: move heading_map
             })
         }
         indexed_pages.push(move indexed)
     }
 
-    // Build Cover HTML, TOC HTML, @page rules & detect light-mode accent color
+    // Release raw crawled page HTML strings immediately now that pages are indexed
+    crawl.pages.clear()
+
     let cover_html = if cfg.disable_cover {
         ""
     } else {
@@ -1378,41 +662,20 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
         build_toc_html(cfg.toc_title, toc.view_of())
     }
     let page_css = build_page_css(cfg, doc_title)
-    let accent = detect_accent_color(crawl.site_css)
 
     let est_total = est_pages_bytes + crawl.site_css.len() + cover_html.len() + toc_html.len() + 20_000
     let html_buf = std.bytes.Bytes.with_capacity(est_total)
-    html_buf.push_str("<!DOCTYPE html>\n<html")
-    if !crawl.site_css.is_empty() && !crawl.html_attrs.is_empty() {
-        html_buf.push_str(crawl.html_attrs)
-    } else {
-        html_buf.push_str(" lang=\"en\" data-theme=\"light\"")
-    }
-    html_buf.push_str(">\n<head>\n<meta charset=\"utf-8\">\n<title>")
-    push_escaped_html_text(mut html_buf, doc_title)
-    html_buf.push_str("</title>\n")
-    if !crawl.site_css.is_empty() {
-        html_buf.push_str("<style>\n")
-        push_sanitized_site_css(mut html_buf, crawl.site_css)
-        html_buf.push_str("\n</style>\n<style>\n")
-        html_buf.push_str(site_css_print_hardening_css(accent))
-    } else {
-        html_buf.push_str("<style>\n")
-        html_buf.push_str(default_print_css(accent))
-    }
-    if !page_css.is_empty() {
-        html_buf.push_str("\n")
-        html_buf.push_str(escape_style_rawtext(page_css))
-    }
-    if !cfg.css_style.is_empty() {
-        html_buf.push_str("\n/* User --cssStyle */\n")
-        push_escaped_style_slice(mut html_buf, cfg.css_style, 0, cfg.css_style.len())
-    }
-    html_buf.push_str("\n</style>\n</head>\n<body")
-    if !crawl.site_css.is_empty() && !crawl.body_attrs.is_empty() {
-        html_buf.push_str(crawl.body_attrs)
-    }
-    html_buf.push_str(">\n")
+    write_document_head(
+        mut html_buf,
+        DocumentHeadArgs {
+            doc_title: doc_title.clone()
+            site_css: move crawl.site_css
+            html_attrs: move crawl.html_attrs
+            body_attrs: move crawl.body_attrs
+            page_css: move page_css
+            user_css_style: cfg.css_style.clone()
+        },
+    )
     if !cover_html.is_empty() {
         html_buf.push_str(cover_html)
     }
@@ -1456,6 +719,7 @@ pub fn assemble_document(crawl: CrawlResult, cfg: Config) -> AssembledDocument {
         title: doc_title
         toc_entries: move toc
         internal_links_rewritten: total_rewritten
+        font_demand: demand
     }
 }
 
@@ -1505,1152 +769,4 @@ priv fn build_toc_html(toc_title: str, entries: [TocEntry]) -> str {
     }
     out.push_str("  </ul>\n</nav>\n")
     std.bytes.Bytes.into_str_lossy(move out)
-}
-
-priv fn build_page_css(cfg: Config, doc_title: str) -> str {
-    let has_header = !cfg.header_template.trim().is_empty()
-    let has_footer = !cfg.footer_template.trim().is_empty()
-    if !has_header && !has_footer {
-        return ""
-    }
-
-    let out = std.bytes.Bytes.new()
-    out.push_str("@page {\n")
-    if has_header {
-        let header_content = template_to_css_content(cfg.header_template, doc_title)
-        out.push_str("  @top-center {\n")
-        out.push_str("    content: ")
-        out.push_str(header_content)
-        out.push_str(";\n")
-        out.push_str("    font-family: \"DocsSans\", Helvetica, Arial, sans-serif;\n")
-        out.push_str("    font-size: 8pt;\n")
-        out.push_str("    color: #64748b;\n")
-        out.push_str("  }\n")
-    }
-    if has_footer {
-        let footer_content = template_to_css_content(cfg.footer_template, doc_title)
-        out.push_str("  @bottom-center {\n")
-        out.push_str("    content: ")
-        out.push_str(footer_content)
-        out.push_str(";\n")
-        out.push_str("    font-family: \"DocsSans\", Helvetica, Arial, sans-serif;\n")
-        out.push_str("    font-size: 8pt;\n")
-        out.push_str("    color: #64748b;\n")
-        out.push_str("  }\n")
-    }
-    out.push_str("}\n")
-
-    // Native CSS3 @page :first replaces Puppeteer's double-render + pdf-lib page swap!
-    if !cfg.disable_cover && cfg.exclude_cover_page_header_footer {
-        out.push_str("@page :first {\n")
-        out.push_str("  @top-center { content: none; }\n")
-        out.push_str("  @bottom-center { content: none; }\n")
-        out.push_str("}\n")
-    }
-    std.bytes.Bytes.into_str_lossy(move out)
-}
-
-/// Print-hardening compatibility CSS appended after remote/local `--includeSiteCss`
-/// so web-only rules (floated code blocks, scroll overflow, WOFF2 web-font stacks,
-/// hover permalink anchors, block-scrolled tables) render cleanly in `bloodpdf`
-/// across all documentation frameworks while preserving the site's visual theme.
-pub fn site_css_print_hardening_css(accent: str) -> str {
-    """
-    :root {
-      --ifm-font-family-base: "DocsSans", Helvetica, Arial, sans-serif;
-      --ifm-font-family-monospace: "DocsMono", Courier, monospace;
-      --ifm-font-base-color: #1c1e21;
-      --vp-font-family-base: "DocsSans", Helvetica, Arial, sans-serif;
-      --vp-font-family-mono: "DocsMono", Courier, monospace;
-      --md-text-font: "DocsSans", Helvetica, Arial, sans-serif;
-      --md-code-font: "DocsMono", Courier, monospace;
-      --sl-font: "DocsSans", Helvetica, Arial, sans-serif;
-      --sl-font-mono: "DocsMono", Courier, monospace;
-      --dtp-accent: $accent;
-    }
-    html, body {
-      font-family: "DocsSans", Helvetica, Arial, sans-serif !important;
-      background: #ffffff !important;
-      color: #1c1e21 !important;
-      margin: 0 !important;
-      padding: 0 !important;
-      overflow: visible !important;
-      height: auto !important;
-    }
-    [hidden],
-    .sr-only,
-    .visually-hidden,
-    .screen-reader-text,
-    .lty-visually-hidden,
-    .yt-lite,
-    .theme-doc-toc-mobile,
-    [class*="tocCollapsible"],
-    button.copy,
-    .md-clipboard,
-    .expressive-code .copy {
-      display: none !important;
-    }
-    /* Ensure outer page wrappers & doc columns paginate cleanly at full width in bloodpdf */
-    .dtp-doc-page main,
-    .dtp-doc-page .container,
-    .dtp-doc-page .container > .row,
-    .dtp-doc-page [class*="docItemCol"],
-    .dtp-doc-page [class*="docItemContainer"],
-    .dtp-doc-page [class*="generatedIndexPage"] {
-      display: block !important;
-      width: auto !important;
-      max-width: none !important;
-      flex: none !important;
-      overflow: visible !important;
-    }
-    /* Ensure opened <details> & JS-collapsible bodies remain fully expanded in static PDF */
-    details > summary {
-      display: block !important;
-    }
-    details > summary::before,
-    details > summary::after {
-      display: none !important;
-      content: none !important;
-    }
-    details[open] > *,
-    details[open] [class*="collapsibleContent"] {
-      display: block !important;
-      height: auto !important;
-      overflow: visible !important;
-    }
-    /* Cover Page (v1-compatible centered cover) */
-    .dtp-cover {
-      page-break-after: always;
-      break-after: page;
-      padding-top: 215pt;
-      text-align: center;
-    }
-    .dtp-cover-title {
-      font-size: 24pt;
-      font-weight: 700;
-      line-height: 1.25;
-      color: #1c1e21;
-      margin: 0 0 12pt 0;
-    }
-    .dtp-cover-sub {
-      font-size: 13pt;
-      font-weight: 700;
-      line-height: 1.45;
-      color: #1c1e21;
-      margin: 0 0 20pt 0;
-    }
-    .dtp-cover-logo {
-      margin: 18pt auto 0 auto;
-      text-align: center;
-    }
-    .dtp-cover-logo img,
-    .dtp-cover-svg svg {
-      max-width: 190pt;
-      max-height: 190pt;
-      height: auto;
-      display: inline-block;
-    }
-    /* Table of Contents (v1-compatible bulleted indented TOC) */
-    .dtp-toc {
-      page-break-after: always;
-      break-after: page;
-    }
-    .dtp-toc-title {
-      font-size: 22pt;
-      font-weight: 700;
-      color: #1c1e21;
-      margin: 0 0 14pt 0;
-    }
-    .dtp-toc-list {
-      margin: 0;
-      padding: 0;
-      list-style: none;
-    }
-    .dtp-toc-item {
-      margin: 3.5pt 0;
-      line-height: 1.4;
-      font-size: 9.8pt;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    .dtp-toc-item a {
-      color: $accent;
-      text-decoration: none;
-    }
-    .dtp-toc-item svg {
-      width: 10pt !important;
-      height: 10pt !important;
-      vertical-align: -1.5pt !important;
-      display: inline-block !important;
-    }
-    .dtp-toc-l1 { list-style: none; margin-left: 0; margin-top: 6pt; }
-    .dtp-toc-l2 { list-style: disc; margin-left: 16pt; }
-    .dtp-toc-l3 { list-style: disc; margin-left: 30pt; }
-    .dtp-toc-l4 { list-style: disc; margin-left: 44pt; }
-    /* Document Sections & Pagination Hygiene */
-    .dtp-doc-page + .dtp-doc-page {
-      page-break-before: always;
-      break-before: page;
-    }
-    h1, h2, h3, h4, h5, h6 {
-      page-break-after: avoid;
-      break-after: avoid;
-    }
-    h1 a, h2 a, h3 a, h4 a, h5 a, h6 a {
-      color: inherit;
-    }
-    h1 a.header, h2 a.header, h3 a.header, h4 a.header, h5 a.header, h6 a.header {
-      color: inherit !important;
-      text-decoration: none !important;
-    }
-    /* Hide web-only hover permalink anchors across doc frameworks */
-    a.hash-link,
-    a.header-anchor,
-    a.headerlink,
-    a.anchor-link,
-    a.sl-anchor-link {
-      display: none !important;
-    }
-    /* Generic print hardening for code blocks, line numbers & syntax highlighters */
-    [class*="codeBlockTitle"],
-    [class*="code-title"] {
-      page-break-after: avoid;
-      break-after: avoid;
-    }
-    [class*="codeBlockContainer"],
-    .theme-code-block,
-    figure {
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    pre {
-      font-family: "DocsMono", Courier, monospace !important;
-      white-space: pre-wrap !important;
-      word-break: break-word !important;
-      overflow: visible !important;
-      display: block !important;
-      width: auto !important;
-      height: auto !important;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    pre code {
-      font-family: "DocsMono", Courier, monospace !important;
-      float: none !important;
-      display: block !important;
-      min-width: 0 !important;
-      width: auto !important;
-      white-space: pre-wrap !important;
-      word-break: break-word !important;
-    }
-    pre code[class*="Numbering"],
-    pre code[class*="numbering"] {
-      display: table !important;
-      width: 100% !important;
-    }
-    .token-line {
-      display: block;
-      min-height: 1.4em;
-    }
-    .token-line br {
-      display: none !important;
-    }
-    [class*="codeLine_"] {
-      display: table-row !important;
-    }
-    [class*="codeLine_"] > [class*="lineNumber"],
-    [class*="codeLine_"] > [class*="LineNumber"],
-    [class*="codeLine_"] > .line-number,
-    [class*="codeLine_"] > .lineno {
-      display: table-cell !important;
-      width: 24pt !important;
-      padding-right: 10pt !important;
-      text-align: right !important;
-      color: #94a3b8 !important;
-      user-select: none;
-    }
-    [class*="codeLine_"] > [class*="lineNumber"]::before,
-    [class*="codeLine_"] > [class*="LineNumber"]::before,
-    [class*="codeLine_"] > .line-number::before,
-    [class*="codeLine_"] > .lineno::before {
-      content: none !important;
-      display: none !important;
-    }
-    [class*="codeLineContent"] {
-      display: table-cell !important;
-    }
-    /* Generic callouts, admonitions & tabs across frameworks */
-    .admonition,
-    .theme-admonition,
-    [class*="admonition_"],
-    .custom-block,
-    .starlight-aside,
-    .callout,
-    .markdown-alert {
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    [class*="admonitionHeading"] {
-      display: block !important;
-    }
-    [class*="admonitionIcon"] {
-      display: inline-block !important;
-      width: 12pt !important;
-      height: 12pt !important;
-      vertical-align: -2pt !important;
-      margin-right: 5pt !important;
-    }
-    [class*="browserWindow_"],
-    [class*="playgroundContainer"] {
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    /* Prevent equal-height grid/flex cards from stretching to 100% page height in print */
-    .card,
-    .card--full-height,
-    [class*="cardContainer"],
-    [class*="docCardListItem"] > * {
-      height: auto !important;
-      min-height: 0 !important;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    /* Ensure custom tab/tree elements and ARIA tablists render cleanly in print */
-    starlight-tabs,
-    starlight-file-tree,
-    [role="tabpanel"]:not([hidden]) {
-      display: block !important;
-    }
-    [role="tabpanel"][hidden] {
-      display: none !important;
-    }
-    .dtp-termy pre {
-      background: #252a33 !important;
-      color: #eeeeee !important;
-      border-radius: 5pt !important;
-      padding: 10pt 14pt !important;
-      margin: 10pt 0 !important;
-    }
-    .dtp-termy pre code {
-      background: transparent !important;
-      color: inherit !important;
-      border: none !important;
-      padding: 0 !important;
-    }
-    .expressive-code .ec-line .code {
-      padding-left: 11pt !important;
-      padding-right: 11pt !important;
-    }
-    ul.tabs,
-    .tablist-wrapper,
-    [role="tablist"] {
-      display: block !important;
-      list-style: none !important;
-      margin: 8pt 0 4pt 0 !important;
-      padding: 0 !important;
-      page-break-after: avoid;
-      break-after: avoid;
-    }
-    ul.tabs > li,
-    [role="tablist"] > li,
-    [role="tablist"] > [role="tab"] {
-      display: inline-block !important;
-      margin: 0 8pt 4pt 0 !important;
-    }
-    .tabbed-set .tabbed-content {
-      display: block !important;
-    }
-    [class*="themedComponent--dark"],
-    .dark-only,
-    .only-dark,
-    img[src$="#gh-dark-mode-only"],
-    img[src$="#only-dark"] {
-      display: none !important;
-    }
-    /* Inline SVG, Icons & Vector Emoji sizing */
-    .dtp-iframe-content {
-      margin: 10pt 0;
-    }
-    .dtp-inline-svg {
-      display: inline-block;
-      vertical-align: middle;
-      max-width: 100%;
-    }
-    figure > .dtp-inline-svg,
-    p > .dtp-inline-svg:only-child {
-      display: block;
-      margin: 10pt 0;
-    }
-    .dtp-inline-svg svg {
-      max-width: 100%;
-      height: auto;
-      display: inline-block;
-    }
-    figure > .dtp-inline-svg svg,
-    p > .dtp-inline-svg:only-child svg {
-      display: block;
-    }
-    svg.dtp-emoji {
-      display: inline-block !important;
-      width: 11pt !important;
-      height: 11pt !important;
-      vertical-align: -1.5pt !important;
-      margin: 0 2pt 0 0 !important;
-    }
-    h1 svg.dtp-emoji { width: 20pt !important; height: 20pt !important; vertical-align: -3pt !important; }
-    h2 svg.dtp-emoji { width: 15pt !important; height: 15pt !important; vertical-align: -2pt !important; }
-    h3 svg.dtp-emoji { width: 12pt !important; height: 12pt !important; vertical-align: -1.5pt !important; }
-    [class*="admonitionIcon"] svg {
-      width: 12pt !important;
-      height: 12pt !important;
-      display: inline-block !important;
-    }
-    .twemoji svg,
-    .md-icon svg,
-    svg.octicon,
-    svg.lucide {
-      width: 1.15em !important;
-      height: 1.15em !important;
-      max-width: 1.25em !important;
-      max-height: 1.25em !important;
-      vertical-align: -0.15em !important;
-      display: inline-block !important;
-    }
-    button svg,
-    [class*="iconExternalLink"],
-    .external-link-icon,
-    svg.external-icon {
-      max-width: 10pt !important;
-      max-height: 10pt !important;
-      display: inline-block !important;
-      vertical-align: middle;
-    }
-    img {
-      max-width: 100% !important;
-      height: auto !important;
-    }
-    table {
-      display: table !important;
-      width: 100% !important;
-      border-collapse: collapse !important;
-    }
-    th, td {
-      word-break: break-word;
-      overflow-wrap: anywhere;
-    }
-    thead {
-      display: table-header-group;
-    }
-    tr {
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    """
-}
-
-/// Clean, v1-faithful publication stylesheet tailored for bloodpdf's CSS3 Paged Media engine.
-pub fn default_print_css(accent: str) -> str {
-    """
-    * { box-sizing: border-box; }
-    body {
-      font-family: "DocsSans", Helvetica, Arial, sans-serif;
-      font-size: 10.5pt;
-      line-height: 1.62;
-      color: #1c1e21;
-      margin: 0;
-      padding: 0;
-    }
-    [hidden],
-    .sr-only,
-    .visually-hidden,
-    .screen-reader-text,
-    .lty-visually-hidden,
-    .yt-lite,
-    .theme-doc-toc-mobile,
-    [class*="tocCollapsible"],
-    button.copy,
-    .md-clipboard,
-    .expressive-code .copy {
-      display: none !important;
-    }
-
-    /* Cover Page (matches docs-to-pdf v1 centered cover layout) */
-    .dtp-cover {
-      page-break-after: always;
-      break-after: page;
-      padding-top: 215pt;
-      text-align: center;
-    }
-    .dtp-cover-title {
-      font-size: 24pt;
-      font-weight: 700;
-      line-height: 1.25;
-      color: #1c1e21;
-      margin: 0 0 12pt 0;
-    }
-    .dtp-cover-sub {
-      font-size: 13pt;
-      font-weight: 700;
-      line-height: 1.45;
-      color: #1c1e21;
-      margin: 0 0 20pt 0;
-    }
-    .dtp-cover-logo {
-      margin: 18pt auto 0 auto;
-      text-align: center;
-    }
-    .dtp-cover-logo img,
-    .dtp-cover-svg svg {
-      max-width: 190pt;
-      max-height: 190pt;
-      height: auto;
-      display: inline-block;
-    }
-
-    /* Table of Contents (matches docs-to-pdf v1 bulleted indented TOC) */
-    .dtp-toc {
-      page-break-after: always;
-      break-after: page;
-    }
-    .dtp-toc-title {
-      font-size: 22pt;
-      font-weight: 700;
-      color: #1c1e21;
-      margin: 0 0 14pt 0;
-    }
-    .dtp-toc-list {
-      margin: 0;
-      padding: 0;
-      list-style: none;
-    }
-    .dtp-toc-item {
-      margin: 3.5pt 0;
-      line-height: 1.4;
-      font-size: 9.8pt;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    .dtp-toc-item a {
-      color: $accent;
-      text-decoration: none;
-    }
-    .dtp-toc-item svg {
-      width: 10pt !important;
-      height: 10pt !important;
-      vertical-align: -1.5pt !important;
-      display: inline-block !important;
-    }
-    .dtp-toc-l1 {
-      list-style: none;
-      margin-left: 0;
-      margin-top: 6pt;
-    }
-    .dtp-toc-l2 {
-      list-style: disc;
-      margin-left: 16pt;
-    }
-    .dtp-toc-l3 {
-      list-style: disc;
-      margin-left: 30pt;
-    }
-    .dtp-toc-l4 {
-      list-style: disc;
-      margin-left: 44pt;
-    }
-
-    /* Document Sections */
-    .dtp-doc-page {
-      margin-bottom: 18pt;
-    }
-    .dtp-doc-page + .dtp-doc-page {
-      page-break-before: always;
-      break-before: page;
-    }
-
-    /* Typography */
-    h1, h2, h3, h4, h5, h6 {
-      color: #1c1e21;
-      font-weight: 700;
-      line-height: 1.25;
-      page-break-after: avoid;
-      break-after: avoid;
-      margin-top: 20pt;
-      margin-bottom: 9pt;
-    }
-    h1 {
-      font-size: 27pt;
-      margin-top: 4pt;
-      margin-bottom: 14pt;
-    }
-    h2 { font-size: 18pt; }
-    h3 { font-size: 13.5pt; }
-    h4 { font-size: 11pt; }
-    h1 a, h2 a, h3 a, h4 a, h5 a, h6 a {
-      color: inherit;
-    }
-    h1 a.header, h2 a.header, h3 a.header, h4 a.header, h5 a.header, h6 a.header {
-      color: inherit !important;
-      text-decoration: none !important;
-    }
-    p {
-      margin-top: 0;
-      margin-bottom: 10pt;
-      orphans: 3;
-      widows: 3;
-    }
-    a {
-      color: $accent;
-      text-decoration: none;
-    }
-    a.hash-link,
-    a.header-anchor,
-    a.headerlink,
-    a.anchor-link,
-    a.sl-anchor-link {
-      display: none !important;
-    }
-    ul, ol {
-      margin-top: 0;
-      margin-bottom: 10pt;
-      padding-left: 20pt;
-    }
-    li {
-      margin-bottom: 3.5pt;
-    }
-    dl {
-      margin: 10pt 0;
-    }
-    dt {
-      font-weight: 700;
-      color: #1c1e21;
-      margin-top: 8pt;
-      page-break-after: avoid;
-      break-after: avoid;
-    }
-    dd {
-      margin: 2pt 0 6pt 18pt;
-    }
-    figure {
-      margin: 12pt 0;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    figcaption {
-      font-size: 8.8pt;
-      color: #4b5563;
-      margin-top: 5pt;
-    }
-    hr {
-      border: none;
-      border-top: 1pt solid #dadde1;
-      margin: 16pt 0;
-    }
-
-    /* Code Blocks */
-    code {
-      font-family: "DocsMono", Courier, monospace;
-      font-size: 0.85em;
-      background-color: #f3f4f6;
-      color: #1c1e21;
-      padding: 1pt 3.5pt;
-      border-radius: 3pt;
-      border: 0.4pt solid #e5e7eb;
-    }
-    [class*="codeBlockContainer"],
-    .theme-code-block {
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    [class*="codeBlockTitle"],
-    [class*="code-title"] {
-      font-family: "DocsMono", Courier, monospace;
-      font-size: 8.2pt;
-      font-weight: 600;
-      color: #374151;
-      background-color: #ebedf0;
-      padding: 5pt 11pt;
-      border-top-left-radius: 5pt;
-      border-top-right-radius: 5pt;
-      border-bottom: 0.6pt solid #dadde1;
-      margin-top: 10pt;
-      margin-bottom: 0;
-      page-break-after: avoid;
-      break-after: avoid;
-    }
-    pre {
-      font-family: "DocsMono", Courier, monospace;
-      font-size: 8.5pt;
-      line-height: 1.5;
-      background-color: #f6f7f8;
-      color: #1c1e21;
-      border-radius: 5pt;
-      padding: 10pt 12pt;
-      margin: 10pt 0;
-      white-space: pre-wrap;
-      word-break: break-word;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    [class*="codeBlockTitle"] + div pre,
-    [class*="codeBlockTitle"] + pre {
-      margin-top: 0;
-      border-top-left-radius: 0;
-      border-top-right-radius: 0;
-    }
-    pre code {
-      background-color: transparent;
-      border: none;
-      padding: 0;
-      border-radius: 0;
-      font-size: 8.5pt;
-      display: block;
-    }
-    pre.prism-code,
-    [class*="playgroundEditor"] pre {
-      font-family: "DocsMono", Courier, monospace !important;
-    }
-    .token-line {
-      display: block;
-      min-height: 1.4em;
-    }
-    .token-line br {
-      display: none;
-    }
-    .theme-code-block-highlighted-line {
-      background-color: #e5e7eb;
-      display: block;
-      margin: 0 -12pt;
-      padding: 0 12pt;
-    }
-    .code-block-error-line {
-      background-color: #fee2e2;
-      border-left: 3pt solid #ef4444;
-      display: block;
-      margin: 0 -12pt;
-      padding: 0 9pt;
-    }
-    [class*="codeBlockLinesWithNumbering"] {
-      display: table;
-      width: 100%;
-    }
-    [class*="codeLine_"] {
-      display: table-row;
-    }
-    [class*="codeLine_"] > [class*="codeLineNumber"] {
-      display: table-cell;
-      width: 24pt;
-      padding-right: 10pt;
-      text-align: right;
-      color: #94a3b8;
-    }
-    [class*="codeLineContent"] {
-      display: table-cell;
-    }
-
-    /* BrowserWindow & Live Playground Demos (scoped to window headers) */
-    [class*="browserWindow_"] {
-      border: 0.75pt solid #dadde1;
-      border-radius: 6pt;
-      margin: 12pt 0;
-      background-color: #ffffff;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    [class*="browserWindowHeader"] {
-      display: flex;
-      align-items: center;
-      gap: 8pt;
-      padding: 5.5pt 10pt;
-      background-color: #f1f5f9;
-      border-bottom: 0.6pt solid #dadde1;
-      border-top-left-radius: 6pt;
-      border-top-right-radius: 6pt;
-      page-break-after: avoid;
-      break-after: avoid;
-    }
-    [class*="browserWindowHeader"] [class*="buttons_"] {
-      white-space: nowrap;
-    }
-    [class*="browserWindowHeader"] [class*="dot_"] {
-      display: inline-block;
-      width: 7.5pt;
-      height: 7.5pt;
-      border-radius: 50%;
-      margin-right: 4pt;
-    }
-    [class*="browserWindowAddressBar"] {
-      flex: 1;
-      background-color: #ffffff;
-      border-radius: 99pt;
-      padding: 2pt 10pt;
-      font-size: 8pt;
-      color: #606770;
-    }
-    [class*="browserWindowBody"] {
-      padding: 10pt 12pt;
-    }
-    [class*="browserWindowBody"] > :first-child {
-      margin-top: 0;
-    }
-    [class*="browserWindowBody"] > :last-child {
-      margin-bottom: 0;
-    }
-    [class*="playgroundContainer"] {
-      border: 0.75pt solid #dadde1;
-      border-radius: 5pt;
-      margin: 10pt 0;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    [class*="playgroundHeader_"] {
-      background-color: #ebedf0;
-      color: #374151;
-      font-size: 8pt;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      padding: 4.5pt 10pt;
-      border-bottom: 0.6pt solid #dadde1;
-      page-break-after: avoid;
-      break-after: avoid;
-    }
-    [class*="playgroundPreview"] {
-      padding: 10pt 12pt;
-      background-color: #ffffff;
-    }
-
-    /* Blockquotes & Multi-Framework Admonitions / Callouts */
-    blockquote {
-      margin: 10pt 0;
-      padding: 6pt 12pt;
-      color: #4b5563;
-      border-left: 3pt solid #dadde1;
-      background-color: transparent;
-    }
-    .admonition,
-    .theme-admonition,
-    [class*="admonition_"],
-    .custom-block,
-    .starlight-aside,
-    .callout,
-    .markdown-alert {
-      margin: 12pt 0;
-      padding: 10pt 13pt;
-      background-color: #eef9fd;
-      border: 0.6pt solid #bae6fd;
-      border-left: 3.5pt solid #0284c7;
-      border-radius: 5pt;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    .alert--success,
-    .theme-admonition-tip,
-    .admonition.tip,
-    .admonition.hint,
-    .admonition.success,
-    .custom-block.tip,
-    .starlight-aside--tip,
-    .markdown-alert-tip {
-      background-color: #e6f6e6;
-      border-color: #b7e4c7;
-      border-left-color: #009400;
-    }
-    .alert--warning,
-    .theme-admonition-caution,
-    .theme-admonition-warning,
-    .admonition.warning,
-    .admonition.caution,
-    .admonition.important,
-    .custom-block.warning,
-    .starlight-aside--caution,
-    .markdown-alert-warning,
-    .markdown-alert-important {
-      background-color: #fff8e6;
-      border-color: #fde68a;
-      border-left-color: #e6a700;
-    }
-    .alert--danger,
-    .theme-admonition-danger,
-    .admonition.danger,
-    .admonition.error,
-    .admonition.failure,
-    .custom-block.danger,
-    .starlight-aside--danger,
-    .markdown-alert-caution {
-      background-color: #ffebec;
-      border-color: #fecaca;
-      border-left-color: #e13238;
-    }
-    .alert--secondary,
-    .theme-admonition-note,
-    .admonition.note,
-    .custom-block.info,
-    .starlight-aside--note,
-    .markdown-alert-note {
-      background-color: #f6f7f8;
-      border-color: #dadde1;
-      border-left-color: #606770;
-    }
-    [class*="admonitionHeading"],
-    .admonition-title,
-    .custom-block-title,
-    .starlight-aside__title,
-    .markdown-alert-title {
-      display: block;
-      font-weight: 700;
-      font-size: 8.8pt;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
-      color: #1c1e21;
-      margin-bottom: 6pt;
-    }
-    [class*="admonitionIcon"] {
-      display: inline-block;
-      width: 12pt;
-      height: 12pt;
-      vertical-align: -2pt;
-      margin-right: 5pt;
-    }
-    [class*="admonitionIcon"] svg {
-      width: 12pt;
-      height: 12pt;
-      display: inline-block;
-    }
-    .twemoji svg,
-    .md-icon svg,
-    svg.octicon,
-    svg.lucide {
-      width: 1.15em;
-      height: 1.15em;
-      vertical-align: -0.15em;
-      display: inline-block;
-    }
-    starlight-tabs,
-    starlight-file-tree,
-    [role="tabpanel"]:not([hidden]) {
-      display: block;
-    }
-    [role="tabpanel"][hidden] {
-      display: none !important;
-    }
-    .dtp-termy pre {
-      background-color: #252a33;
-      color: #eeeeee;
-      border-radius: 5pt;
-      padding: 10pt 14pt;
-    }
-    .dtp-termy pre code {
-      background-color: transparent;
-      color: inherit;
-      border: none;
-      padding: 0;
-    }
-    [class*="iconExternalLink"],
-    .external-link-icon,
-    svg.external-icon {
-      width: 8.5pt;
-      height: 8.5pt;
-      display: inline-block;
-      vertical-align: middle;
-      margin-left: 2pt;
-    }
-    .theme-doc-version-badge,
-    .badge {
-      display: inline-block;
-      font-size: 8.2pt;
-      font-weight: 700;
-      color: #1c1e21;
-      background-color: #ebedf0;
-      border-radius: 5pt;
-      padding: 2pt 7pt;
-      margin-bottom: 8pt;
-    }
-    ul.tabs,
-    .tablist-wrapper,
-    [role="tablist"] {
-      display: flex;
-      list-style: none;
-      padding: 0;
-      margin: 10pt 0 6pt 0;
-      gap: 4pt;
-      border-bottom: 1pt solid #dadde1;
-      page-break-after: avoid;
-      break-after: avoid;
-    }
-    a.card,
-    .card,
-    [class*="cardContainer"] {
-      display: block;
-      border: 0.75pt solid #dadde1;
-      border-radius: 6pt;
-      padding: 10pt 14pt;
-      margin: 10pt 0;
-      color: #1c1e21;
-      text-decoration: none;
-      background-color: #ffffff;
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-    [class*="cardTitle"] {
-      margin: 0 0 4pt 0;
-      font-size: 13pt;
-    }
-    [class*="cardDescription"] {
-      margin: 0;
-      font-size: 9.5pt;
-      color: #4b5563;
-    }
-    .tabbed-set .tabbed-content {
-      display: block;
-    }
-    [class*="themedComponent--dark"],
-    .dark-only,
-    .only-dark,
-    img[src$="#gh-dark-mode-only"],
-    img[src$="#only-dark"] {
-      display: none !important;
-    }
-    ul.tabs li,
-    [role="tab"] {
-      padding: 4pt 10pt;
-      font-size: 9pt;
-      font-weight: 700;
-      color: #606770;
-      margin-bottom: 0;
-    }
-    ul.tabs li.tabs__item--active,
-    [role="tab"][aria-selected="true"] {
-      color: $accent;
-      border-bottom: 2pt solid $accent;
-    }
-    button {
-      font-family: "DocsSans", Helvetica, Arial, sans-serif;
-      font-size: 8.5pt;
-      padding: 3pt 8pt;
-      border: 0.75pt solid #cbd5e1;
-      border-radius: 4pt;
-      background-color: #f6f7f8;
-      color: #1c1e21;
-    }
-    button svg,
-    [class*="playgroundHeader"] svg {
-      width: 10pt;
-      height: 10pt;
-      display: inline-block;
-      vertical-align: middle;
-    }
-    kbd {
-      font-family: "DocsMono", Courier, monospace;
-      font-size: 8.2pt;
-      padding: 1pt 4pt;
-      border: 0.6pt solid #cbd5e1;
-      border-radius: 3pt;
-      background-color: #f6f7f8;
-    }
-    blockquote p:last-child,
-    .admonition p:last-child,
-    .theme-admonition p:last-child {
-      margin-bottom: 0;
-    }
-
-    /* Tables */
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      margin: 12pt 0;
-      font-size: 9.2pt;
-    }
-    thead {
-      display: table-header-group;
-    }
-    th {
-      background-color: #f6f7f8;
-      color: #1c1e21;
-      font-weight: 700;
-      text-align: left;
-      padding: 6.5pt 8pt;
-      border: 0.6pt solid #dadde1;
-      word-break: break-word;
-      overflow-wrap: anywhere;
-    }
-    td {
-      padding: 6pt 8pt;
-      border: 0.6pt solid #dadde1;
-      vertical-align: top;
-      word-break: break-word;
-      overflow-wrap: anywhere;
-    }
-    tr {
-      page-break-inside: avoid;
-      break-inside: avoid;
-    }
-
-    /* Media & Inline Vector Emojis */
-    img {
-      max-width: 100%;
-      height: auto;
-      vertical-align: middle;
-    }
-    figure > img,
-    p > img:only-child {
-      display: block;
-      margin: 10pt 0;
-    }
-    .dtp-inline-svg {
-      display: inline-block;
-      vertical-align: middle;
-      max-width: 100%;
-    }
-    figure > .dtp-inline-svg,
-    p > .dtp-inline-svg:only-child {
-      display: block;
-      margin: 10pt 0;
-    }
-    .dtp-inline-svg svg {
-      max-width: 100%;
-      height: auto;
-      display: inline-block;
-    }
-    figure > .dtp-inline-svg svg,
-    p > .dtp-inline-svg:only-child svg {
-      display: block;
-    }
-    svg.dtp-emoji {
-      display: inline-block;
-      width: 11pt;
-      height: 11pt;
-      vertical-align: -1.5pt;
-      margin-right: 2pt;
-    }
-    h1 svg.dtp-emoji {
-      width: 20pt;
-      height: 20pt;
-      vertical-align: -3pt;
-      margin-right: 4pt;
-    }
-    h2 svg.dtp-emoji {
-      width: 15pt;
-      height: 15pt;
-      vertical-align: -2pt;
-      margin-right: 3pt;
-    }
-    h3 svg.dtp-emoji {
-      width: 12pt;
-      height: 12pt;
-      vertical-align: -1.5pt;
-      margin-right: 2pt;
-    }
-    details {
-      margin: 10pt 0;
-      padding: 8pt 12pt;
-      border: 0.75pt solid #dadde1;
-      border-radius: 5pt;
-      background-color: #f6f7f8;
-    }
-    summary {
-      font-weight: 700;
-      color: #1c1e21;
-      margin-bottom: 5pt;
-    }
-    """
 }

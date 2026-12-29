@@ -1,5 +1,15 @@
 namespace docs_to_pdf
 
+/// ASCII whitespace predicate (space, tab, LF, CR, FF).
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+/// ASCII hexadecimal digit predicate (`0-9`, `a-f`, `A-F`).
+pub fn is_ascii_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
 /// Zero-allocation ASCII case-insensitive string equality.
 pub fn eq_ascii_ci(a: str, b: str) -> bool {
     let n = a.len()
@@ -283,9 +293,9 @@ pub fn is_blocked_metadata_host(host: str) -> bool {
     // Strip IPv6 brackets for prefix checks (link-local fe80::/10 & IPv4-mapped metadata/unspecified)
     let stripped = if h.starts_with("[") {
         let end = if h.ends_with("]") && h.len() > 1 { h.len() - 1 } else { h.len() }
-        h[1..end].clone()
+        h[1..end]
     } else {
-        h.clone()
+        h[0..h.len()]
     }
     if stripped.starts_with("::ffff:169.254.")
         || stripped.starts_with("::ffff:a9fe:")
@@ -321,7 +331,7 @@ pub fn matches_ascii_at(s: str, pos: u64, needle_lower: str) -> bool {
     true
 }
 
-priv fn hex_nibble(b: u8) -> Option<u8> {
+pub fn hex_nibble(b: u8) -> Option<u8> {
     if b >= '0' && b <= '9' { return .Some(b - '0') }
     if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
     if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
@@ -330,17 +340,21 @@ priv fn hex_nibble(b: u8) -> Option<u8> {
 
 /// Percent-decodes a URL pathname (`%20` -> space, UTF-8 sequences preserved).
 pub fn percent_decode_path(raw: str) -> str {
+    if !raw.contains("%") {
+        return raw.clone()
+    }
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let n = raw.len()
     let i = 0u64
     while i < n {
         if raw.byte(i) == '%' && i + 2 < n {
-            if hex_nibble(raw.byte(i + 1)) is .Some(hi) {
-                if hex_nibble(raw.byte(i + 2)) is .Some(lo) {
+            match (hex_nibble(raw.byte(i + 1)), hex_nibble(raw.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
                     out.push_byte((hi << 4) | lo)
                     i += 3
                     continue
                 }
+                _ => {}
             }
         }
         out.push_byte(raw.byte(i))

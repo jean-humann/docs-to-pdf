@@ -147,18 +147,23 @@ lib/binary.js              Platform resolver, SHA-256 verified release downloade
 lib/index.js (+ .d.ts)     Programmatic Node.js / TypeScript API (generatePDF, generateDocusaurusPDF)
 scripts/postinstall.js     Automatic prebuilt binary fetch on npm install
 src/
-├── main.blood             CLI entrypoint, capability boundary, timing & JSON telemetry
-├── cli.blood              Argument parser (v1-compatible flags + Blood-native options)
-├── config.blood           Strongly-typed Config, PaperFormat (A0–A6, Letter, Legal, Tabloid, Ledger), 1–4 value Margins, Docusaurus presets
-├── url.blood              WHATWG URL resolution, same-origin checks, canonical page keys (#336), fail-closed policy
-├── svg_prep.blood         Pure-Blood SVG <style> CSS inliner, opacity normalizer & viewBox synthesizer
-├── emoji.blood            Pure-Blood inline vector <svg> emoji renderer & UTF-8 text escaper
-├── dom.blood              HTML5 DOM extraction, O(1) CSS3 selector matcher, iframe inliner, generic line numbering & dark-mode filter
-├── fetch.blood            HTTP/HTTPS client (pkg/http + concurrent execute_all) & direct --docsDir FS
-├── crawler.blood          Single-parse cached DOM crawler, parallel Wave 1 seeds + unified Wave 2 asset/CSS/iframe/cover batch
-├── document.blood         Pure Cover + TOC + fast-path internal link rewriter + comment-safe site-CSS sanitizer & CSS3 @page print
-├── fonts.blood            Custom --font loader + system TrueType UTF-8 discovery
-├── render.blood           Pure bridge to bloodpdf.render_html_to_pdf (caps: [])
+├── main.blood               CLI entrypoint, capability boundary, timing & JSON telemetry
+├── cli.blood                Argument parser (v1-compatible flags + Blood-native options)
+├── config.blood             Strongly-typed Config, PaperFormat (A0–A6, Letter, Legal, Tabloid, Ledger), 1–4 value Margins, Docusaurus presets
+├── url.blood                WHATWG URL resolution, same-origin checks, canonical page keys (#336), fail-closed policy
+├── emoji.blood              Text sanitizer, HTML/attr escapers & inline vector <svg> emoji renderer
+├── selectors.blood          Pre-compiled CSS3 selector engine (O(1) pure-class Set + tag/class gating)
+├── termy.blood              Safe Termynal (`<div class="termy">`) allowlist renderer with badge propagation
+├── dom.blood                HTML5 DOM extraction, asset/iframe discovery, line numbering & serialization
+├── svg_style.blood          SVG `<style>` CSS rule compiler & O(1) class-indexed matcher
+├── svg_prep.blood           SVG extractor, sanitizer, style inliner, sprite-strip collapser & viewBox synthesizer
+├── fetch.blood              HTTP/HTTPS client (pkg/http + concurrent execute_all) & direct --docsDir FS
+├── crawler.blood            Single-parse cached DOM crawler, Wave 1 seed prefetch + Wave 2 asset/CSS/iframe batch
+├── css_sanitize.blood       Comment/string-safe site CSS sanitizer, accent detector & `@page` template builder
+├── print_styles.blood       Shared default print & `--includeSiteCss` print-hardening stylesheets
+├── document.blood           Cover + TOC + internal PDF link rewriter + demand-driven font analysis
+├── fonts.blood              Custom `--font` loader + demand-driven system TrueType UTF-8 discovery
+├── render.blood             Pure bridge to `bloodpdf.render_html_to_pdf` (`caps: []`)
 └── docs_to_pdf_tests.blood  31 offline unit, security, parity & end-to-end PDF 1.7 tests
 tests/npm/wrapper.test.js  6 npm CLI, CommonJS, SHA-256 & API E2E tests
 ```

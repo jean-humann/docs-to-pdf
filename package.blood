@@ -3,6 +3,8 @@ Package {
     version: "2.0.0" // x-release-please-version
     entry: "docs_to_pdf.main"
     toolchain: "0.0.25"
+    // Note: .Process and .Random are transitively required by std pkg/http v0.0.25;
+    // docs_to_pdf itself spawns no subprocesses and keeps bloodpdf at caps: [].
     caps: [.Stdio, .Env, .Fs, .Net, .Clock, .Random, .Scheduler, .Process]
     deps: [
         Dep { name: "bloodpdf", source: .Git { url: "https://github.com/ilyasakin/bloodpdf.git", tag: "v1.0.0", path: "core" }, caps: [] }

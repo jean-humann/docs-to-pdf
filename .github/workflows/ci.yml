@@ -31,8 +31,16 @@ jobs:
         id: blood-cache
         uses: actions/cache@v4
         with:
-          path: ~/.blood/toolchains/v0.0.25
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Cache Blood packages & build store
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
 
       - name: Install Blood toolchain
         if: steps.blood-cache.outputs.cache-hit != 'true'
@@ -53,17 +61,18 @@ jobs:
           blood pkg fetch
 
       - name: Type, ownership & capability check
-        run: blood check
+        run: blood check --frozen
 
       - name: Run offline Blood unit & E2E tests
-        run: blood test
+        run: blood test --frozen
 
       - name: Lint (zero findings enforced)
-        run: blood lint
+        run: blood lint --frozen
 
       - name: Build release binary
         run: |
-          blood build --release -o docs-to-pdf
+          blood build --release --frozen -o docs-to-pdf
+          strip --strip-all docs-to-pdf
           ls -lh docs-to-pdf
           ./docs-to-pdf --vers
           ./docs-to-pdf --help
@@ -83,7 +92,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
 
     steps:
       - uses: actions/checkout@v6
@@ -93,7 +102,7 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Download built Blood binary
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v6
         with:
           name: docs-to-pdf-ci-linux-x86_64
           path: .

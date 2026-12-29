@@ -21,15 +21,20 @@ async function main() {
   process.on('SIGINT', forwardSignal);
   process.on('SIGTERM', forwardSignal);
 
+  const cleanupSignals = () => {
+    process.off('SIGINT', forwardSignal);
+    process.off('SIGTERM', forwardSignal);
+  };
+
   await new Promise((resolve) => {
     child.on('error', (err) => {
+      cleanupSignals();
       process.stderr.write(`docs-to-pdf: failed to execute '${binaryPath}': ${err.message}\n`);
       process.exitCode = 1;
       resolve();
     });
     child.on('close', (code, signal) => {
-      process.off('SIGINT', forwardSignal);
-      process.off('SIGTERM', forwardSignal);
+      cleanupSignals();
       if (signal) {
         const sigNum = os.constants.signals?.[signal] ?? 1;
         process.exitCode = 128 + sigNum;

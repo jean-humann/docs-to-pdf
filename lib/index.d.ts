@@ -64,7 +64,13 @@ export interface GeneratePDFOptions {
 
 export interface DocusaurusOptions extends GeneratePDFOptions {
   version?: 1 | 2 | 3 | '1' | '2' | '3';
-  docsDir?: string;
+}
+
+export interface BinaryOptions {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  version?: string;
+  targetDir?: string;
 }
 
 export interface RunResult {
@@ -76,5 +82,5 @@ export function generatePDF(options: GeneratePDFOptions): Promise<RunResult>;
 export function generateDocusaurusPDF(options: DocusaurusOptions): Promise<RunResult>;
 export function buildCoreArgs(options?: GeneratePDFOptions): string[];
 export function buildDocusaurusArgs(options?: DocusaurusOptions): string[];
-export function ensureBinary(): Promise<string>;
-export function getBinaryPath(): string | null;
+export function ensureBinary(options?: BinaryOptions): Promise<string>;
+export function getBinaryPath(options?: BinaryOptions): string | null;

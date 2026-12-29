@@ -3,3 +3,8 @@
 !package.lock
 !src/
 !src/**
+!dist/
+!dist/amd64/
+!dist/amd64/docs-to-pdf
+!dist/arm64/
+!dist/arm64/docs-to-pdf

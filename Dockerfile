@@ -1,4 +1,51 @@
 # Multi-stage Dockerfile for Pure-Blood docs-to-pdf v2 (zero Node.js, zero Chromium)
+
+# Architecture-independent assets (7 Liberation TrueType faces + CA root bundle)
+FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS assets
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    fonts-liberation \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/fonts /opt/certs /opt/work \
+    && find /usr/share/fonts/truetype -type f \
+      \( -name 'LiberationSans-Regular.ttf' \
+      -o -name 'LiberationSans-Bold.ttf' \
+      -o -name 'LiberationSans-Italic.ttf' \
+      -o -name 'LiberationSans-BoldItalic.ttf' \
+      -o -name 'LiberationMono-Regular.ttf' \
+      -o -name 'LiberationMono-Bold.ttf' \
+      -o -name 'LiberationMono-Italic.ttf' \) \
+      -exec cp {} /opt/fonts/ \; \
+    && test "$(find /opt/fonts -name '*.ttf' | wc -l)" -eq 7 \
+    && cp /etc/ssl/certs/ca-certificates.crt /opt/certs/ca-certificates.crt
+
+# Shared minimal runtime base (zero RUN commands -> zero QEMU / apt-get / openssl overhead)
+FROM ubuntu:24.04 AS runtime-base
+
+LABEL org.opencontainers.image.title="docs-to-pdf" \
+      org.opencontainers.image.description="Fast, zero-Chromium documentation to PDF 1.7 generator (Pure Blood + bloodpdf)" \
+      org.opencontainers.image.source="https://github.com/jean-humann/docs-to-pdf" \
+      org.opencontainers.image.licenses="MIT"
+
+COPY --from=assets --chown=1000:1000 /opt/work /work
+COPY --from=assets /opt/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=assets /opt/fonts/ /usr/share/fonts/truetype/liberation/
+
+HEALTHCHECK NONE
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/docs-to-pdf"]
+CMD ["--help"]
+
+# Fast release packaging target reusing natively compiled binaries from CI (zero QEMU)
+FROM runtime-base AS runtime-prebuilt
+ARG TARGETARCH
+COPY --chmod=0755 dist/${TARGETARCH}/docs-to-pdf /usr/local/bin/docs-to-pdf
+
+# Source builder (used by local `docker build .` and Docker CI)
 FROM ubuntu:24.04 AS builder
 
 ARG BLOOD_VERSION=0.0.25
@@ -9,18 +56,12 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV BLOOD_CPU=generic
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    binutils \
     ca-certificates \
     clang \
     curl \
-    fonts-liberation \
     git \
-    tar \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /opt/fonts \
-    && find /usr/share/fonts/truetype -type f \
-      \( -name 'LiberationSans-*.ttf' -o -name 'LiberationMono-*.ttf' \) \
-      -exec cp {} /opt/fonts/ \; \
-    && test "$(find /opt/fonts -name '*.ttf' | wc -l)" -ge 6
+    && rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
@@ -47,28 +88,9 @@ COPY package.blood package.lock ./
 RUN blood pkg fetch
 COPY src ./src
 
-RUN blood check && blood test && blood lint && blood build --release -o /usr/local/bin/docs-to-pdf
+RUN blood build --release --frozen -o /usr/local/bin/docs-to-pdf \
+    && strip --strip-all /usr/local/bin/docs-to-pdf
 
-FROM ubuntu:24.04 AS runtime
-
-LABEL org.opencontainers.image.title="docs-to-pdf" \
-      org.opencontainers.image.description="Fast, zero-Chromium documentation to PDF 1.7 generator (Pure Blood + bloodpdf)" \
-      org.opencontainers.image.source="https://github.com/jean-humann/docs-to-pdf" \
-      org.opencontainers.image.licenses="MIT"
-
-ENV DEBIAN_FRONTEND=noninteractive
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /work /usr/share/fonts/truetype/liberation \
-    && chown 1000:1000 /work
-
-COPY --from=builder /opt/fonts/ /usr/share/fonts/truetype/liberation/
+# Default target (`docker build .`)
+FROM runtime-base AS runtime
 COPY --from=builder /usr/local/bin/docs-to-pdf /usr/local/bin/docs-to-pdf
-
-HEALTHCHECK NONE
-WORKDIR /work
-USER 1000:1000
-ENTRYPOINT ["/usr/local/bin/docs-to-pdf"]
-CMD ["--help"]

@@ -185,7 +185,7 @@ test "End-to-end offline HTTP crawl + internal PDF link rewriting + bloodpdf PDF
         assert crawl.pages[0].content_html.contains("<svg")
         assert !crawl.pages[0].content_html.contains("Docs &gt; Start")
 
-        let doc = assemble_document(crawl, cfg)
+        let doc = assemble_document(move crawl, cfg)
         assert doc.toc_entries.len() == 4
         assert doc.internal_links_rewritten == 2
         assert doc.html.contains("href=\"#docs-config--options-")
@@ -193,7 +193,7 @@ test "End-to-end offline HTTP crawl + internal PDF link rewriting + bloodpdf PDF
         assert doc.html.contains("href=\"https://blood-lang.org/")
         assert doc.html.contains("@page :first")
 
-        let pdf = render_pdf(doc, cfg, [])
+        let pdf = render_pdf(move doc, cfg, [])
         assert pdf.page_count >= 3u32
         assert pdf.pdf_bytes.len() > 1000
         let pdf_str = std.text.from_utf8_lossy(pdf.pdf_bytes.view_of())
@@ -268,8 +268,8 @@ test "Local --docsDir crawl works directly from MemFs with zero HTTP server" {
 
         let crawl = crawl_local_dir(cfg)?
         assert crawl.pages_kept == 2
-        let doc = assemble_document(crawl, cfg)
-        let pdf = render_pdf(doc, cfg, [])
+        let doc = assemble_document(move crawl, cfg)
+        let pdf = render_pdf(move doc, cfg, [])
         assert pdf.page_count >= 2u32
         assert std.text.from_utf8_lossy(pdf.pdf_bytes.view_of()).starts_with("%PDF-1.7")
     }
@@ -494,7 +494,7 @@ test "Parity & safety: same-page #fragment rewrite, UTF-8 CSS/SVG/templates, boo
     let cfg = Config.default()
     cfg.disable_cover = true
     cfg.disable_toc = true
-    let doc = assemble_document(crawl, cfg)
+    let doc = assemble_document(move crawl, cfg)
     assert doc.internal_links_rewritten == 1
     assert doc.html.contains("href=\"#docs-intro--setup-")
 
@@ -647,7 +647,7 @@ test "Parity: --noInternalLinks keeps same-page #fragments, percent-encoded frag
     cfg.disable_cover = true
     cfg.disable_toc = true
     cfg.no_internal_links = true
-    let doc = assemble_document(crawl, cfg)
+    let doc = assemble_document(move crawl, cfg)
     // Same-page #api-reference (via Sphinx <section id>) and percent-encoded #caf%C3%A9-section MUST still rewrite
     assert doc.internal_links_rewritten == 2
     assert doc.html.contains("href=\"#docs-api--api-reference-")
@@ -886,11 +886,11 @@ test "Fidelity: inline <style>, media=print skip, theme attrs, mask-image strip 
     }
     let cfg = Config.default()
     cfg.include_site_css = true
-    let doc = assemble_document(stress_crawl, cfg)
+    let doc = assemble_document(move stress_crawl, cfg)
     assert doc.html.contains("data-md-color-primary=\"indigo\"")
     assert doc.html.contains("class=\"light\"")
     assert !doc.html.contains("mask-image")
-    let rendered = render_pdf(doc, cfg, [])
+    let rendered = render_pdf(move doc, cfg, [])
     assert rendered.pdf_bytes.len() > 2_000
     assert rendered.page_count >= 2 && rendered.page_count <= 4
 }
@@ -1116,4 +1116,38 @@ test "Security & optimization regressions: SVG fail-closed, CSS string escape, d
     let def_css = default_print_css("#2e8555")
     assert def_css.contains("a.card")
     assert def_css.contains(".yt-lite")
+
+    // 8. Demand-driven font analysis avoids loading unused Mono/Italic TTF faces
+    let prose_crawl = CrawlResult {
+        pages: [CrawledPage { url: "https://docs.example.com/plain", title: "Plain", content_html: "<h1>Plain</h1><p>Just prose text.</p>" }]
+        site_css: ""
+        html_attrs: ""
+        body_attrs: ""
+        cover_image_html: ""
+        pages_visited: 1
+        pages_kept: 1
+        assets_inlined: 0
+        warnings: []
+    }
+    let prose_cfg = Config.default()
+    prose_cfg.disable_cover = true
+    prose_cfg.disable_toc = true
+    let prose_doc = assemble_document(move prose_crawl, prose_cfg)
+    assert !prose_doc.font_demand.need_mono
+    assert !prose_doc.font_demand.need_italic
+
+    let rich_crawl = CrawlResult {
+        pages: [CrawledPage { url: "https://docs.example.com/rich", title: "Rich", content_html: "<h1>Rich</h1><p>Use <code>blood build</code> and <em>italics</em>.</p>" }]
+        site_css: ""
+        html_attrs: ""
+        body_attrs: ""
+        cover_image_html: ""
+        pages_visited: 1
+        pages_kept: 1
+        assets_inlined: 0
+        warnings: []
+    }
+    let rich_doc = assemble_document(move rich_crawl, prose_cfg)
+    assert rich_doc.font_demand.need_mono
+    assert rich_doc.font_demand.need_italic
 }

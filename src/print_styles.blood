@@ -1,0 +1,938 @@
+namespace docs_to_pdf
+
+// ============================================================================
+// Print Stylesheets for bloodpdf CSS3 Paged Media
+// Shared Cover / TOC / Emoji / Dark-mode / Termynal rules are deduplicated
+// between `--includeSiteCss` print-hardening and default publication CSS.
+// ============================================================================
+
+/// Shared print rules common to both `--includeSiteCss` print-hardening and default mode:
+/// web-UI hiding, Cover & TOC layout, page breaks, permalink anchor hiding, Termynal boxes,
+/// dark-mode filtering, inline SVG & vector emoji sizing, and table pagination.
+priv fn shared_dtp_print_css(accent: str) -> str {
+    """
+    [hidden],
+    .sr-only,
+    .visually-hidden,
+    .screen-reader-text,
+    .lty-visually-hidden,
+    .yt-lite,
+    .theme-doc-toc-mobile,
+    [class*="tocCollapsible"],
+    button.copy,
+    .md-clipboard,
+    .expressive-code .copy {
+      display: none !important;
+    }
+
+    /* Cover Page (matches docs-to-pdf v1 centered cover layout) */
+    .dtp-cover {
+      page-break-after: always;
+      break-after: page;
+      padding-top: 215pt;
+      text-align: center;
+    }
+    .dtp-cover-title {
+      font-size: 24pt;
+      font-weight: 700;
+      line-height: 1.25;
+      color: #1c1e21;
+      margin: 0 0 12pt 0;
+    }
+    .dtp-cover-sub {
+      font-size: 13pt;
+      font-weight: 700;
+      line-height: 1.45;
+      color: #1c1e21;
+      margin: 0 0 20pt 0;
+    }
+    .dtp-cover-logo {
+      margin: 18pt auto 0 auto;
+      text-align: center;
+    }
+    .dtp-cover-logo img,
+    .dtp-cover-svg svg {
+      max-width: 190pt;
+      max-height: 190pt;
+      height: auto;
+      display: inline-block;
+    }
+
+    /* Table of Contents (matches docs-to-pdf v1 bulleted indented TOC) */
+    .dtp-toc {
+      page-break-after: always;
+      break-after: page;
+    }
+    .dtp-toc-title {
+      font-size: 22pt;
+      font-weight: 700;
+      color: #1c1e21;
+      margin: 0 0 14pt 0;
+    }
+    .dtp-toc-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .dtp-toc-item {
+      margin: 3.5pt 0;
+      line-height: 1.4;
+      font-size: 9.8pt;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .dtp-toc-item a {
+      color: $accent;
+      text-decoration: none;
+    }
+    .dtp-toc-item svg {
+      width: 10pt !important;
+      height: 10pt !important;
+      vertical-align: -1.5pt !important;
+      display: inline-block !important;
+    }
+    .dtp-toc-l1 { list-style: none; margin-left: 0; margin-top: 6pt; }
+    .dtp-toc-l2 { list-style: disc; margin-left: 16pt; }
+    .dtp-toc-l3 { list-style: disc; margin-left: 30pt; }
+    .dtp-toc-l4 { list-style: disc; margin-left: 44pt; }
+
+    /* Document Sections, Headings & Permalink Anchors */
+    .dtp-doc-page + .dtp-doc-page {
+      page-break-before: always;
+      break-before: page;
+    }
+    h1 a, h2 a, h3 a, h4 a, h5 a, h6 a {
+      color: inherit;
+    }
+    h1 a.header, h2 a.header, h3 a.header, h4 a.header, h5 a.header, h6 a.header {
+      color: inherit !important;
+      text-decoration: none !important;
+    }
+    a.hash-link,
+    a.header-anchor,
+    a.headerlink,
+    a.anchor-link,
+    a.sl-anchor-link {
+      display: none !important;
+    }
+
+    /* Hidden Tabpanels, Termynal Dark Terminal & Dark-Mode Element Filtering */
+    [role="tabpanel"][hidden] {
+      display: none !important;
+    }
+    .dtp-termy pre {
+      background: #252a33 !important;
+      color: #eeeeee !important;
+      border-radius: 5pt !important;
+      padding: 10pt 14pt !important;
+      margin: 10pt 0 !important;
+    }
+    .dtp-termy pre code {
+      background: transparent !important;
+      color: inherit !important;
+      border: none !important;
+      padding: 0 !important;
+    }
+    [class*="themedComponent--dark"],
+    .dark-only,
+    .only-dark,
+    img[src$="#gh-dark-mode-only"],
+    img[src$="#only-dark"] {
+      display: none !important;
+    }
+
+    /* Inline SVG, Icons, Vector Emojis & Table Pagination */
+    .dtp-iframe-content {
+      margin: 10pt 0;
+    }
+    .dtp-inline-svg {
+      display: inline-block;
+      vertical-align: middle;
+      max-width: 100%;
+    }
+    figure > .dtp-inline-svg,
+    p > .dtp-inline-svg:only-child {
+      display: block;
+      margin: 10pt 0;
+    }
+    .dtp-inline-svg svg {
+      max-width: 100%;
+      height: auto;
+      display: inline-block;
+    }
+    figure > .dtp-inline-svg svg,
+    p > .dtp-inline-svg:only-child svg {
+      display: block;
+    }
+    svg.dtp-emoji {
+      display: inline-block !important;
+      width: 11pt !important;
+      height: 11pt !important;
+      vertical-align: -1.5pt !important;
+      margin: 0 2pt 0 0 !important;
+    }
+    h1 svg.dtp-emoji { width: 20pt !important; height: 20pt !important; vertical-align: -3pt !important; }
+    h2 svg.dtp-emoji { width: 15pt !important; height: 15pt !important; vertical-align: -2pt !important; }
+    h3 svg.dtp-emoji { width: 12pt !important; height: 12pt !important; vertical-align: -1.5pt !important; }
+    .twemoji svg,
+    .md-icon svg,
+    svg.octicon,
+    svg.lucide {
+      width: 1.15em !important;
+      height: 1.15em !important;
+      max-width: 1.25em !important;
+      max-height: 1.25em !important;
+      vertical-align: -0.15em !important;
+      display: inline-block !important;
+    }
+    thead {
+      display: table-header-group;
+    }
+    tr {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    """
+}
+
+/// Print-hardening compatibility CSS appended after remote/local `--includeSiteCss`
+/// so web-only rules (floated code blocks, scroll overflow, WOFF2 web-font stacks,
+/// hover permalink anchors, block-scrolled tables) render cleanly in `bloodpdf`
+/// across all documentation frameworks while preserving the site's visual theme.
+pub fn site_css_print_hardening_css(accent: str) -> str {
+    let shared = shared_dtp_print_css(accent)
+    let specific = """
+    :root {
+      --ifm-font-family-base: "DocsSans", Helvetica, Arial, sans-serif;
+      --ifm-font-family-monospace: "DocsMono", Courier, monospace;
+      --ifm-font-base-color: #1c1e21;
+      --vp-font-family-base: "DocsSans", Helvetica, Arial, sans-serif;
+      --vp-font-family-mono: "DocsMono", Courier, monospace;
+      --md-text-font: "DocsSans", Helvetica, Arial, sans-serif;
+      --md-code-font: "DocsMono", Courier, monospace;
+      --sl-font: "DocsSans", Helvetica, Arial, sans-serif;
+      --sl-font-mono: "DocsMono", Courier, monospace;
+      --dtp-accent: $accent;
+    }
+    html, body {
+      font-family: "DocsSans", Helvetica, Arial, sans-serif !important;
+      background: #ffffff !important;
+      color: #1c1e21 !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      overflow: visible !important;
+      height: auto !important;
+    }
+    /* Ensure outer page wrappers & doc columns paginate cleanly at full width in bloodpdf */
+    .dtp-doc-page main,
+    .dtp-doc-page .container,
+    .dtp-doc-page .container > .row,
+    .dtp-doc-page [class*="docItemCol"],
+    .dtp-doc-page [class*="docItemContainer"],
+    .dtp-doc-page [class*="generatedIndexPage"] {
+      display: block !important;
+      width: auto !important;
+      max-width: none !important;
+      flex: none !important;
+      overflow: visible !important;
+    }
+    /* Ensure opened <details> & JS-collapsible bodies remain fully expanded in static PDF */
+    details > summary {
+      display: block !important;
+    }
+    details > summary::before,
+    details > summary::after {
+      display: none !important;
+      content: none !important;
+    }
+    details[open] > *,
+    details[open] [class*="collapsibleContent"] {
+      display: block !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+    h1, h2, h3, h4, h5, h6 {
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    /* Generic print hardening for code blocks, line numbers & syntax highlighters */
+    [class*="codeBlockTitle"],
+    [class*="code-title"] {
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    [class*="codeBlockContainer"],
+    .theme-code-block,
+    figure {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    pre {
+      font-family: "DocsMono", Courier, monospace !important;
+      white-space: pre-wrap !important;
+      word-break: break-word !important;
+      overflow: visible !important;
+      display: block !important;
+      width: auto !important;
+      height: auto !important;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    pre code {
+      font-family: "DocsMono", Courier, monospace !important;
+      float: none !important;
+      display: block !important;
+      min-width: 0 !important;
+      width: auto !important;
+      white-space: pre-wrap !important;
+      word-break: break-word !important;
+    }
+    pre code[class*="Numbering"],
+    pre code[class*="numbering"] {
+      display: table !important;
+      width: 100% !important;
+    }
+    .token-line {
+      display: block;
+      min-height: 1.4em;
+    }
+    .token-line br {
+      display: none !important;
+    }
+    [class*="codeLine_"] {
+      display: table-row !important;
+    }
+    [class*="codeLine_"] > [class*="lineNumber"],
+    [class*="codeLine_"] > [class*="LineNumber"],
+    [class*="codeLine_"] > .line-number,
+    [class*="codeLine_"] > .lineno {
+      display: table-cell !important;
+      width: 24pt !important;
+      padding-right: 10pt !important;
+      text-align: right !important;
+      color: #94a3b8 !important;
+      user-select: none;
+    }
+    [class*="codeLine_"] > [class*="lineNumber"]::before,
+    [class*="codeLine_"] > [class*="LineNumber"]::before,
+    [class*="codeLine_"] > .line-number::before,
+    [class*="codeLine_"] > .lineno::before {
+      content: none !important;
+      display: none !important;
+    }
+    [class*="codeLineContent"] {
+      display: table-cell !important;
+    }
+    /* Generic callouts, admonitions & tabs across frameworks */
+    .admonition,
+    .theme-admonition,
+    [class*="admonition_"],
+    .custom-block,
+    .starlight-aside,
+    .callout,
+    .markdown-alert {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="admonitionHeading"] {
+      display: block !important;
+    }
+    [class*="admonitionIcon"] {
+      display: inline-block !important;
+      width: 12pt !important;
+      height: 12pt !important;
+      vertical-align: -2pt !important;
+      margin-right: 5pt !important;
+    }
+    [class*="admonitionIcon"] svg {
+      width: 12pt !important;
+      height: 12pt !important;
+      display: inline-block !important;
+    }
+    [class*="browserWindow_"],
+    [class*="playgroundContainer"] {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    /* Prevent equal-height grid/flex cards from stretching to 100% page height in print */
+    .card,
+    .card--full-height,
+    [class*="cardContainer"],
+    [class*="docCardListItem"] > * {
+      height: auto !important;
+      min-height: 0 !important;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    /* Ensure custom tab/tree elements and ARIA tablists render cleanly in print */
+    starlight-tabs,
+    starlight-file-tree,
+    [role="tabpanel"]:not([hidden]) {
+      display: block !important;
+    }
+    .expressive-code .ec-line .code {
+      padding-left: 11pt !important;
+      padding-right: 11pt !important;
+    }
+    ul.tabs,
+    .tablist-wrapper,
+    [role="tablist"] {
+      display: block !important;
+      list-style: none !important;
+      margin: 8pt 0 4pt 0 !important;
+      padding: 0 !important;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    ul.tabs > li,
+    [role="tablist"] > li,
+    [role="tablist"] > [role="tab"] {
+      display: inline-block !important;
+      margin: 0 8pt 4pt 0 !important;
+    }
+    .tabbed-set .tabbed-content {
+      display: block !important;
+    }
+    button svg,
+    [class*="iconExternalLink"],
+    .external-link-icon,
+    svg.external-icon {
+      max-width: 10pt !important;
+      max-height: 10pt !important;
+      display: inline-block !important;
+      vertical-align: middle;
+    }
+    img {
+      max-width: 100% !important;
+      height: auto !important;
+    }
+    table {
+      display: table !important;
+      width: 100% !important;
+      border-collapse: collapse !important;
+    }
+    th, td {
+      word-break: break-word;
+      overflow-wrap: anywhere;
+    }
+    """
+    let out = std.bytes.Bytes.with_capacity(specific.len() + shared.len() + 2)
+    out.push_str(specific)
+    out.push_byte('\n')
+    out.push_str(shared)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Clean, v1-faithful publication stylesheet tailored for bloodpdf's CSS3 Paged Media engine.
+pub fn default_print_css(accent: str) -> str {
+    let shared = shared_dtp_print_css(accent)
+    let specific = """
+    * { box-sizing: border-box; }
+    body {
+      font-family: "DocsSans", Helvetica, Arial, sans-serif;
+      font-size: 10.5pt;
+      line-height: 1.62;
+      color: #1c1e21;
+      margin: 0;
+      padding: 0;
+    }
+    .dtp-doc-page {
+      margin-bottom: 18pt;
+    }
+
+    /* Typography */
+    h1, h2, h3, h4, h5, h6 {
+      color: #1c1e21;
+      font-weight: 700;
+      line-height: 1.25;
+      page-break-after: avoid;
+      break-after: avoid;
+      margin-top: 20pt;
+      margin-bottom: 9pt;
+    }
+    h1 {
+      font-size: 27pt;
+      margin-top: 4pt;
+      margin-bottom: 14pt;
+    }
+    h2 { font-size: 18pt; }
+    h3 { font-size: 13.5pt; }
+    h4 { font-size: 11pt; }
+    p {
+      margin-top: 0;
+      margin-bottom: 10pt;
+      orphans: 3;
+      widows: 3;
+    }
+    a {
+      color: $accent;
+      text-decoration: none;
+    }
+    ul, ol {
+      margin-top: 0;
+      margin-bottom: 10pt;
+      padding-left: 20pt;
+    }
+    li {
+      margin-bottom: 3.5pt;
+    }
+    dl {
+      margin: 10pt 0;
+    }
+    dt {
+      font-weight: 700;
+      color: #1c1e21;
+      margin-top: 8pt;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    dd {
+      margin: 2pt 0 6pt 18pt;
+    }
+    figure {
+      margin: 12pt 0;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    figcaption {
+      font-size: 8.8pt;
+      color: #4b5563;
+      margin-top: 5pt;
+    }
+    hr {
+      border: none;
+      border-top: 1pt solid #dadde1;
+      margin: 16pt 0;
+    }
+
+    /* Code Blocks */
+    code {
+      font-family: "DocsMono", Courier, monospace;
+      font-size: 0.85em;
+      background-color: #f3f4f6;
+      color: #1c1e21;
+      padding: 1pt 3.5pt;
+      border-radius: 3pt;
+      border: 0.4pt solid #e5e7eb;
+    }
+    [class*="codeBlockContainer"],
+    .theme-code-block {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="codeBlockTitle"],
+    [class*="code-title"] {
+      font-family: "DocsMono", Courier, monospace;
+      font-size: 8.2pt;
+      font-weight: 600;
+      color: #374151;
+      background-color: #ebedf0;
+      padding: 5pt 11pt;
+      border-top-left-radius: 5pt;
+      border-top-right-radius: 5pt;
+      border-bottom: 0.6pt solid #dadde1;
+      margin-top: 10pt;
+      margin-bottom: 0;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    pre {
+      font-family: "DocsMono", Courier, monospace;
+      font-size: 8.5pt;
+      line-height: 1.5;
+      background-color: #f6f7f8;
+      color: #1c1e21;
+      border-radius: 5pt;
+      padding: 10pt 12pt;
+      margin: 10pt 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="codeBlockTitle"] + div pre,
+    [class*="codeBlockTitle"] + pre {
+      margin-top: 0;
+      border-top-left-radius: 0;
+      border-top-right-radius: 0;
+    }
+    pre code {
+      background-color: transparent;
+      border: none;
+      padding: 0;
+      border-radius: 0;
+      font-size: 8.5pt;
+      display: block;
+    }
+    pre.prism-code,
+    [class*="playgroundEditor"] pre {
+      font-family: "DocsMono", Courier, monospace !important;
+    }
+    .token-line {
+      display: block;
+      min-height: 1.4em;
+    }
+    .token-line br {
+      display: none;
+    }
+    .theme-code-block-highlighted-line {
+      background-color: #e5e7eb;
+      display: block;
+      margin: 0 -12pt;
+      padding: 0 12pt;
+    }
+    .code-block-error-line {
+      background-color: #fee2e2;
+      border-left: 3pt solid #ef4444;
+      display: block;
+      margin: 0 -12pt;
+      padding: 0 9pt;
+    }
+    [class*="codeBlockLinesWithNumbering"] {
+      display: table;
+      width: 100%;
+    }
+    [class*="codeLine_"] {
+      display: table-row;
+    }
+    [class*="codeLine_"] > [class*="codeLineNumber"] {
+      display: table-cell;
+      width: 24pt;
+      padding-right: 10pt;
+      text-align: right;
+      color: #94a3b8;
+    }
+    [class*="codeLineContent"] {
+      display: table-cell;
+    }
+
+    /* BrowserWindow & Live Playground Demos */
+    [class*="browserWindow_"] {
+      border: 0.75pt solid #dadde1;
+      border-radius: 6pt;
+      margin: 12pt 0;
+      background-color: #ffffff;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="browserWindowHeader"] {
+      display: flex;
+      align-items: center;
+      gap: 8pt;
+      padding: 5.5pt 10pt;
+      background-color: #f1f5f9;
+      border-bottom: 0.6pt solid #dadde1;
+      border-top-left-radius: 6pt;
+      border-top-right-radius: 6pt;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    [class*="browserWindowHeader"] [class*="buttons_"] {
+      white-space: nowrap;
+    }
+    [class*="browserWindowHeader"] [class*="dot_"] {
+      display: inline-block;
+      width: 7.5pt;
+      height: 7.5pt;
+      border-radius: 50%;
+      margin-right: 4pt;
+    }
+    [class*="browserWindowAddressBar"] {
+      flex: 1;
+      background-color: #ffffff;
+      border-radius: 99pt;
+      padding: 2pt 10pt;
+      font-size: 8pt;
+      color: #606770;
+    }
+    [class*="browserWindowBody"] {
+      padding: 10pt 12pt;
+    }
+    [class*="browserWindowBody"] > :first-child {
+      margin-top: 0;
+    }
+    [class*="browserWindowBody"] > :last-child {
+      margin-bottom: 0;
+    }
+    [class*="playgroundContainer"] {
+      border: 0.75pt solid #dadde1;
+      border-radius: 5pt;
+      margin: 10pt 0;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="playgroundHeader_"] {
+      background-color: #ebedf0;
+      color: #374151;
+      font-size: 8pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 4.5pt 10pt;
+      border-bottom: 0.6pt solid #dadde1;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    [class*="playgroundPreview"] {
+      padding: 10pt 12pt;
+      background-color: #ffffff;
+    }
+
+    /* Blockquotes & Multi-Framework Admonitions / Callouts */
+    blockquote {
+      margin: 10pt 0;
+      padding: 6pt 12pt;
+      color: #4b5563;
+      border-left: 3pt solid #dadde1;
+      background-color: transparent;
+    }
+    .admonition,
+    .theme-admonition,
+    [class*="admonition_"],
+    .custom-block,
+    .starlight-aside,
+    .callout,
+    .markdown-alert {
+      margin: 12pt 0;
+      padding: 10pt 13pt;
+      background-color: #eef9fd;
+      border: 0.6pt solid #bae6fd;
+      border-left: 3.5pt solid #0284c7;
+      border-radius: 5pt;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .alert--success,
+    .theme-admonition-tip,
+    .admonition.tip,
+    .admonition.hint,
+    .admonition.success,
+    .custom-block.tip,
+    .starlight-aside--tip,
+    .markdown-alert-tip {
+      background-color: #e6f6e6;
+      border-color: #b7e4c7;
+      border-left-color: #009400;
+    }
+    .alert--warning,
+    .theme-admonition-caution,
+    .theme-admonition-warning,
+    .admonition.warning,
+    .admonition.caution,
+    .admonition.important,
+    .custom-block.warning,
+    .starlight-aside--caution,
+    .markdown-alert-warning,
+    .markdown-alert-important {
+      background-color: #fff8e6;
+      border-color: #fde68a;
+      border-left-color: #e6a700;
+    }
+    .alert--danger,
+    .theme-admonition-danger,
+    .admonition.danger,
+    .admonition.error,
+    .admonition.failure,
+    .custom-block.danger,
+    .starlight-aside--danger,
+    .markdown-alert-caution {
+      background-color: #ffebec;
+      border-color: #fecaca;
+      border-left-color: #e13238;
+    }
+    .alert--secondary,
+    .theme-admonition-note,
+    .admonition.note,
+    .custom-block.info,
+    .starlight-aside--note,
+    .markdown-alert-note {
+      background-color: #f6f7f8;
+      border-color: #dadde1;
+      border-left-color: #606770;
+    }
+    [class*="admonitionHeading"],
+    .admonition-title,
+    .custom-block-title,
+    .starlight-aside__title,
+    .markdown-alert-title {
+      display: block;
+      font-weight: 700;
+      font-size: 8.8pt;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: #1c1e21;
+      margin-bottom: 6pt;
+    }
+    [class*="admonitionIcon"] {
+      display: inline-block;
+      width: 12pt;
+      height: 12pt;
+      vertical-align: -2pt;
+      margin-right: 5pt;
+    }
+    [class*="admonitionIcon"] svg {
+      width: 12pt;
+      height: 12pt;
+      display: inline-block;
+    }
+    starlight-tabs,
+    starlight-file-tree,
+    [role="tabpanel"]:not([hidden]) {
+      display: block;
+    }
+    [class*="iconExternalLink"],
+    .external-link-icon,
+    svg.external-icon {
+      width: 8.5pt;
+      height: 8.5pt;
+      display: inline-block;
+      vertical-align: middle;
+      margin-left: 2pt;
+    }
+    .theme-doc-version-badge,
+    .badge {
+      display: inline-block;
+      font-size: 8.2pt;
+      font-weight: 700;
+      color: #1c1e21;
+      background-color: #ebedf0;
+      border-radius: 5pt;
+      padding: 2pt 7pt;
+      margin-bottom: 8pt;
+    }
+    ul.tabs,
+    .tablist-wrapper,
+    [role="tablist"] {
+      display: flex;
+      list-style: none;
+      padding: 0;
+      margin: 10pt 0 6pt 0;
+      gap: 4pt;
+      border-bottom: 1pt solid #dadde1;
+      page-break-after: avoid;
+      break-after: avoid;
+    }
+    a.card,
+    .card,
+    [class*="cardContainer"] {
+      display: block;
+      border: 0.75pt solid #dadde1;
+      border-radius: 6pt;
+      padding: 10pt 14pt;
+      margin: 10pt 0;
+      color: #1c1e21;
+      text-decoration: none;
+      background-color: #ffffff;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    [class*="cardTitle"] {
+      margin: 0 0 4pt 0;
+      font-size: 13pt;
+    }
+    [class*="cardDescription"] {
+      margin: 0;
+      font-size: 9.5pt;
+      color: #4b5563;
+    }
+    .tabbed-set .tabbed-content {
+      display: block;
+    }
+    ul.tabs li,
+    [role="tab"] {
+      padding: 4pt 10pt;
+      font-size: 9pt;
+      font-weight: 700;
+      color: #606770;
+      margin-bottom: 0;
+    }
+    ul.tabs li.tabs__item--active,
+    [role="tab"][aria-selected="true"] {
+      color: $accent;
+      border-bottom: 2pt solid $accent;
+    }
+    button {
+      font-family: "DocsSans", Helvetica, Arial, sans-serif;
+      font-size: 8.5pt;
+      padding: 3pt 8pt;
+      border: 0.75pt solid #cbd5e1;
+      border-radius: 4pt;
+      background-color: #f6f7f8;
+      color: #1c1e21;
+    }
+    button svg,
+    [class*="playgroundHeader"] svg {
+      width: 10pt;
+      height: 10pt;
+      display: inline-block;
+      vertical-align: middle;
+    }
+    kbd {
+      font-family: "DocsMono", Courier, monospace;
+      font-size: 8.2pt;
+      padding: 1pt 4pt;
+      border: 0.6pt solid #cbd5e1;
+      border-radius: 3pt;
+      background-color: #f6f7f8;
+    }
+    blockquote p:last-child,
+    .admonition p:last-child,
+    .theme-admonition p:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12pt 0;
+      font-size: 9.2pt;
+    }
+    th {
+      background-color: #f6f7f8;
+      color: #1c1e21;
+      font-weight: 700;
+      text-align: left;
+      padding: 6.5pt 8pt;
+      border: 0.6pt solid #dadde1;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+    }
+    td {
+      padding: 6pt 8pt;
+      border: 0.6pt solid #dadde1;
+      vertical-align: top;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+    }
+
+    /* Media & Details */
+    img {
+      max-width: 100%;
+      height: auto;
+      vertical-align: middle;
+    }
+    figure > img,
+    p > img:only-child {
+      display: block;
+      margin: 10pt 0;
+    }
+    details {
+      margin: 10pt 0;
+      padding: 8pt 12pt;
+      border: 0.75pt solid #dadde1;
+      border-radius: 5pt;
+      background-color: #f6f7f8;
+    }
+    summary {
+      font-weight: 700;
+      color: #1c1e21;
+      margin-bottom: 5pt;
+    }
+    """
+    let out = std.bytes.Bytes.with_capacity(specific.len() + shared.len() + 2)
+    out.push_str(specific)
+    out.push_byte('\n')
+    out.push_str(shared)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

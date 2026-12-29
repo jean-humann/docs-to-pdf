@@ -5,7 +5,11 @@ const { downloadBinary, getArtifactName, getBinaryPath } = require('../lib/binar
 
 async function main() {
   try {
-    if (process.env.DOCS_TO_PDF_SKIP_DOWNLOAD === '1' || process.env.DOCS_TO_PDF_SKIP_DOWNLOAD === 'true') {
+    if (
+      process.env.DOCS_TO_PDF_SKIP_DOWNLOAD === '1' ||
+      process.env.DOCS_TO_PDF_SKIP_DOWNLOAD === 'true' ||
+      process.env.npm_config_offline === 'true'
+    ) {
       return;
     }
 

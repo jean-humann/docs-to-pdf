@@ -6,7 +6,7 @@ namespace docs_to_pdf
 
 /// Builds `bloodpdf.RenderOptions` from `Config` and renders the assembled HTML
 /// into deterministic PDF 1.7 bytes using pure-Blood `bloodpdf`.
-pub fn render_pdf(doc: AssembledDocument, cfg: Config, move fonts: Vec<bloodpdf.FontInput>) -> bloodpdf.RenderResult {
+pub fn render_pdf(move doc: AssembledDocument, cfg: Config, move fonts: Vec<bloodpdf.FontInput>) -> bloodpdf.RenderResult {
     let (w, h) = PaperFormat.dimensions_pt(cfg.paper_format)
     let opts = bloodpdf.RenderOptions.default()
     opts.page_width = w
@@ -16,7 +16,7 @@ pub fn render_pdf(doc: AssembledDocument, cfg: Config, move fonts: Vec<bloodpdf.
     opts.margin_right = cfg.margins.right
     opts.margin_bottom = cfg.margins.bottom
     opts.margin_left = cfg.margins.left
-    opts.title = doc.title.clone()
+    opts.title = move doc.title
     opts.author = "docs-to-pdf $VERSION (Blood + bloodpdf)"
     opts.fonts = move fonts
     opts.compress = true
