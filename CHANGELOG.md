@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/jean-humann/docs-to-pdf/compare/v1.4.0...v2.0.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* Pure-Blood docs-to-pdf v2.0.0 (bloodpdf) + zero-dep npm wrapper ([#827](https://github.com/jean-humann/docs-to-pdf/issues/827))
+
+### Features
+
+* Pure-Blood docs-to-pdf v2.0.0 (bloodpdf) + zero-dep npm wrapper ([#827](https://github.com/jean-humann/docs-to-pdf/issues/827)) ([be48304](https://github.com/jean-humann/docs-to-pdf/commit/be48304875b32e124d6a244c3fa50e97b54f8317))
+
 ## [1.4.0](https://github.com/jean-humann/docs-to-pdf/compare/v1.3.0...v1.4.0) (2026-05-31)
 
 
