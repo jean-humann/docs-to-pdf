@@ -102,7 +102,7 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Download built Blood binary
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: docs-to-pdf-ci-linux-x86_64
           path: .
