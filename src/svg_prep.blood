@@ -154,6 +154,9 @@ pub fn decode_svg_data_uri(data_uri: str) -> Option<str> {
 }
 
 priv fn fmt_svg_f64(v: f64) -> str {
+    if !(v > -1_000_000_000.0 && v < 1_000_000_000.0) {
+        return "0"
+    }
     let neg = v < 0.0
     let av = if neg { 0.0 - v } else { v }
     let scaled = (av * 10000.0 + 0.5).to_u64()
@@ -203,8 +206,31 @@ priv fn push_escaped_svg_numeric_attr(mut out: std.bytes.Bytes, val: str) {
 
 priv fn parse_svg_len_f64(raw: str) -> Option<f64> {
     let s = raw.trim()
-    if s.ends_with("px") && s.len() > 2 {
-        s = s[0..(s.len() - 2)].trim()
+    if s.is_empty() {
+        return .None
+    }
+    let mult: f64 = 1.0
+    let slen = s.len()
+    if slen > 3 && matches_ascii_at(s, slen - 3, "rem") {
+        s = s[0..(slen - 3)].trim()
+        mult = 16.0
+    } else if slen > 2 && matches_ascii_at(s, slen - 2, "px") {
+        s = s[0..(slen - 2)].trim()
+    } else if slen > 2 && matches_ascii_at(s, slen - 2, "em") {
+        s = s[0..(slen - 2)].trim()
+        mult = 16.0
+    } else if slen > 2 && matches_ascii_at(s, slen - 2, "pt") {
+        s = s[0..(slen - 2)].trim()
+        mult = 1.3333333333333333
+    } else if slen > 2 && matches_ascii_at(s, slen - 2, "cm") {
+        s = s[0..(slen - 2)].trim()
+        mult = 37.79527559055118
+    } else if slen > 2 && matches_ascii_at(s, slen - 2, "mm") {
+        s = s[0..(slen - 2)].trim()
+        mult = 3.779527559055118
+    } else if slen > 2 && matches_ascii_at(s, slen - 2, "in") {
+        s = s[0..(slen - 2)].trim()
+        mult = 96.0
     }
     if s.is_empty() {
         return .None
@@ -215,10 +241,11 @@ priv fn parse_svg_len_f64(raw: str) -> Option<f64> {
     } catch {
         std.Malformed { .. } => return .None
     }
-    if !(v > -1_000_000_000.0 && v < 1_000_000_000.0) {
+    let scaled = v * mult
+    if !(scaled > -1_000_000_000.0 && scaled < 1_000_000_000.0) {
         return .None
     }
-    .Some(v)
+    .Some(scaled)
 }
 
 pub fn parse_svg_viewbox(raw: str) -> Option<(f64, f64, f64, f64)> {
@@ -785,8 +812,31 @@ pub fn preprocess_svg_markup_into(raw_svg: str, mut out: std.bytes.Bytes) {
             continue
         }
 
-        let attrs_slice = if t_end < inner.len() { inner[t_end..inner.len()].clone() } else { "" }
-        let attrs = parse_svg_tag_attrs(attrs_slice)
+        let attrs_slice = if t_end < inner.len() { inner[t_end..inner.len()] } else { "" }
+
+        // Zero-alloc streaming fast path for double-quoted child geometry tags (path/rect/circle/g/etc.)
+        // when no `<style>` rules exist and attrs contain no event handlers, links, single quotes, or leading-dot floats.
+        if !has_rules
+            && tag_lower != "svg"
+            && !attrs_slice.contains("'")
+            && !attrs_slice.contains("&")
+            && !attrs_slice.contains("=\".")
+            && !attrs_slice.contains("=\"-.")
+            && !contains_ascii_ci(attrs_slice, "on")
+            && !contains_ascii_ci(attrs_slice, "href")
+        {
+            out.push_byte('<')
+            out.push_str(tag_name)
+            out.push_str(attrs_slice)
+            if self_close {
+                out.push_str("/>")
+            } else {
+                out.push_byte('>')
+            }
+            continue
+        }
+
+        let attrs = parse_svg_tag_attrs(attrs_slice.clone())
 
         let id_val = ""
         let class_val = ""
@@ -920,24 +970,30 @@ pub fn preprocess_svg_markup_into(raw_svg: str, mut out: std.bytes.Bytes) {
                     }
                 }
             } else if width_val.is_empty() && !height_val.is_empty() {
-                if parse_svg_len_f64(height_val) is .Some(h_px) && h_px > 0.0 {
+                if parse_svg_len_f64(height_val) is .Some(h_px) && h_px > 0.0 && h_px <= 100_000.0 {
                     if parse_svg_viewbox(viewbox_val) is .Some((_, _, vbw, vbh)) && vbw > 0.0 && vbh > 0.0 {
-                        let w_px = (h_px * (vbw / vbh) + 0.5).to_u64()
-                        if w_px > 0 {
-                            out.push_str(" width=\"")
-                            out.push_u64(w_px)
-                            out.push_byte('"')
+                        let w_f = h_px * (vbw / vbh)
+                        if w_f > 0.0 && w_f <= 100_000.0 {
+                            let w_px = (w_f + 0.5).to_u64()
+                            if w_px > 0 {
+                                out.push_str(" width=\"")
+                                out.push_u64(w_px)
+                                out.push_byte('"')
+                            }
                         }
                     }
                 }
             } else if height_val.is_empty() && !width_val.is_empty() {
-                if parse_svg_len_f64(width_val) is .Some(w_px) && w_px > 0.0 {
+                if parse_svg_len_f64(width_val) is .Some(w_px) && w_px > 0.0 && w_px <= 100_000.0 {
                     if parse_svg_viewbox(viewbox_val) is .Some((_, _, vbw, vbh)) && vbw > 0.0 && vbh > 0.0 {
-                        let h_px = (w_px * (vbh / vbw) + 0.5).to_u64()
-                        if h_px > 0 {
-                            out.push_str(" height=\"")
-                            out.push_u64(h_px)
-                            out.push_byte('"')
+                        let h_f = w_px * (vbh / vbw)
+                        if h_f > 0.0 && h_f <= 100_000.0 {
+                            let h_px = (h_f + 0.5).to_u64()
+                            if h_px > 0 {
+                                out.push_str(" height=\"")
+                                out.push_u64(h_px)
+                                out.push_byte('"')
+                            }
                         }
                     }
                 }

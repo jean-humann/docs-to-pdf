@@ -2,8 +2,9 @@ namespace docs_to_pdf
 
 // ============================================================================
 // Pure-Blood CSS Color 4 & 5 Lowering Engine (caps: [])
-// Converts modern CSS colors (`oklch()`, `oklab()`, `hsl()`/`hsla()`, modern
-// space-separated `rgb()`/`rgba()`, and concrete `color-mix()`) into standard
+// Converts modern CSS colors (`oklch()`, `oklab()`, `hwb()`, `light-dark()`,
+// `hsl()`/`hsla()`, space/slash `rgb()`/`rgba()`, 4/8-digit hex `#rrggbbaa`,
+// and `color-mix()`, including `:root` `var(--*)` expansion) into standard
 // `#rrggbb` / `rgba(r,g,b,a)` compatible with CSS3 / SVG PDF renderers.
 // ============================================================================
 
@@ -13,13 +14,6 @@ pub struct RgbColor {
     pub g: u8
     pub b: u8
     pub a: f64
-}
-
-priv fn color_hex_nibble(b: u8) -> i32 {
-    match hex_nibble(b) {
-        .Some(v) => v.to_i32()
-        .None => -1
-    }
 }
 
 priv fn hex_digit_lower(v: u8) -> u8 {
@@ -65,26 +59,22 @@ priv fn linear_to_srgb_u8(v_lin: f64) -> u8 {
     clamp_u8_f64(enc * 255.0)
 }
 
-priv fn parse_f64_opt(s: str) -> Option<f64> {
+pub fn parse_f64_opt(s: str) -> Option<f64> {
     let t = s.trim()
     if t.is_empty() {
         return .None
     }
-    let norm = if t.starts_with(".") {
-        "0$t"
-    } else if t.starts_with("-.") {
-        "-0.${t[2..t.len()]}"
-    } else if t.starts_with("+.") {
-        "0.${t[2..t.len()]}"
-    } else if t.starts_with("+") {
-        t[1..t.len()].clone()
+    let b0 = t.byte(0)
+    let val = if b0 == '.' {
+        try { std.num.parse_f64("0$t")? } catch { std.Malformed { .. } => return .None }
+    } else if b0 == '-' && t.len() > 1 && t.byte(1) == '.' {
+        try { std.num.parse_f64("-0.${t[2..t.len()]}")? } catch { std.Malformed { .. } => return .None }
+    } else if b0 == '+' && t.len() > 1 && t.byte(1) == '.' {
+        try { std.num.parse_f64("0.${t[2..t.len()]}")? } catch { std.Malformed { .. } => return .None }
+    } else if b0 == '+' {
+        try { std.num.parse_f64(t[1..t.len()])? } catch { std.Malformed { .. } => return .None }
     } else {
-        t.clone()
-    }
-    let val = try {
-        std.num.parse_f64(norm)?
-    } catch {
-        std.Malformed { .. } => return .None
+        try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
     }
     if std.f64.is_nan(val) || std.f64.is_infinite(val) {
         return .None
@@ -113,30 +103,31 @@ priv fn parse_alpha_token(tok: str) -> Option<f64> {
 }
 
 priv fn parse_hue_degrees(tok: str) -> Option<f64> {
-    let t = std.text.ascii_lower_str(tok.trim())
-    if t.is_empty() {
+    let t = tok.trim()
+    let n = t.len()
+    if n == 0 {
         return .None
     }
-    if t == "none" {
+    if eq_ascii_ci(t, "none") {
         return .Some(0.0)
     }
-    if t.ends_with("deg") {
-        return parse_f64_opt(t[0..(t.len() - 3)])
+    if n > 3 && matches_ascii_at(t, n - 3, "deg") {
+        return parse_f64_opt(t[0..(n - 3)])
     }
-    if t.ends_with("rad") {
-        let .Some(r) = parse_f64_opt(t[0..(t.len() - 3)]) else {
+    if n > 3 && matches_ascii_at(t, n - 3, "rad") {
+        let .Some(r) = parse_f64_opt(t[0..(n - 3)]) else {
             return .None
         }
         return .Some(r * (180.0 / std.f64.PI))
     }
-    if t.ends_with("grad") {
-        let .Some(g) = parse_f64_opt(t[0..(t.len() - 4)]) else {
+    if n > 4 && matches_ascii_at(t, n - 4, "grad") {
+        let .Some(g) = parse_f64_opt(t[0..(n - 4)]) else {
             return .None
         }
         return .Some(g * 0.9)
     }
-    if t.ends_with("turn") {
-        let .Some(tr) = parse_f64_opt(t[0..(t.len() - 4)]) else {
+    if n > 4 && matches_ascii_at(t, n - 4, "turn") {
+        let .Some(tr) = parse_f64_opt(t[0..(n - 4)]) else {
             return .None
         }
         return .Some(tr * 360.0)
@@ -144,9 +135,9 @@ priv fn parse_hue_degrees(tok: str) -> Option<f64> {
     parse_f64_opt(t)
 }
 
-/// Splits a CSS color argument list into channel tokens and an optional alpha token
-/// (supporting both comma-separated CSS3 syntax and space + `/` CSS4 syntax).
-priv fn split_color_channels(inner: str) -> (Vec<str>, Option<str>) {
+/// Splits a CSS color argument list into 3 channel slices and an optional alpha slice
+/// (supporting both comma-separated CSS3 syntax and space + `/` CSS4 syntax) with zero heap Vecs.
+priv fn split_color_channels_3(inner: str) -> Option<(str, str, str, Option<str>)> {
     let trimmed = inner.trim()
     let slash_idx = 0u64
     let has_slash = for i in 0..trimmed.len() {
@@ -157,7 +148,7 @@ priv fn split_color_channels(inner: str) -> (Vec<str>, Option<str>) {
     } else {
         false
     }
-    let main_part: view str = if has_slash { trimmed[0..slash_idx].trim() } else { trimmed }
+    let main_end = if has_slash { slash_idx } else { trimmed.len() }
     let alpha_opt: Option<str> = if has_slash {
         let a = trimmed[(slash_idx + 1)..trimmed.len()].trim()
         if a.is_empty() { .None } else { .Some(a.clone()) }
@@ -165,27 +156,42 @@ priv fn split_color_channels(inner: str) -> (Vec<str>, Option<str>) {
         .None
     }
 
-    let tokens: Vec<str> = []
-    let n = main_part.len()
+    let c0_s = 0u64
+    let c0_e = 0u64
+    let c1_s = 0u64
+    let c1_e = 0u64
+    let c2_s = 0u64
+    let c2_e = 0u64
+    let c3_s = 0u64
+    let c3_e = 0u64
+    let count = 0u64
     let i = 0u64
-    while i < n {
-        while i < n && (is_ascii_ws(main_part.byte(i)) || main_part.byte(i) == ',') {
+    while i < main_end {
+        while i < main_end && (is_ascii_ws(trimmed.byte(i)) || trimmed.byte(i) == ',') {
             i += 1
         }
         let start = i
-        while i < n && !is_ascii_ws(main_part.byte(i)) && main_part.byte(i) != ',' {
+        while i < main_end && !is_ascii_ws(trimmed.byte(i)) && trimmed.byte(i) != ',' {
             i += 1
         }
         if i > start {
-            tokens.push(main_part[start..i].clone())
+            if count == 0 { c0_s = start; c0_e = i }
+            else if count == 1 { c1_s = start; c1_e = i }
+            else if count == 2 { c2_s = start; c2_e = i }
+            else if count == 3 { c3_s = start; c3_e = i }
+            count += 1
+            if count > 4 {
+                return .None
+            }
         }
     }
-    if alpha_opt.is_none() && tokens.len() == 4 {
-        let a_tok = tokens[3].clone()
-        let ch3: Vec<str> = [tokens[0].clone(), tokens[1].clone(), tokens[2].clone()]
-        return (ch3, .Some(a_tok))
+    if count == 3 {
+        return .Some((trimmed[c0_s..c0_e].clone(), trimmed[c1_s..c1_e].clone(), trimmed[c2_s..c2_e].clone(), alpha_opt))
     }
-    (tokens, alpha_opt)
+    if count == 4 && alpha_opt.is_none() {
+        return .Some((trimmed[c0_s..c0_e].clone(), trimmed[c1_s..c1_e].clone(), trimmed[c2_s..c2_e].clone(), .Some(trimmed[c3_s..c3_e].clone())))
+    }
+    .None
 }
 
 priv fn oklab_to_rgb(l_val: f64, a_lab: f64, b_lab: f64, alpha: f64) -> RgbColor {
@@ -207,29 +213,28 @@ priv fn oklab_to_rgb(l_val: f64, a_lab: f64, b_lab: f64, alpha: f64) -> RgbColor
 }
 
 priv fn parse_oklch_inner(inner: str) -> Option<RgbColor> {
-    let (ch, alpha_tok) = split_color_channels(inner)
-    if ch.len() != 3 {
+    let .Some((c0, c1, c2, alpha_tok)) = split_color_channels_3(inner) else {
         return .None
     }
-    let l_val = if eq_ascii_ci(ch[0], "none") {
+    let l_val = if eq_ascii_ci(c0, "none") {
         0.0
-    } else if ch[0].ends_with("%") {
-        let .Some(p) = parse_f64_opt(ch[0][0..(ch[0].len() - 1)]) else { return .None }
+    } else if c0.ends_with("%") {
+        let .Some(p) = parse_f64_opt(c0[0..(c0.len() - 1)]) else { return .None }
         clamp01(p / 100.0)
     } else {
-        let .Some(v) = parse_f64_opt(ch[0]) else { return .None }
+        let .Some(v) = parse_f64_opt(c0) else { return .None }
         clamp01(v)
     }
-    let c_val = if eq_ascii_ci(ch[1], "none") {
+    let c_val = if eq_ascii_ci(c1, "none") {
         0.0
-    } else if ch[1].ends_with("%") {
-        let .Some(p) = parse_f64_opt(ch[1][0..(ch[1].len() - 1)]) else { return .None }
+    } else if c1.ends_with("%") {
+        let .Some(p) = parse_f64_opt(c1[0..(c1.len() - 1)]) else { return .None }
         std.f64.max(0.0, (p / 100.0) * 0.4)
     } else {
-        let .Some(v) = parse_f64_opt(ch[1]) else { return .None }
+        let .Some(v) = parse_f64_opt(c1) else { return .None }
         std.f64.max(0.0, v)
     }
-    let .Some(h_deg) = parse_hue_degrees(ch[2]) else {
+    let .Some(h_deg) = parse_hue_degrees(c2) else {
         return .None
     }
     let alpha = match alpha_tok {
@@ -245,35 +250,34 @@ priv fn parse_oklch_inner(inner: str) -> Option<RgbColor> {
 }
 
 priv fn parse_oklab_inner(inner: str) -> Option<RgbColor> {
-    let (ch, alpha_tok) = split_color_channels(inner)
-    if ch.len() != 3 {
+    let .Some((c0, c1, c2, alpha_tok)) = split_color_channels_3(inner) else {
         return .None
     }
-    let l_val = if eq_ascii_ci(ch[0], "none") {
+    let l_val = if eq_ascii_ci(c0, "none") {
         0.0
-    } else if ch[0].ends_with("%") {
-        let .Some(p) = parse_f64_opt(ch[0][0..(ch[0].len() - 1)]) else { return .None }
+    } else if c0.ends_with("%") {
+        let .Some(p) = parse_f64_opt(c0[0..(c0.len() - 1)]) else { return .None }
         clamp01(p / 100.0)
     } else {
-        let .Some(v) = parse_f64_opt(ch[0]) else { return .None }
+        let .Some(v) = parse_f64_opt(c0) else { return .None }
         clamp01(v)
     }
-    let a_lab = if eq_ascii_ci(ch[1], "none") {
+    let a_lab = if eq_ascii_ci(c1, "none") {
         0.0
-    } else if ch[1].ends_with("%") {
-        let .Some(p) = parse_f64_opt(ch[1][0..(ch[1].len() - 1)]) else { return .None }
+    } else if c1.ends_with("%") {
+        let .Some(p) = parse_f64_opt(c1[0..(c1.len() - 1)]) else { return .None }
         (p / 100.0) * 0.4
     } else {
-        let .Some(v) = parse_f64_opt(ch[1]) else { return .None }
+        let .Some(v) = parse_f64_opt(c1) else { return .None }
         v
     }
-    let b_lab = if eq_ascii_ci(ch[2], "none") {
+    let b_lab = if eq_ascii_ci(c2, "none") {
         0.0
-    } else if ch[2].ends_with("%") {
-        let .Some(p) = parse_f64_opt(ch[2][0..(ch[2].len() - 1)]) else { return .None }
+    } else if c2.ends_with("%") {
+        let .Some(p) = parse_f64_opt(c2[0..(c2.len() - 1)]) else { return .None }
         (p / 100.0) * 0.4
     } else {
-        let .Some(v) = parse_f64_opt(ch[2]) else { return .None }
+        let .Some(v) = parse_f64_opt(c2) else { return .None }
         v
     }
     let alpha = match alpha_tok {
@@ -286,40 +290,7 @@ priv fn parse_oklab_inner(inner: str) -> Option<RgbColor> {
     .Some(oklab_to_rgb(l_val, a_lab, b_lab, alpha))
 }
 
-priv fn parse_hsl_inner(inner: str) -> Option<RgbColor> {
-    let (ch, alpha_tok) = split_color_channels(inner)
-    if ch.len() != 3 {
-        return .None
-    }
-    let .Some(h_deg) = parse_hue_degrees(ch[0]) else {
-        return .None
-    }
-    let s_val = if eq_ascii_ci(ch[1], "none") {
-        0.0
-    } else if ch[1].ends_with("%") {
-        let .Some(p) = parse_f64_opt(ch[1][0..(ch[1].len() - 1)]) else { return .None }
-        clamp01(p / 100.0)
-    } else {
-        let .Some(p) = parse_f64_opt(ch[1]) else { return .None }
-        clamp01(p / 100.0)
-    }
-    let l_val = if eq_ascii_ci(ch[2], "none") {
-        0.0
-    } else if ch[2].ends_with("%") {
-        let .Some(p) = parse_f64_opt(ch[2][0..(ch[2].len() - 1)]) else { return .None }
-        clamp01(p / 100.0)
-    } else {
-        let .Some(p) = parse_f64_opt(ch[2]) else { return .None }
-        clamp01(p / 100.0)
-    }
-    let alpha = match alpha_tok {
-        .Some(at) => {
-            let .Some(a) = parse_alpha_token(at) else { return .None }
-            a
-        }
-        .None => 1.0
-    }
-
+priv fn hsl_to_rgb(h_deg: f64, s_val: f64, l_val: f64, alpha: f64) -> RgbColor {
     let h = std.f64.rem_euclid(h_deg, 360.0)
     let c = (1.0 - std.f64.abs(2.0 * l_val - 1.0)) * s_val
     let h_sect = h / 60.0
@@ -338,10 +309,91 @@ priv fn parse_hsl_inner(inner: str) -> Option<RgbColor> {
     } else {
         (c, 0.0, x)
     }
-    .Some(RgbColor {
+    RgbColor {
         r: clamp_u8_f64((r1 + m) * 255.0)
         g: clamp_u8_f64((g1 + m) * 255.0)
         b: clamp_u8_f64((b1 + m) * 255.0)
+        a: alpha
+    }
+}
+
+priv fn parse_hsl_inner(inner: str) -> Option<RgbColor> {
+    let .Some((c0, c1, c2, alpha_tok)) = split_color_channels_3(inner) else {
+        return .None
+    }
+    let .Some(h_deg) = parse_hue_degrees(c0) else {
+        return .None
+    }
+    let s_val = if eq_ascii_ci(c1, "none") {
+        0.0
+    } else if c1.ends_with("%") {
+        let .Some(p) = parse_f64_opt(c1[0..(c1.len() - 1)]) else { return .None }
+        clamp01(p / 100.0)
+    } else {
+        let .Some(p) = parse_f64_opt(c1) else { return .None }
+        clamp01(p / 100.0)
+    }
+    let l_val = if eq_ascii_ci(c2, "none") {
+        0.0
+    } else if c2.ends_with("%") {
+        let .Some(p) = parse_f64_opt(c2[0..(c2.len() - 1)]) else { return .None }
+        clamp01(p / 100.0)
+    } else {
+        let .Some(p) = parse_f64_opt(c2) else { return .None }
+        clamp01(p / 100.0)
+    }
+    let alpha = match alpha_tok {
+        .Some(at) => {
+            let .Some(a) = parse_alpha_token(at) else { return .None }
+            a
+        }
+        .None => 1.0
+    }
+    .Some(hsl_to_rgb(h_deg, s_val, l_val, alpha))
+}
+
+priv fn parse_hwb_inner(inner: str) -> Option<RgbColor> {
+    let .Some((c0, c1, c2, alpha_tok)) = split_color_channels_3(inner) else {
+        return .None
+    }
+    let .Some(h_deg) = parse_hue_degrees(c0) else {
+        return .None
+    }
+    let w_val = if eq_ascii_ci(c1, "none") {
+        0.0
+    } else if c1.ends_with("%") {
+        let .Some(p) = parse_f64_opt(c1[0..(c1.len() - 1)]) else { return .None }
+        clamp01(p / 100.0)
+    } else {
+        let .Some(p) = parse_f64_opt(c1) else { return .None }
+        clamp01(p / 100.0)
+    }
+    let b_val = if eq_ascii_ci(c2, "none") {
+        0.0
+    } else if c2.ends_with("%") {
+        let .Some(p) = parse_f64_opt(c2[0..(c2.len() - 1)]) else { return .None }
+        clamp01(p / 100.0)
+    } else {
+        let .Some(p) = parse_f64_opt(c2) else { return .None }
+        clamp01(p / 100.0)
+    }
+    let alpha = match alpha_tok {
+        .Some(at) => {
+            let .Some(a) = parse_alpha_token(at) else { return .None }
+            a
+        }
+        .None => 1.0
+    }
+    if w_val + b_val >= 1.0 {
+        let gray = clamp_u8_f64((w_val / (w_val + b_val)) * 255.0)
+        return .Some(RgbColor { r: gray, g: gray, b: gray, a: alpha })
+    }
+    let base = hsl_to_rgb(h_deg, 1.0, 0.5, alpha)
+    let scale = 1.0 - w_val - b_val
+    .Some(RgbColor {
+        r: clamp_u8_f64(((base.r.to_f64() / 255.0) * scale + w_val) * 255.0)
+        g: clamp_u8_f64(((base.g.to_f64() / 255.0) * scale + w_val) * 255.0)
+        b: clamp_u8_f64(((base.b.to_f64() / 255.0) * scale + w_val) * 255.0)
         a: alpha
     })
 }
@@ -363,13 +415,12 @@ priv fn parse_rgb_channel(tok: str) -> Option<u8> {
 }
 
 priv fn parse_rgb_inner(inner: str) -> Option<RgbColor> {
-    let (ch, alpha_tok) = split_color_channels(inner)
-    if ch.len() != 3 {
+    let .Some((c0, c1, c2, alpha_tok)) = split_color_channels_3(inner) else {
         return .None
     }
-    let .Some(r) = parse_rgb_channel(ch[0]) else { return .None }
-    let .Some(g) = parse_rgb_channel(ch[1]) else { return .None }
-    let .Some(b) = parse_rgb_channel(ch[2]) else { return .None }
+    let .Some(r) = parse_rgb_channel(c0) else { return .None }
+    let .Some(g) = parse_rgb_channel(c1) else { return .None }
+    let .Some(b) = parse_rgb_channel(c2) else { return .None }
     let alpha = match alpha_tok {
         .Some(at) => {
             let .Some(a) = parse_alpha_token(at) else { return .None }
@@ -386,97 +437,201 @@ priv fn parse_hex_color(s: str) -> Option<RgbColor> {
         return .None
     }
     if n == 4 || n == 5 {
-        let r = color_hex_nibble(s.byte(1))
-        let g = color_hex_nibble(s.byte(2))
-        let b = color_hex_nibble(s.byte(3))
-        if r < 0 || g < 0 || b < 0 {
-            return .None
-        }
+        let .Some(r) = hex_nibble(s.byte(1)) else { return .None }
+        let .Some(g) = hex_nibble(s.byte(2)) else { return .None }
+        let .Some(b) = hex_nibble(s.byte(3)) else { return .None }
         let a = if n == 5 {
-            let an = color_hex_nibble(s.byte(4))
-            if an < 0 { return .None }
-            ((an * 17).to_f64()) / 255.0
+            let .Some(an) = hex_nibble(s.byte(4)) else { return .None }
+            ((an.to_u64() * 17).to_f64()) / 255.0
         } else {
             1.0
         }
         return .Some(RgbColor {
-            r: (r * 17).to_u8()
-            g: (g * 17).to_u8()
-            b: (b * 17).to_u8()
+            r: (r * 17u8)
+            g: (g * 17u8)
+            b: (b * 17u8)
             a
         })
     }
     if n == 7 || n == 9 {
-        let r1 = color_hex_nibble(s.byte(1))
-        let r2 = color_hex_nibble(s.byte(2))
-        let g1 = color_hex_nibble(s.byte(3))
-        let g2 = color_hex_nibble(s.byte(4))
-        let b1 = color_hex_nibble(s.byte(5))
-        let b2 = color_hex_nibble(s.byte(6))
-        if r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0 {
-            return .None
-        }
+        let .Some(r1) = hex_nibble(s.byte(1)) else { return .None }
+        let .Some(r2) = hex_nibble(s.byte(2)) else { return .None }
+        let .Some(g1) = hex_nibble(s.byte(3)) else { return .None }
+        let .Some(g2) = hex_nibble(s.byte(4)) else { return .None }
+        let .Some(b1) = hex_nibble(s.byte(5)) else { return .None }
+        let .Some(b2) = hex_nibble(s.byte(6)) else { return .None }
         let a = if n == 9 {
-            let a1 = color_hex_nibble(s.byte(7))
-            let a2 = color_hex_nibble(s.byte(8))
-            if a1 < 0 || a2 < 0 { return .None }
-            ((a1 * 16 + a2).to_f64()) / 255.0
+            let .Some(a1) = hex_nibble(s.byte(7)) else { return .None }
+            let .Some(a2) = hex_nibble(s.byte(8)) else { return .None }
+            (((a1.to_u64() << 4u64) | a2.to_u64()).to_f64()) / 255.0
         } else {
             1.0
         }
         return .Some(RgbColor {
-            r: (r1 * 16 + r2).to_u8()
-            g: (g1 * 16 + g2).to_u8()
-            b: (b1 * 16 + b2).to_u8()
+            r: (r1 << 4u8) | r2
+            g: (g1 << 4u8) | g2
+            b: (b1 << 4u8) | b2
             a
         })
     }
     .None
 }
 
+priv fn rgb(r: u8, g: u8, b: u8) -> Option<RgbColor> {
+    .Some(RgbColor { r, g, b, a: 1.0 })
+}
+
+/// Complete W3C CSS Color 4 named color table (all 148 standard keywords + `transparent` + `currentcolor`).
 priv fn parse_named_color(s: str) -> Option<RgbColor> {
     let lower = std.text.ascii_lower_str(s)
     match lower {
         "transparent" => .Some(RgbColor { r: 0u8, g: 0u8, b: 0u8, a: 0.0 })
-        "black" => .Some(RgbColor { r: 0u8, g: 0u8, b: 0u8, a: 1.0 })
-        "white" => .Some(RgbColor { r: 255u8, g: 255u8, b: 255u8, a: 1.0 })
-        "gray" | "grey" => .Some(RgbColor { r: 128u8, g: 128u8, b: 128u8, a: 1.0 })
-        "silver" => .Some(RgbColor { r: 192u8, g: 192u8, b: 192u8, a: 1.0 })
-        "lightgray" | "lightgrey" => .Some(RgbColor { r: 211u8, g: 211u8, b: 211u8, a: 1.0 })
-        "darkgray" | "darkgrey" => .Some(RgbColor { r: 169u8, g: 169u8, b: 169u8, a: 1.0 })
-        "dimgray" | "dimgrey" => .Some(RgbColor { r: 105u8, g: 105u8, b: 105u8, a: 1.0 })
-        "slategray" | "slategrey" => .Some(RgbColor { r: 112u8, g: 128u8, b: 144u8, a: 1.0 })
-        "red" => .Some(RgbColor { r: 255u8, g: 0u8, b: 0u8, a: 1.0 })
-        "crimson" => .Some(RgbColor { r: 220u8, g: 20u8, b: 60u8, a: 1.0 })
-        "green" => .Some(RgbColor { r: 0u8, g: 128u8, b: 0u8, a: 1.0 })
-        "lime" => .Some(RgbColor { r: 0u8, g: 255u8, b: 0u8, a: 1.0 })
-        "blue" => .Some(RgbColor { r: 0u8, g: 0u8, b: 255u8, a: 1.0 })
-        "navy" => .Some(RgbColor { r: 0u8, g: 0u8, b: 128u8, a: 1.0 })
-        "teal" => .Some(RgbColor { r: 0u8, g: 128u8, b: 128u8, a: 1.0 })
-        "aqua" | "cyan" => .Some(RgbColor { r: 0u8, g: 255u8, b: 255u8, a: 1.0 })
-        "orange" => .Some(RgbColor { r: 255u8, g: 165u8, b: 0u8, a: 1.0 })
-        "yellow" => .Some(RgbColor { r: 255u8, g: 255u8, b: 0u8, a: 1.0 })
-        "gold" => .Some(RgbColor { r: 255u8, g: 215u8, b: 0u8, a: 1.0 })
-        "purple" => .Some(RgbColor { r: 128u8, g: 0u8, b: 128u8, a: 1.0 })
-        "rebeccapurple" => .Some(RgbColor { r: 102u8, g: 51u8, b: 153u8, a: 1.0 })
-        "indigo" => .Some(RgbColor { r: 75u8, g: 0u8, b: 130u8, a: 1.0 })
-        "violet" => .Some(RgbColor { r: 238u8, g: 130u8, b: 238u8, a: 1.0 })
-        "fuchsia" | "magenta" => .Some(RgbColor { r: 255u8, g: 0u8, b: 255u8, a: 1.0 })
-        "maroon" => .Some(RgbColor { r: 128u8, g: 0u8, b: 0u8, a: 1.0 })
-        "olive" => .Some(RgbColor { r: 128u8, g: 128u8, b: 0u8, a: 1.0 })
-        "royalblue" => .Some(RgbColor { r: 65u8, g: 105u8, b: 225u8, a: 1.0 })
-        "steelblue" => .Some(RgbColor { r: 70u8, g: 130u8, b: 180u8, a: 1.0 })
-        "dodgerblue" => .Some(RgbColor { r: 30u8, g: 144u8, b: 255u8, a: 1.0 })
-        "forestgreen" => .Some(RgbColor { r: 34u8, g: 139u8, b: 34u8, a: 1.0 })
-        "seagreen" => .Some(RgbColor { r: 46u8, g: 139u8, b: 87u8, a: 1.0 })
-        "darkorange" => .Some(RgbColor { r: 255u8, g: 140u8, b: 0u8, a: 1.0 })
-        "tomato" => .Some(RgbColor { r: 255u8, g: 99u8, b: 71u8, a: 1.0 })
+        "currentcolor" => rgb(30u8, 41u8, 59u8)
+        "aliceblue" => rgb(240u8, 248u8, 255u8)
+        "antiquewhite" => rgb(250u8, 235u8, 215u8)
+        "aqua" | "cyan" => rgb(0u8, 255u8, 255u8)
+        "aquamarine" => rgb(127u8, 255u8, 212u8)
+        "azure" => rgb(240u8, 255u8, 255u8)
+        "beige" => rgb(245u8, 245u8, 220u8)
+        "bisque" => rgb(255u8, 228u8, 196u8)
+        "black" => rgb(0u8, 0u8, 0u8)
+        "blanchedalmond" => rgb(255u8, 235u8, 205u8)
+        "blue" => rgb(0u8, 0u8, 255u8)
+        "blueviolet" => rgb(138u8, 43u8, 226u8)
+        "brown" => rgb(165u8, 42u8, 42u8)
+        "burlywood" => rgb(222u8, 184u8, 135u8)
+        "cadetblue" => rgb(95u8, 158u8, 160u8)
+        "chartreuse" => rgb(127u8, 255u8, 0u8)
+        "chocolate" => rgb(210u8, 105u8, 30u8)
+        "coral" => rgb(255u8, 127u8, 80u8)
+        "cornflowerblue" => rgb(100u8, 149u8, 237u8)
+        "cornsilk" => rgb(255u8, 248u8, 220u8)
+        "crimson" => rgb(220u8, 20u8, 60u8)
+        "darkblue" => rgb(0u8, 0u8, 139u8)
+        "darkcyan" => rgb(0u8, 139u8, 139u8)
+        "darkgoldenrod" => rgb(184u8, 134u8, 11u8)
+        "darkgray" | "darkgrey" => rgb(169u8, 169u8, 169u8)
+        "darkgreen" => rgb(0u8, 100u8, 0u8)
+        "darkkhaki" => rgb(189u8, 183u8, 107u8)
+        "darkmagenta" => rgb(139u8, 0u8, 139u8)
+        "darkolivegreen" => rgb(85u8, 107u8, 47u8)
+        "darkorange" => rgb(255u8, 140u8, 0u8)
+        "darkorchid" => rgb(153u8, 50u8, 204u8)
+        "darkred" => rgb(139u8, 0u8, 0u8)
+        "darksalmon" => rgb(233u8, 150u8, 122u8)
+        "darkseagreen" => rgb(143u8, 188u8, 143u8)
+        "darkslateblue" => rgb(72u8, 61u8, 139u8)
+        "darkslategray" | "darkslategrey" => rgb(47u8, 79u8, 79u8)
+        "darkturquoise" => rgb(0u8, 206u8, 209u8)
+        "darkviolet" => rgb(148u8, 0u8, 211u8)
+        "deeppink" => rgb(255u8, 20u8, 147u8)
+        "deepskyblue" => rgb(0u8, 191u8, 255u8)
+        "dimgray" | "dimgrey" => rgb(105u8, 105u8, 105u8)
+        "dodgerblue" => rgb(30u8, 144u8, 255u8)
+        "firebrick" => rgb(178u8, 34u8, 34u8)
+        "floralwhite" => rgb(255u8, 250u8, 240u8)
+        "forestgreen" => rgb(34u8, 139u8, 34u8)
+        "fuchsia" | "magenta" => rgb(255u8, 0u8, 255u8)
+        "gainsboro" => rgb(220u8, 220u8, 220u8)
+        "ghostwhite" => rgb(248u8, 248u8, 255u8)
+        "gold" => rgb(255u8, 215u8, 0u8)
+        "goldenrod" => rgb(218u8, 165u8, 32u8)
+        "gray" | "grey" => rgb(128u8, 128u8, 128u8)
+        "green" => rgb(0u8, 128u8, 0u8)
+        "greenyellow" => rgb(173u8, 255u8, 47u8)
+        "honeydew" => rgb(240u8, 255u8, 240u8)
+        "hotpink" => rgb(255u8, 105u8, 180u8)
+        "indianred" => rgb(205u8, 92u8, 92u8)
+        "indigo" => rgb(75u8, 0u8, 130u8)
+        "ivory" => rgb(255u8, 255u8, 240u8)
+        "khaki" => rgb(240u8, 230u8, 140u8)
+        "lavender" => rgb(230u8, 230u8, 250u8)
+        "lavenderblush" => rgb(255u8, 240u8, 245u8)
+        "lawngreen" => rgb(124u8, 252u8, 0u8)
+        "lemonchiffon" => rgb(255u8, 250u8, 205u8)
+        "lightblue" => rgb(173u8, 216u8, 230u8)
+        "lightcoral" => rgb(240u8, 128u8, 128u8)
+        "lightcyan" => rgb(224u8, 255u8, 255u8)
+        "lightgoldenrodyellow" => rgb(250u8, 250u8, 210u8)
+        "lightgray" | "lightgrey" => rgb(211u8, 211u8, 211u8)
+        "lightgreen" => rgb(144u8, 238u8, 144u8)
+        "lightpink" => rgb(255u8, 182u8, 193u8)
+        "lightsalmon" => rgb(255u8, 160u8, 122u8)
+        "lightseagreen" => rgb(32u8, 178u8, 170u8)
+        "lightskyblue" => rgb(135u8, 206u8, 250u8)
+        "lightslategray" | "lightslategrey" => rgb(119u8, 136u8, 153u8)
+        "lightsteelblue" => rgb(176u8, 196u8, 222u8)
+        "lightyellow" => rgb(255u8, 255u8, 224u8)
+        "lime" => rgb(0u8, 255u8, 0u8)
+        "limegreen" => rgb(50u8, 205u8, 50u8)
+        "linen" => rgb(250u8, 240u8, 230u8)
+        "maroon" => rgb(128u8, 0u8, 0u8)
+        "mediumaquamarine" => rgb(102u8, 205u8, 170u8)
+        "mediumblue" => rgb(0u8, 0u8, 205u8)
+        "mediumorchid" => rgb(186u8, 85u8, 211u8)
+        "mediumpurple" => rgb(147u8, 112u8, 219u8)
+        "mediumseagreen" => rgb(60u8, 179u8, 113u8)
+        "mediumslateblue" => rgb(123u8, 104u8, 238u8)
+        "mediumspringgreen" => rgb(0u8, 250u8, 154u8)
+        "mediumturquoise" => rgb(72u8, 209u8, 204u8)
+        "mediumvioletred" => rgb(199u8, 21u8, 133u8)
+        "midnightblue" => rgb(25u8, 25u8, 112u8)
+        "mintcream" => rgb(245u8, 255u8, 250u8)
+        "mistyrose" => rgb(255u8, 228u8, 225u8)
+        "moccasin" => rgb(255u8, 228u8, 181u8)
+        "navajowhite" => rgb(255u8, 222u8, 173u8)
+        "navy" => rgb(0u8, 0u8, 128u8)
+        "oldlace" => rgb(253u8, 245u8, 230u8)
+        "olive" => rgb(128u8, 128u8, 0u8)
+        "olivedrab" => rgb(107u8, 142u8, 35u8)
+        "orange" => rgb(255u8, 165u8, 0u8)
+        "orangered" => rgb(255u8, 69u8, 0u8)
+        "orchid" => rgb(218u8, 112u8, 214u8)
+        "palegoldenrod" => rgb(238u8, 232u8, 170u8)
+        "palegreen" => rgb(152u8, 251u8, 152u8)
+        "paleturquoise" => rgb(175u8, 238u8, 238u8)
+        "palevioletred" => rgb(219u8, 112u8, 147u8)
+        "papayawhip" => rgb(255u8, 239u8, 213u8)
+        "peachpuff" => rgb(255u8, 218u8, 185u8)
+        "peru" => rgb(205u8, 133u8, 63u8)
+        "pink" => rgb(255u8, 192u8, 203u8)
+        "plum" => rgb(221u8, 160u8, 221u8)
+        "powderblue" => rgb(176u8, 224u8, 230u8)
+        "purple" => rgb(128u8, 0u8, 128u8)
+        "rebeccapurple" => rgb(102u8, 51u8, 153u8)
+        "red" => rgb(255u8, 0u8, 0u8)
+        "rosybrown" => rgb(188u8, 143u8, 143u8)
+        "royalblue" => rgb(65u8, 105u8, 225u8)
+        "saddlebrown" => rgb(139u8, 69u8, 19u8)
+        "salmon" => rgb(250u8, 128u8, 114u8)
+        "sandybrown" => rgb(244u8, 164u8, 96u8)
+        "seagreen" => rgb(46u8, 139u8, 87u8)
+        "seashell" => rgb(255u8, 245u8, 238u8)
+        "sienna" => rgb(160u8, 82u8, 45u8)
+        "silver" => rgb(192u8, 192u8, 192u8)
+        "skyblue" => rgb(135u8, 206u8, 235u8)
+        "slateblue" => rgb(106u8, 90u8, 205u8)
+        "slategray" | "slategrey" => rgb(112u8, 128u8, 144u8)
+        "snow" => rgb(255u8, 250u8, 250u8)
+        "springgreen" => rgb(0u8, 255u8, 127u8)
+        "steelblue" => rgb(70u8, 130u8, 180u8)
+        "tan" => rgb(210u8, 180u8, 140u8)
+        "teal" => rgb(0u8, 128u8, 128u8)
+        "thistle" => rgb(216u8, 191u8, 216u8)
+        "tomato" => rgb(255u8, 99u8, 71u8)
+        "turquoise" => rgb(64u8, 224u8, 208u8)
+        "violet" => rgb(238u8, 130u8, 238u8)
+        "wheat" => rgb(245u8, 222u8, 179u8)
+        "white" => rgb(255u8, 255u8, 255u8)
+        "whitesmoke" => rgb(245u8, 245u8, 245u8)
+        "yellow" => rgb(255u8, 255u8, 0u8)
+        "yellowgreen" => rgb(154u8, 205u8, 50u8)
         _ => .None
     }
 }
 
 /// Splits top-level comma-separated arguments inside a CSS function call (respecting nested parens).
-priv fn split_top_level_commas(s: str) -> Vec<str> {
+pub fn split_top_level_commas(s: str) -> Vec<str> {
     let out: Vec<str> = []
     let n = s.len()
     let start = 0u64
@@ -484,6 +639,10 @@ priv fn split_top_level_commas(s: str) -> Vec<str> {
     let i = 0u64
     while i < n {
         let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            i = skip_css_string(s, i, n)
+            continue
+        }
         if b == '(' {
             depth += 1
         } else if b == ')' && depth > 0 {
@@ -506,7 +665,6 @@ priv fn parse_color_mix_arg(arg: str, depth: u64) -> Option<(RgbColor, Option<f6
     if t.is_empty() {
         return .None
     }
-    // Find top-level space splitting `<color>` and `<pct%>`
     let n = t.len()
     let pdepth = 0u64
     let split_pos = 0u64
@@ -548,6 +706,8 @@ priv fn parse_color_mix_arg(arg: str, depth: u64) -> Option<(RgbColor, Option<f6
     .None
 }
 
+/// Evaluates `color-mix(in <space>, <color1> [p1%], <color2> [p2%])` via premultiplied sRGB
+/// interpolation (approximates `in oklab`/`in oklch`/`in hsl` cleanly for PDF tinting & opacity).
 priv fn parse_color_mix_inner(inner: str, depth: u64) -> Option<RgbColor> {
     if depth > 4 {
         return .None
@@ -572,7 +732,7 @@ priv fn parse_color_mix_inner(inner: str, depth: u64) -> Option<RgbColor> {
         (.None, .Some(b)) => (100.0 - b, b)
         (.Some(a), .Some(b)) => (a, b)
     }
-    if p1 < 0.0 || p2 < 0.0 {
+    if p1 < 0.0 || p2 < 0.0 || p1 > 100.0 || p2 > 100.0 {
         return .None
     }
     let sum = p1 + p2
@@ -583,7 +743,6 @@ priv fn parse_color_mix_inner(inner: str, depth: u64) -> Option<RgbColor> {
     let w1 = p1 / sum
     let w2 = p2 / sum
 
-    // Premultiplied sRGB interpolation (accurate for opacity mixes with `transparent` and general mixes)
     let out_a_pre = c1.a * w1 + c2.a * w2
     let out_a = clamp01(out_a_pre * alpha_mult)
     if out_a_pre <= 0.0001 {
@@ -598,6 +757,18 @@ priv fn parse_color_mix_inner(inner: str, depth: u64) -> Option<RgbColor> {
         b: clamp_u8_f64(pb)
         a: out_a
     })
+}
+
+/// Evaluates CSS Color 5 `light-dark(<light>, <dark>)` by selecting `<light>` for print output.
+priv fn parse_light_dark_inner(inner: str, depth: u64) -> Option<RgbColor> {
+    if depth > 4 {
+        return .None
+    }
+    let args = split_top_level_commas(inner)
+    if args.len() != 2 {
+        return .None
+    }
+    parse_css_color_depth(args[0], depth + 1)
 }
 
 priv fn parse_css_color_depth(raw: str, depth: u64) -> Option<RgbColor> {
@@ -619,6 +790,9 @@ priv fn parse_css_color_depth(raw: str, depth: u64) -> Option<RgbColor> {
         if matches_ascii_at(t, 0, "oklab(") {
             return parse_oklab_inner(t[6..(n - 1)])
         }
+        if matches_ascii_at(t, 0, "hwb(") {
+            return parse_hwb_inner(t[4..(n - 1)])
+        }
         if matches_ascii_at(t, 0, "hsl(") {
             return parse_hsl_inner(t[4..(n - 1)])
         }
@@ -634,13 +808,16 @@ priv fn parse_css_color_depth(raw: str, depth: u64) -> Option<RgbColor> {
         if matches_ascii_at(t, 0, "color-mix(") {
             return parse_color_mix_inner(t[10..(n - 1)], depth)
         }
+        if matches_ascii_at(t, 0, "light-dark(") {
+            return parse_light_dark_inner(t[11..(n - 1)], depth)
+        }
         return .None
     }
     parse_named_color(t)
 }
 
 /// Parses any concrete CSS3/CSS4/CSS5 color expression (`#hex`, `rgb()`, `rgba()`,
-/// `hsl()`, `hsla()`, `oklch()`, `oklab()`, `color-mix()`, or named CSS color).
+/// `hsl()`, `hsla()`, `hwb()`, `oklch()`, `oklab()`, `color-mix()`, `light-dark()`, or named CSS color).
 pub fn parse_css_color(raw: str) -> Option<RgbColor> {
     parse_css_color_depth(raw, 0)
 }
@@ -652,7 +829,8 @@ pub fn format_css_color(c: RgbColor) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn push_formatted_css_color(mut out: std.bytes.Bytes, c: RgbColor) {
+/// Streams a formatted CSS3 color (`#rrggbb` or `rgba(r,g,b,a)`) directly into `out`.
+pub fn push_formatted_css_color(mut out: std.bytes.Bytes, c: RgbColor) {
     if c.a >= 0.996 {
         out.push_byte('#')
         push_hex_byte(mut out, c.r)
@@ -689,8 +867,8 @@ priv fn push_formatted_css_color(mut out: std.bytes.Bytes, c: RgbColor) {
 }
 
 /// Resolves a CSS color (plus optional CSS `opacity`) into an opaque SVG-safe `#rrggbb` tint color,
-/// compositing translucent colors over light paper (`#f8fafc`) so masked icons with opacity
-/// (e.g. terminal dots or muted UI icons) preserve their exact visual contrast.
+/// compositing translucent colors over light paper (`#f4f6f9`) so masked icons with opacity
+/// preserve their exact visual contrast.
 pub fn resolve_svg_tint_color(raw_color: str, opacity_opt: Option<f64>) -> Option<str> {
     let .Some(c) = parse_css_color(raw_color) else {
         return .None
@@ -706,7 +884,6 @@ pub fn resolve_svg_tint_color(raw_color: str, opacity_opt: Option<f64>) -> Optio
     let out_c = if eff_a >= 0.996 {
         RgbColor { r: c.r, g: c.g, b: c.b, a: 1.0 }
     } else {
-        // Composite over light chrome/paper (#f4f6f9)
         let bg_r = 244.0
         let bg_g = 246.0
         let bg_b = 249.0
@@ -744,67 +921,112 @@ pub fn find_matching_paren(s: str, open_paren: u64, end: u64) -> Option<u64> {
     .None
 }
 
-/// Checks if `s[pos - 1]` is an identifier character (so `my-oklch(` is not treated as `oklch(`).
 priv fn is_css_fn_boundary(s: str, start: u64, pos: u64) -> bool {
     if pos <= start {
         return true
     }
-    let prev = s.byte(pos - 1)
-    !((prev >= 'a' && prev <= 'z')
-        || (prev >= 'A' && prev <= 'Z')
-        || (prev >= '0' && prev <= '9')
-        || prev == '-' || prev == '_')
+    !is_css_ident_byte(s.byte(pos - 1))
 }
 
-/// Attempts to lower a single CSS4/CSS5 color function starting at `pos` inside `css[start..end]`.
-/// Returns `Some((lowered_rgb, next_pos_after_paren))` on success.
-pub fn try_lower_css_color_fn_at(css: str, start: u64, pos: u64, end: u64) -> Option<(RgbColor, u64)> {
+priv fn expand_color_inner_vars(css: str, s: u64, e: u64, root_vars: Map<str, str>) -> Option<str> {
+    let inner = css[s..e].clone()
+    if !contains_ascii_ci(inner, "var(") {
+        return .Some(inner)
+    }
+    if root_vars.is_empty() {
+        return .None
+    }
+    let exp = resolve_root_vars_only(inner, root_vars)
+    if contains_ascii_ci(exp, "var(") {
+        return .None
+    }
+    .Some(exp)
+}
+
+/// Attempts to lower a single CSS4/CSS5 color function starting at `pos` inside `css[start..end]`,
+/// optionally expanding `:root` `var(--*)` references inside color arguments (such as Tailwind v4's
+/// `color-mix(in oklab, var(--color-blue-500) 10%, transparent)` or `hsl(var(--primary) / 0.2)`).
+pub fn try_lower_css_color_fn_at_with_vars(
+    css: str,
+    start: u64,
+    pos: u64,
+    end: u64,
+    root_vars: Map<str, str>,
+) -> Option<(RgbColor, u64)> {
     if !is_css_fn_boundary(css, start, pos) {
         return .None
     }
     let b = css.byte(pos)
     if (b == 'o' || b == 'O') && matches_ascii_at(css, pos, "oklch(") {
         let .Some(close) = find_matching_paren(css, pos + 5, end) else { return .None }
-        let .Some(c) = parse_oklch_inner(css[(pos + 6)..close]) else { return .None }
+        let .Some(exp) = expand_color_inner_vars(css, pos + 6, close, root_vars) else { return .None }
+        let .Some(c) = parse_oklch_inner(exp) else { return .None }
         return .Some((c, close + 1))
     }
     if (b == 'o' || b == 'O') && matches_ascii_at(css, pos, "oklab(") {
         let .Some(close) = find_matching_paren(css, pos + 5, end) else { return .None }
-        let .Some(c) = parse_oklab_inner(css[(pos + 6)..close]) else { return .None }
+        let .Some(exp) = expand_color_inner_vars(css, pos + 6, close, root_vars) else { return .None }
+        let .Some(c) = parse_oklab_inner(exp) else { return .None }
         return .Some((c, close + 1))
     }
     if (b == 'c' || b == 'C') && matches_ascii_at(css, pos, "color-mix(") {
         let .Some(close) = find_matching_paren(css, pos + 9, end) else { return .None }
-        let .Some(c) = parse_color_mix_inner(css[(pos + 10)..close], 0) else { return .None }
+        let .Some(exp) = expand_color_inner_vars(css, pos + 10, close, root_vars) else { return .None }
+        let .Some(c) = parse_color_mix_inner(exp, 0) else { return .None }
+        return .Some((c, close + 1))
+    }
+    if (b == 'l' || b == 'L') && matches_ascii_at(css, pos, "light-dark(") {
+        let .Some(close) = find_matching_paren(css, pos + 10, end) else { return .None }
+        let .Some(exp) = expand_color_inner_vars(css, pos + 11, close, root_vars) else { return .None }
+        let .Some(c) = parse_light_dark_inner(exp, 0) else { return .None }
+        return .Some((c, close + 1))
+    }
+    if (b == 'h' || b == 'H') && matches_ascii_at(css, pos, "hwb(") {
+        let .Some(close) = find_matching_paren(css, pos + 3, end) else { return .None }
+        let .Some(exp) = expand_color_inner_vars(css, pos + 4, close, root_vars) else { return .None }
+        let .Some(c) = parse_hwb_inner(exp) else { return .None }
         return .Some((c, close + 1))
     }
     if (b == 'h' || b == 'H') && matches_ascii_at(css, pos, "hsl(") {
         let .Some(close) = find_matching_paren(css, pos + 3, end) else { return .None }
-        let inner = css[(pos + 4)..close]
-        // Only lower modern CSS4 space/slash hsl() or hsl() inside declarations so bloodpdf always understands it
-        if !contains_ascii_ci(inner, "var(") && !contains_ascii_ci(inner, "calc(") {
-            if parse_hsl_inner(inner) is .Some(c) {
-                return .Some((c, close + 1))
-            }
+        let raw_inner = css[(pos + 4)..close]
+        if contains_ascii_ci(raw_inner, "calc(") { return .None }
+        let .Some(exp) = expand_color_inner_vars(css, pos + 4, close, root_vars) else { return .None }
+        if parse_hsl_inner(exp) is .Some(c) {
+            return .Some((c, close + 1))
         }
         return .None
     }
     if (b == 'h' || b == 'H') && matches_ascii_at(css, pos, "hsla(") {
         let .Some(close) = find_matching_paren(css, pos + 4, end) else { return .None }
-        let inner = css[(pos + 5)..close]
-        if !contains_ascii_ci(inner, "var(") && !contains_ascii_ci(inner, "calc(") {
-            if parse_hsl_inner(inner) is .Some(c) {
-                return .Some((c, close + 1))
-            }
+        let raw_inner = css[(pos + 5)..close]
+        if contains_ascii_ci(raw_inner, "calc(") { return .None }
+        let .Some(exp) = expand_color_inner_vars(css, pos + 5, close, root_vars) else { return .None }
+        if parse_hsl_inner(exp) is .Some(c) {
+            return .Some((c, close + 1))
         }
         return .None
     }
     if (b == 'r' || b == 'R') && matches_ascii_at(css, pos, "rgb(") {
         let .Some(close) = find_matching_paren(css, pos + 3, end) else { return .None }
-        let inner = css[(pos + 4)..close]
-        // Only lower CSS4 space/slash rgb() (bloodpdf handles comma rgb() natively)
-        if inner.contains("/") && !contains_ascii_ci(inner, "var(") && !contains_ascii_ci(inner, "calc(") {
-            if parse_rgb_inner(inner) is .Some(c) {
+        let raw_inner = css[(pos + 4)..close]
+        if contains_ascii_ci(raw_inner, "calc(") { return .None }
+        // Lower CSS4 space-separated rgb(r g b), rgb(r g b / a), or var()-backed rgb()
+        if raw_inner.contains("/") || !raw_inner.contains(",") || contains_ascii_ci(raw_inner, "var(") {
+            let .Some(exp) = expand_color_inner_vars(css, pos + 4, close, root_vars) else { return .None }
+            if parse_rgb_inner(exp) is .Some(c) {
+                return .Some((c, close + 1))
+            }
+        }
+        return .None
+    }
+    if (b == 'r' || b == 'R') && matches_ascii_at(css, pos, "rgba(") {
+        let .Some(close) = find_matching_paren(css, pos + 4, end) else { return .None }
+        let raw_inner = css[(pos + 5)..close]
+        if contains_ascii_ci(raw_inner, "calc(") { return .None }
+        if raw_inner.contains("/") || !raw_inner.contains(",") || contains_ascii_ci(raw_inner, "var(") {
+            let .Some(exp) = expand_color_inner_vars(css, pos + 5, close, root_vars) else { return .None }
+            if parse_rgb_inner(exp) is .Some(c) {
                 return .Some((c, close + 1))
             }
         }
@@ -813,42 +1035,94 @@ pub fn try_lower_css_color_fn_at(css: str, start: u64, pos: u64, end: u64) -> Op
     .None
 }
 
-/// Lowers CSS4/CSS5 color functions in a standalone CSS value string (e.g. a resolved CSS variable).
-pub fn lower_css_colors_in_value(val: str) -> str {
+/// Attempts to lower a single concrete CSS4/CSS5 color function starting at `pos` inside `css[start..end]`.
+pub fn try_lower_css_color_fn_at(css: str, start: u64, pos: u64, end: u64) -> Option<(RgbColor, u64)> {
+    let empty_vars = Map.new<str, str>()
+    try_lower_css_color_fn_at_with_vars(css, start, pos, end, empty_vars)
+}
+
+/// Attempts to lower a CSS4 4-digit (`#rgba`) or 8-digit (`#rrggbbaa`) hex color at `pos`
+/// inside a declaration value `css[start..end]` to `rgba(r,g,b,a)`.
+pub fn try_lower_alpha_hex_at(css: str, start: u64, pos: u64, end: u64) -> Option<(RgbColor, u64)> {
+    if pos >= end || css.byte(pos) != '#' {
+        return .None
+    }
+    if pos > start && is_css_ident_byte(css.byte(pos - 1)) {
+        return .None
+    }
+    let p = pos + 1
+    while p < end && is_ascii_hex_digit(css.byte(p)) {
+        p += 1
+    }
+    let hex_len = p - (pos + 1)
+    if hex_len != 4 && hex_len != 8 {
+        return .None
+    }
+    if p < end && is_css_ident_byte(css.byte(p)) {
+        return .None
+    }
+    let .Some(c) = parse_hex_color(css[pos..p]) else {
+        return .None
+    }
+    .Some((c, p))
+}
+
+/// Lowers CSS4/CSS5 color functions (and 4/8-digit hex) in a standalone CSS value string,
+/// optionally expanding `:root` custom properties inside color functions.
+pub fn lower_css_colors_in_value_with_vars(val: str, root_vars: Map<str, str>) -> str {
     let n = val.len()
-    if n < 6 {
+    if n < 5 {
         return val.clone()
     }
-    if !contains_ascii_ci(val, "oklch(")
-        && !contains_ascii_ci(val, "oklab(")
-        && !contains_ascii_ci(val, "color-mix(")
-        && !contains_ascii_ci(val, "hsl(")
-        && !contains_ascii_ci(val, "hsla(")
-        && !(contains_ascii_ci(val, "rgb(") && val.contains("/"))
-    {
+    let has_paren = val.contains("(")
+    let has_hash = val.contains("#")
+    if !has_paren && !has_hash {
         return val.clone()
     }
     let out = std.bytes.Bytes.with_capacity(n)
     let i = 0u64
     let run_start = 0u64
+    let changed = false
     while i < n {
         let b = val.byte(i)
         if b == '"' || b == '\'' {
             i = skip_css_string(val, i, n)
             continue
         }
-        if b == 'o' || b == 'O' || b == 'c' || b == 'C' || b == 'h' || b == 'H' || b == 'r' || b == 'R' {
-            if try_lower_css_color_fn_at(val, 0, i, n) is .Some((rgb, next_pos)) {
+        if has_hash && b == '#' {
+            if try_lower_alpha_hex_at(val, 0, i, n) is .Some((rgb_c, next_pos)) {
                 if i > run_start {
                     out.push_str(val[run_start..i])
                 }
-                push_formatted_css_color(mut out, rgb)
+                push_formatted_css_color(mut out, rgb_c)
                 i = next_pos
                 run_start = i
+                changed = true
+                continue
+            }
+        }
+        if has_paren
+            && (b == 'o' || b == 'O'
+                || b == 'c' || b == 'C'
+                || b == 'h' || b == 'H'
+                || b == 'r' || b == 'R'
+                || b == 'l' || b == 'L')
+        {
+            if try_lower_css_color_fn_at_with_vars(val, 0, i, n, root_vars) is .Some((rgb_c, next_pos)) {
+                if i > run_start {
+                    out.push_str(val[run_start..i])
+                }
+                push_formatted_css_color(mut out, rgb_c)
+                i = next_pos
+                run_start = i
+                changed = true
                 continue
             }
         }
         i += 1
+    }
+    if !changed {
+        return val.clone()
     }
     if run_start < n {
         out.push_str(val[run_start..n])

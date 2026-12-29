@@ -501,6 +501,7 @@ priv fn compile_single_selector(raw_sel: str) -> Option<CompiledSelector> {
     let n = sel.len()
     let i = 0u64
     let bracket_depth = 0u64
+    let in_q = 0u8
     let cur = std.bytes.Bytes.new()
     let pending_comb: Option<Combinator> = .None
     while i < n {
@@ -511,6 +512,20 @@ priv fn compile_single_selector(raw_sel: str) -> Option<CompiledSelector> {
             i += 2
             continue
         }
+        if in_q != 0u8 {
+            if b == in_q {
+                in_q = 0u8
+            }
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            in_q = b
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
         if b == '[' {
             bracket_depth += 1
             cur.push_byte(b)
@@ -519,7 +534,7 @@ priv fn compile_single_selector(raw_sel: str) -> Option<CompiledSelector> {
             if bracket_depth > 0 { bracket_depth -= 1 }
             cur.push_byte(b)
             i += 1
-        } else if bracket_depth == 0 && (b == ' ' || b == '\t' || b == '>') {
+        } else if bracket_depth == 0 && (is_ascii_ws(b) || b == '>') {
             if !cur.is_empty() {
                 parts.push(std.bytes.Bytes.into_str_lossy(move cur))
                 cur = std.bytes.Bytes.new()
@@ -800,7 +815,11 @@ pub fn matches_compiled_set(tree: bloodpdf.DomTree, node_id: u32, set: CompiledS
         }
     }
     if cached_class is .Some(cls) && !cls.is_empty() && !set.pure_classes.is_empty() {
-        if has_any_pure_class(cls, set.pure_classes) {
+        if set.pure_classes.len() == 1 && !set.first_pure_class.is_empty() {
+            if has_class_token(cls, set.first_pure_class) {
+                return true
+            }
+        } else if has_any_pure_class(cls, set.pure_classes) {
             return true
         }
     }
@@ -909,8 +928,17 @@ pub fn compute_selector_specificity(sel: str) -> u32 {
                     let depth = 1u64
                     i += 7
                     while i < n && depth > 0 {
-                        if sel.byte(i) == '(' { depth += 1 }
-                        else if sel.byte(i) == ')' { depth -= 1 }
+                        let c = sel.byte(i)
+                        if c == '\\' && i + 1 < n {
+                            i += 2
+                            continue
+                        }
+                        if c == '"' || c == '\'' {
+                            i = skip_css_string(sel, i, n)
+                            continue
+                        }
+                        if c == '(' { depth += 1 }
+                        else if c == ')' { depth -= 1 }
                         i += 1
                     }
                     continue
@@ -936,6 +964,120 @@ pub fn compute_selector_specificity(sel: str) -> u32 {
     if cls_attrs > 255u32 { cls_attrs = 255u32 }
     if tags > 255u32 { tags = 255u32 }
     (ids << 16u32) | (cls_attrs << 8u32) | tags
+}
+
+/// Extracts a conservative rightmost-compound indexing hint from a raw fallback selector
+/// (containing `:not()`, `:is()`, `:where()`, `+`, or `~`) so pseudo-element rules never
+/// degenerate into wildcard O(N_dom) scans when their rightmost compound has a class/attr/tag.
+priv fn extract_fallback_leaf_hint(sel: str) -> SelectorLeafHint {
+    let n = sel.len()
+    let p = 0u64
+    let paren = 0u64
+    let brack = 0u64
+    let last_split = 0u64
+    while p < n {
+        let b = sel.byte(p)
+        if b == '\\' && p + 1 < n {
+            p += 2
+            continue
+        }
+        if b == '"' || b == '\'' {
+            p = skip_css_string(sel, p, n)
+            continue
+        }
+        if b == '(' { paren += 1; p += 1; continue }
+        if b == ')' && paren > 0 { paren -= 1; p += 1; continue }
+        if b == '[' { brack += 1; p += 1; continue }
+        if b == ']' && brack > 0 { brack -= 1; p += 1; continue }
+        if paren == 0 && brack == 0 && (is_ascii_ws(b) || b == '>' || b == '+' || b == '~') {
+            last_split = p + 1
+        }
+        p += 1
+    }
+    let leaf = sel[last_split..n].trim()
+    let ln = leaf.len()
+    let tag_l = ""
+    let cls_name = ""
+    let attr_name = ""
+    let attr_val = ""
+    let has_exact = false
+    let i = 0u64
+    let lparen = 0u64
+    while i < ln {
+        let b = leaf.byte(i)
+        if b == '\\' && i + 1 < ln {
+            i += 2
+            continue
+        }
+        if b == '"' || b == '\'' {
+            i = skip_css_string(leaf, i, ln)
+            continue
+        }
+        if b == '(' { lparen += 1; i += 1; continue }
+        if b == ')' && lparen > 0 { lparen -= 1; i += 1; continue }
+        if lparen > 0 {
+            i += 1
+            continue
+        }
+        if i == 0 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+            let tstart = i
+            while i < ln && is_plain_css_ident_byte(leaf.byte(i)) {
+                i += 1
+            }
+            tag_l = std.text.ascii_lower_str(leaf[tstart..i].clone())
+            continue
+        }
+        if b == '.' {
+            let (dec, next_i, _) = scan_css_class_ident(leaf, i + 1, ln)
+            if !dec.is_empty() && cls_name.is_empty() {
+                cls_name = dec
+            }
+            i = if next_i > i + 1 { next_i } else { i + 1 }
+            continue
+        }
+        if b == '[' {
+            let aend = i + 1
+            let iq = 0u8
+            while aend < ln {
+                let c = leaf.byte(aend)
+                if c == '\\' && aend + 1 < ln { aend += 2; continue }
+                if iq == 0u8 && (c == '"' || c == '\'') { iq = c }
+                else if iq != 0u8 && c == iq { iq = 0u8 }
+                else if iq == 0u8 && c == ']' { break }
+                aend += 1
+            }
+            if aend < ln && leaf.byte(aend) == ']' {
+                if compile_attr_expr(leaf[(i + 1)..aend]) is .Some(chk) {
+                    if attr_name.is_empty() {
+                        attr_name = chk.name_lower.clone()
+                    }
+                    if !has_exact && chk.op == .Exact {
+                        attr_name = chk.name_lower
+                        attr_val = chk.val
+                        has_exact = true
+                    }
+                }
+                i = aend + 1
+                continue
+            }
+        }
+        if b == ':' {
+            // Skip pseudo-class/function name; parens are tracked by lparen above
+            i += 1
+            while i < ln && is_plain_css_ident_byte(leaf.byte(i)) {
+                i += 1
+            }
+            continue
+        }
+        i += 1
+    }
+    SelectorLeafHint {
+        tag_lower: tag_l
+        class_name: cls_name
+        attr_name
+        attr_exact_val: attr_val
+        has_attr_exact: has_exact
+    }
 }
 
 /// Extracts an O(1) indexing hint from the rightmost compound of a compiled selector set
@@ -977,6 +1119,9 @@ pub fn extract_selector_leaf_hint(set: CompiledSelectorSet) -> SelectorLeafHint 
                 attr_exact_val: exact_attr_val
                 has_attr_exact: has_exact
             }
+        }
+        if !cs.fallback_raw.is_empty() {
+            return extract_fallback_leaf_hint(cs.fallback_raw)
         }
     }
     SelectorLeafHint {

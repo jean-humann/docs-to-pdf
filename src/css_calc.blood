@@ -1,11 +1,12 @@
 namespace docs_to_pdf
 
 // ============================================================================
-// Pure-Blood CSS `calc()` Constant Folder & Responsive Grid Lowering (caps: [])
-// Folds static & `:root`-variable CSS `calc(...)` expressions (such as Tailwind
-// v4's `calc(var(--spacing) * 3.5)` -> `0.875rem` and `calc(1.25 / .875)` ->
-// `1.4286`) and lowers `repeat(auto-fill|auto-fit, minmax(...))` into concrete
-// print-width grid tracks (`1fr 1fr`, etc.) for full CSS4 layout fidelity.
+// Pure-Blood CSS Math (`calc()`, `min()`, `max()`, `clamp()`) Constant Folder
+// & Responsive Grid Lowering (caps: [])
+// Folds static & `:root`-variable CSS math expressions (including Tailwind v4's
+// `calc(var(--spacing) * 3.5)`, `calc(1.25 / .875)`, mixed physical/viewport
+// lengths like `calc(1rem + 4px)` or `clamp(1rem, 2vw, 1.5rem)`) and lowers
+// `repeat(auto-fill|auto-fit, minmax(...))` into print-width grid tracks.
 // ============================================================================
 
 priv struct CalcVal {
@@ -25,11 +26,47 @@ priv fn CalcParser.skip_ws(mut p: CalcParser) {
     }
 }
 
+/// Converts a static CSS length unit to approximate print pixels (A4 portrait ~793x1122px, 1rem=16px).
+priv fn css_unit_to_px_factor(unit: str) -> Option<f64> {
+    match unit {
+        "px" => .Some(1.0)
+        "rem" => .Some(16.0)
+        "pt" => .Some(1.3333333)
+        "pc" => .Some(16.0)
+        "in" => .Some(96.0)
+        "cm" => .Some(37.7952756)
+        "mm" => .Some(3.7795276)
+        "vw" => .Some(7.93)
+        "vh" => .Some(11.22)
+        _ => .None
+    }
+}
+
+/// Harmonizes two `CalcVal`s to a common unit if compatible (either identical unit, zero-unitless,
+/// or two physical/viewport length units converted to `px`).
+priv fn harmonize_calc_units(lhs: CalcVal, rhs: CalcVal) -> Option<(f64, f64, str)> {
+    if lhs.unit == rhs.unit {
+        return .Some((lhs.num, rhs.num, lhs.unit.clone()))
+    }
+    if lhs.unit.is_empty() && lhs.num == 0.0 {
+        return .Some((0.0, rhs.num, rhs.unit.clone()))
+    }
+    if rhs.unit.is_empty() && rhs.num == 0.0 {
+        return .Some((lhs.num, 0.0, lhs.unit.clone()))
+    }
+    if css_unit_to_px_factor(lhs.unit) is .Some(fl) {
+        if css_unit_to_px_factor(rhs.unit) is .Some(fr) {
+            return .Some((lhs.num * fl, rhs.num * fr, "px"))
+        }
+    }
+    .None
+}
+
 priv fn CalcParser.parse_expr(mut p: CalcParser, depth: u64) -> Option<CalcVal> {
     if depth > 16 {
         return .None
     }
-    let .Some(lhs) = CalcParser.parse_term(mut p, depth + 1) else {
+    let .Some(lhs) = CalcParser.parse_term(mut p, depth) else {
         return .None
     }
     loop {
@@ -42,19 +79,13 @@ priv fn CalcParser.parse_expr(mut p: CalcParser, depth: u64) -> Option<CalcVal> 
             break
         }
         p.pos += 1
-        let .Some(rhs) = CalcParser.parse_term(mut p, depth + 1) else {
+        let .Some(rhs) = CalcParser.parse_term(mut p, depth) else {
             return .None
         }
-        let out_unit = if lhs.unit == rhs.unit {
-            lhs.unit.clone()
-        } else if lhs.unit.is_empty() && lhs.num == 0.0 {
-            rhs.unit.clone()
-        } else if rhs.unit.is_empty() && rhs.num == 0.0 {
-            lhs.unit.clone()
-        } else {
+        let .Some((lv, rv, out_unit)) = harmonize_calc_units(lhs, rhs) else {
             return .None
         }
-        let out_num = if op == '+' { lhs.num + rhs.num } else { lhs.num - rhs.num }
+        let out_num = if op == '+' { lv + rv } else { lv - rv }
         lhs = CalcVal { num: out_num, unit: out_unit }
     }
     .Some(lhs)
@@ -64,7 +95,7 @@ priv fn CalcParser.parse_term(mut p: CalcParser, depth: u64) -> Option<CalcVal> 
     if depth > 16 {
         return .None
     }
-    let .Some(lhs) = CalcParser.parse_factor(mut p, depth + 1) else {
+    let .Some(lhs) = CalcParser.parse_factor(mut p, depth) else {
         return .None
     }
     loop {
@@ -77,7 +108,7 @@ priv fn CalcParser.parse_term(mut p: CalcParser, depth: u64) -> Option<CalcVal> 
             break
         }
         p.pos += 1
-        let .Some(rhs) = CalcParser.parse_factor(mut p, depth + 1) else {
+        let .Some(rhs) = CalcParser.parse_factor(mut p, depth) else {
             return .None
         }
         if op == '*' {
@@ -94,14 +125,83 @@ priv fn CalcParser.parse_term(mut p: CalcParser, depth: u64) -> Option<CalcVal> 
             }
             if rhs.unit.is_empty() {
                 lhs = CalcVal { num: lhs.num / rhs.num, unit: lhs.unit }
-            } else if lhs.unit == rhs.unit {
-                lhs = CalcVal { num: lhs.num / rhs.num, unit: "" }
+            } else if harmonize_calc_units(lhs, rhs) is .Some((lv, rv, _)) {
+                if std.f64.abs(rv) < 1e-12 {
+                    return .None
+                }
+                lhs = CalcVal { num: lv / rv, unit: "" }
             } else {
                 return .None
             }
         }
     }
     .Some(lhs)
+}
+
+priv fn CalcParser.parse_arg_list(mut p: CalcParser, depth: u64) -> Option<Vec<CalcVal>> {
+    let args: Vec<CalcVal> = []
+    loop {
+        let .Some(v) = CalcParser.parse_expr(mut p, depth + 1) else {
+            return .None
+        }
+        args.push(move v)
+        CalcParser.skip_ws(mut p)
+        if p.pos < p.len && p.s.byte(p.pos) == ',' {
+            p.pos += 1
+            continue
+        }
+        if p.pos < p.len && p.s.byte(p.pos) == ')' {
+            p.pos += 1
+            return .Some(move args)
+        }
+        return .None
+    }
+}
+
+priv fn eval_min_max_args(args: Vec<CalcVal>, want_min: bool) -> Option<CalcVal> {
+    if args.is_empty() {
+        return .None
+    }
+    let acc = CalcVal { num: args[0].num, unit: args[0].unit.clone() }
+    for i in 1..args.len() {
+        let cur = CalcVal { num: args[i].num, unit: args[i].unit.clone() }
+        let .Some((av, cv, u)) = harmonize_calc_units(acc, cur) else {
+            return .None
+        }
+        let chosen = if want_min {
+            if cv < av { cv } else { av }
+        } else {
+            if cv > av { cv } else { av }
+        }
+        acc = CalcVal { num: chosen, unit: u }
+    }
+    .Some(acc)
+}
+
+priv fn eval_clamp_args(args: Vec<CalcVal>) -> Option<CalcVal> {
+    if args.len() != 3 {
+        return .None
+    }
+    let a0 = CalcVal { num: args[0].num, unit: args[0].unit.clone() }
+    let a1 = CalcVal { num: args[1].num, unit: args[1].unit.clone() }
+    let a2 = CalcVal { num: args[2].num, unit: args[2].unit.clone() }
+    let .Some((v0, v1, u01)) = harmonize_calc_units(a0, a1) else {
+        return .None
+    }
+    let .Some((v12_l, v2, u)) = harmonize_calc_units(CalcVal { num: v1, unit: u01.clone() }, a2) else {
+        return .None
+    }
+    let .Some((v0_f, _, _)) = harmonize_calc_units(CalcVal { num: v0, unit: u01 }, CalcVal { num: v2, unit: u.clone() }) else {
+        return .None
+    }
+    let clamped = if v12_l < v0_f {
+        v0_f
+    } else if v12_l > v2 {
+        v2
+    } else {
+        v12_l
+    }
+    .Some(CalcVal { num: clamped, unit: u })
 }
 
 priv fn CalcParser.parse_factor(mut p: CalcParser, depth: u64) -> Option<CalcVal> {
@@ -135,6 +235,21 @@ priv fn CalcParser.parse_factor(mut p: CalcParser, depth: u64) -> Option<CalcVal
         }
         p.pos += 1
         return .Some(v)
+    }
+    if (b == 'm' || b == 'M') && matches_ascii_at(p.s, p.pos, "min(") {
+        p.pos += 4
+        let .Some(args) = CalcParser.parse_arg_list(mut p, depth) else { return .None }
+        return eval_min_max_args(args, true)
+    }
+    if (b == 'm' || b == 'M') && matches_ascii_at(p.s, p.pos, "max(") {
+        p.pos += 4
+        let .Some(args) = CalcParser.parse_arg_list(mut p, depth) else { return .None }
+        return eval_min_max_args(args, false)
+    }
+    if (b == 'c' || b == 'C') && matches_ascii_at(p.s, p.pos, "clamp(") {
+        p.pos += 6
+        let .Some(args) = CalcParser.parse_arg_list(mut p, depth) else { return .None }
+        return eval_clamp_args(args)
     }
     if b == '(' {
         p.pos += 1
@@ -191,6 +306,10 @@ priv fn CalcParser.parse_factor(mut p: CalcParser, depth: u64) -> Option<CalcVal
     .Some(CalcVal { num, unit })
 }
 
+priv fn is_length_unit_droppable_at_zero(unit: str) -> bool {
+    unit == "px" || unit == "rem" || unit == "em" || unit == "pt" || unit == "cm" || unit == "mm" || unit == "in"
+}
+
 priv fn format_calc_val(v: CalcVal) -> Option<str> {
     if std.f64.is_nan(v.num) || std.f64.is_infinite(v.num) {
         return .None
@@ -226,14 +345,14 @@ priv fn format_calc_val(v: CalcVal) -> Option<str> {
             }
         }
     }
-    if !v.unit.is_empty() && scaled > 0 {
+    if !v.unit.is_empty() && (scaled > 0 || !is_length_unit_droppable_at_zero(v.unit)) {
         out.push_str(v.unit)
     }
     .Some(std.bytes.Bytes.into_str_lossy(move out))
 }
 
 /// Evaluates a CSS `calc(...)` inner expression after expanding any `:root` custom properties.
-/// Returns `.Some(folded_css_value)` if statically evaluable, or `.None` if mixed-unit or dynamic.
+/// Returns `.Some(folded_css_value)` if statically evaluable, or `.None` if incompatible/dynamic.
 pub fn eval_css_calc_inner(inner: str, root_vars: Map<str, str>) -> Option<str> {
     let expanded = if contains_ascii_ci(inner, "var(") {
         resolve_root_vars_only(inner, root_vars)
@@ -259,7 +378,8 @@ pub fn eval_css_calc_inner(inner: str, root_vars: Map<str, str>) -> Option<str> 
     format_calc_val(val)
 }
 
-/// Attempts to fold a `calc(...)` expression starting at `pos` inside `css[start..end]`.
+/// Attempts to fold a `calc(...)`, `min(...)`, `max(...)`, or `clamp(...)` expression
+/// starting at `pos` inside `css[start..end]`.
 pub fn try_lower_css_calc_at(
     css: str,
     start: u64,
@@ -267,26 +387,77 @@ pub fn try_lower_css_calc_at(
     end: u64,
     root_vars: Map<str, str>,
 ) -> Option<(str, u64)> {
-    if pos > start {
-        let prev = css.byte(pos - 1)
-        if (prev >= 'a' && prev <= 'z')
-            || (prev >= 'A' && prev <= 'Z')
-            || (prev >= '0' && prev <= '9')
-            || prev == '-' || prev == '_'
-        {
+    if pos > start && is_css_ident_byte(css.byte(pos - 1)) {
+        return .None
+    }
+    let b = css.byte(pos)
+    if (b == 'c' || b == 'C') && matches_ascii_at(css, pos, "calc(") {
+        let .Some(close) = find_matching_paren(css, pos + 4, end) else {
             return .None
         }
+        let .Some(folded) = eval_css_calc_inner(css[(pos + 5)..close], root_vars) else {
+            return .None
+        }
+        return .Some((folded, close + 1))
     }
-    if !matches_ascii_at(css, pos, "calc(") {
-        return .None
+    if (b == 'm' || b == 'M') && (matches_ascii_at(css, pos, "min(") || matches_ascii_at(css, pos, "max(")) {
+        let .Some(close) = find_matching_paren(css, pos + 3, end) else {
+            return .None
+        }
+        let .Some(folded) = eval_css_calc_inner(css[pos..(close + 1)], root_vars) else {
+            return .None
+        }
+        return .Some((folded, close + 1))
     }
-    let .Some(close) = find_matching_paren(css, pos + 4, end) else {
-        return .None
+    if (b == 'c' || b == 'C') && matches_ascii_at(css, pos, "clamp(") {
+        let .Some(close) = find_matching_paren(css, pos + 5, end) else {
+            return .None
+        }
+        let .Some(folded) = eval_css_calc_inner(css[pos..(close + 1)], root_vars) else {
+            return .None
+        }
+        return .Some((folded, close + 1))
     }
-    let .Some(folded) = eval_css_calc_inner(css[(pos + 5)..close], root_vars) else {
-        return .None
+    .None
+}
+
+/// Folds any `calc()`/`min()`/`max()`/`clamp()` sub-expressions anywhere inside a CSS value string.
+pub fn lower_css_calcs_in_value(val: str, root_vars: Map<str, str>) -> str {
+    let n = val.len()
+    if n < 6 || !val.contains("(") {
+        return val.clone()
     }
-    .Some((folded, close + 1))
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    let run_start = 0u64
+    let changed = false
+    while i < n {
+        let b = val.byte(i)
+        if b == '"' || b == '\'' {
+            i = skip_css_string(val, i, n)
+            continue
+        }
+        if b == 'c' || b == 'C' || b == 'm' || b == 'M' {
+            if try_lower_css_calc_at(val, 0, i, n, root_vars) is .Some((folded, next_pos)) {
+                if i > run_start {
+                    out.push_str(val[run_start..i])
+                }
+                out.push_str(folded)
+                i = next_pos
+                run_start = i
+                changed = true
+                continue
+            }
+        }
+        i += 1
+    }
+    if !changed {
+        return val.clone()
+    }
+    if run_start < n {
+        out.push_str(val[run_start..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Extracts the first concrete CSS length (in approximate px) from a responsive grid
@@ -329,12 +500,15 @@ priv fn extract_grid_min_track_px(s: str) -> f64 {
 
 /// Lowers CSS Grid `repeat(auto-fill, ...)` / `repeat(auto-fit, ...)` into explicit print-safe
 /// column tracks (`1fr`, `1fr 1fr`, or `1fr 1fr 1fr`) based on the track's minimum width.
-pub fn try_lower_auto_grid_repeat_at(css: str, start: u64, pos: u64, end: u64) -> Option<(str, u64)> {
-    if pos > start {
-        let prev = css.byte(pos - 1)
-        if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || prev == '-' || prev == '_' {
-            return .None
-        }
+pub fn try_lower_auto_grid_repeat_at_with_vars(
+    css: str,
+    start: u64,
+    pos: u64,
+    end: u64,
+    root_vars: Map<str, str>,
+) -> Option<(str, u64)> {
+    if pos > start && is_css_ident_byte(css.byte(pos - 1)) {
+        return .None
     }
     if !matches_ascii_at(css, pos, "repeat(") {
         return .None
@@ -342,9 +516,14 @@ pub fn try_lower_auto_grid_repeat_at(css: str, start: u64, pos: u64, end: u64) -
     let .Some(close) = find_matching_paren(css, pos + 6, end) else {
         return .None
     }
-    let inner = css[(pos + 7)..close].trim()
-    if !matches_ascii_at(inner, 0, "auto-fill") && !matches_ascii_at(inner, 0, "auto-fit") {
+    let raw_inner = css[(pos + 7)..close].trim()
+    if !matches_ascii_at(raw_inner, 0, "auto-fill") && !matches_ascii_at(raw_inner, 0, "auto-fit") {
         return .None
+    }
+    let inner = if contains_ascii_ci(raw_inner, "var(") && !root_vars.is_empty() {
+        resolve_root_vars_only(raw_inner, root_vars)
+    } else {
+        raw_inner
     }
     let min_px = extract_grid_min_track_px(inner)
     let tracks = if min_px >= 360.0 {
@@ -355,4 +534,9 @@ pub fn try_lower_auto_grid_repeat_at(css: str, start: u64, pos: u64, end: u64) -
         "1fr 1fr 1fr"
     }
     .Some((tracks, close + 1))
+}
+
+pub fn try_lower_auto_grid_repeat_at(css: str, start: u64, pos: u64, end: u64) -> Option<(str, u64)> {
+    let empty_vars = Map.new<str, str>()
+    try_lower_auto_grid_repeat_at_with_vars(css, start, pos, end, empty_vars)
 }

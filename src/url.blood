@@ -10,6 +10,14 @@ pub fn is_ascii_hex_digit(b: u8) -> bool {
     (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
+/// ASCII CSS identifier character predicate (`a-z`, `A-Z`, `0-9`, `-`, `_`).
+pub fn is_css_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_'
+}
+
 /// Zero-allocation ASCII case-insensitive string equality.
 pub fn eq_ascii_ci(a: str, b: str) -> bool {
     let n = a.len()
@@ -38,14 +46,25 @@ pub fn contains_ascii_ci(haystack: str, needle_lower: str) -> bool {
     if nlen > hlen {
         return false
     }
-    let first = needle_lower.byte(0)
+    let first_lo = needle_lower.byte(0)
+    let first_hi = if first_lo >= 'a' && first_lo <= 'z' { first_lo - 32u8 } else { first_lo }
     let last = hlen - nlen
     let p = 0u64
     while p <= last {
         let b = haystack.byte(p)
-        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-        if lb == first && matches_ascii_at(haystack, p, needle_lower) {
-            return true
+        if b == first_lo || b == first_hi {
+            let ok = for k in 1..nlen {
+                let c = haystack.byte(p + k)
+                let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+                if lc != needle_lower.byte(k) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                return true
+            }
         }
         p += 1
     }

@@ -66,6 +66,66 @@ priv fn cleanup_temp_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn finish_and_commit_streamed_pdf(
+    mut renderer: bloodpdf.StreamingRenderer,
+    move fd: std.os.Fd,
+    mut pdf_bytes: u64,
+    initial_write_err: str,
+    tmp_path: str,
+    out_path: str,
+) -> (u32, u64)
+    needs { std.sys.Fs }
+    fails { DtpError }
+{
+    let write_err = initial_write_err.clone()
+    if write_err.is_empty() {
+        while renderer.finish_step() {
+            if renderer.output_len() > 0u64 {
+                if flush_renderer_chunk(mut renderer, fd, mut pdf_bytes) is .Err(m) {
+                    write_err = m
+                    break
+                }
+            }
+        }
+    }
+    if write_err.is_empty() && renderer.output_len() > 0u64 {
+        if flush_renderer_chunk(mut renderer, fd, mut pdf_bytes) is .Err(m) {
+            write_err = m
+        }
+    }
+
+    let close_err = try {
+        std.sys.Fs.close(move fd)?
+        ""
+    } catch {
+        std.sys.IoError { path, .. } => "failed to close PDF '$path'"
+    }
+
+    if !write_err.is_empty() {
+        let _ = cleanup_temp_file(tmp_path)
+        fail DtpError.IoFailed { path: out_path.clone(), message: write_err }
+    }
+    if !close_err.is_empty() {
+        let _ = cleanup_temp_file(tmp_path)
+        fail DtpError.IoFailed { path: out_path.clone(), message: close_err }
+    }
+    if pdf_bytes == 0u64 {
+        let _ = cleanup_temp_file(tmp_path)
+        fail DtpError.IoFailed { path: out_path.clone(), message: "bloodpdf produced empty PDF output" }
+    }
+
+    let _ = try {
+        std.sys.Fs.rename(tmp_path, out_path)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            let _ = cleanup_temp_file(tmp_path)
+            fail DtpError.IoFailed { path, message: "failed to atomically replace PDF '$out_path'" }
+        }
+    }
+
+    (renderer.page_count(), pdf_bytes)
+}
+
 /// Streams `doc.html` into `out_path` atomically.
 /// - For small documents (`<= 64 KiB` HTML), uses zero-copy `render_pdf` + `Fs.write_atomic`.
 /// - For larger documents (`> 64 KiB` HTML), feeds 64 KiB UTF-8-aligned chunks into
@@ -140,58 +200,17 @@ pub fn render_pdf_to_file(
     // Release the assembled HTML buffer before pagination/PDF finalization
     html = ""
 
-    if write_err.is_empty() {
-        while renderer.finish_step() {
-            if renderer.output_len() > 0u64 {
-                if flush_renderer_chunk(mut renderer, fd, mut pdf_bytes) is .Err(m) {
-                    write_err = m
-                    break
-                }
-            }
-        }
-    }
-    if write_err.is_empty() && renderer.output_len() > 0u64 {
-        if flush_renderer_chunk(mut renderer, fd, mut pdf_bytes) is .Err(m) {
-            write_err = m
-        }
-    }
-
-    let close_err = try {
-        std.sys.Fs.close(move fd)?
-        ""
-    } catch {
-        std.sys.IoError { path, .. } => "failed to close PDF '$path'"
-    }
-
-    if !write_err.is_empty() {
-        let _ = cleanup_temp_file(tmp_path)
-        fail DtpError.IoFailed { path: out_path.clone(), message: write_err }
-    }
-    if !close_err.is_empty() {
-        let _ = cleanup_temp_file(tmp_path)
-        fail DtpError.IoFailed { path: out_path.clone(), message: close_err }
-    }
-    if pdf_bytes == 0u64 {
-        let _ = cleanup_temp_file(tmp_path)
-        fail DtpError.IoFailed { path: out_path.clone(), message: "bloodpdf produced empty PDF output" }
-    }
-
-    let _ = try {
-        std.sys.Fs.rename(tmp_path, out_path)?
-    } catch {
-        std.sys.IoError { path, .. } => {
-            let _ = cleanup_temp_file(tmp_path)
-            fail DtpError.IoFailed { path, message: "failed to atomically replace PDF '$out_path'" }
-        }
-    }
+    let (page_count, final_bytes) = finish_and_commit_streamed_pdf(
+        mut renderer, move fd, mut pdf_bytes, write_err, tmp_path, out_path,
+    )?
 
     let warnings: Vec<str> = []
     for w in renderer.warnings() {
         warnings.push(w.clone())
     }
     StreamedRenderResult {
-        page_count: renderer.page_count()
-        pdf_bytes
+        page_count
+        pdf_bytes: final_bytes
         warnings: move warnings
     }
 }
@@ -275,9 +294,15 @@ pub fn render_prepared_to_file(
     }
 
     let extra_warnings: Vec<str> = []
-    let dump_fd_opt: Option<std.os.Fd> = if !dump_html_path.is_empty() {
+    let dump_tmp_path = if !dump_html_path.is_empty() {
+        let (dpid, dseq) = std.sys.Fs.temp_seed(dump_html_path)
+        "${dump_html_path}.tmp.${dpid}.${dseq}"
+    } else {
+        ""
+    }
+    let dump_fd_opt: Option<std.os.Fd> = if !dump_tmp_path.is_empty() {
         try {
-            .Some(std.sys.Fs.open(dump_html_path, std.sys.OpenHow.Truncate)?)
+            .Some(std.sys.Fs.open(dump_tmp_path, std.sys.OpenHow.Truncate)?)
         } catch {
             std.sys.IoError { path, .. } => {
                 extra_warnings.push("failed to dump HTML to '$path'")
@@ -335,65 +360,36 @@ pub fn render_prepared_to_file(
             } catch {
                 std.sys.IoError { .. } => false
             }
-            if !closed_ok || dump_failed {
+            if closed_ok && !dump_failed {
+                let renamed_ok = try {
+                    std.sys.Fs.rename(dump_tmp_path, dump_html_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !renamed_ok {
+                    let _ = cleanup_temp_file(dump_tmp_path)
+                    extra_warnings.push("failed to dump HTML to '$dump_html_path'")
+                }
+            } else {
+                let _ = cleanup_temp_file(dump_tmp_path)
                 extra_warnings.push("failed to dump HTML to '$dump_html_path'")
             }
         }
         .None => {}
     }
 
-    if write_err.is_empty() {
-        while renderer.finish_step() {
-            if renderer.output_len() > 0u64 {
-                if flush_renderer_chunk(mut renderer, fd, mut pdf_bytes) is .Err(m) {
-                    write_err = m
-                    break
-                }
-            }
-        }
-    }
-    if write_err.is_empty() && renderer.output_len() > 0u64 {
-        if flush_renderer_chunk(mut renderer, fd, mut pdf_bytes) is .Err(m) {
-            write_err = m
-        }
-    }
-
-    let close_err = try {
-        std.sys.Fs.close(move fd)?
-        ""
-    } catch {
-        std.sys.IoError { path, .. } => "failed to close PDF '$path'"
-    }
-
-    if !write_err.is_empty() {
-        let _ = cleanup_temp_file(tmp_path)
-        fail DtpError.IoFailed { path: out_path.clone(), message: write_err }
-    }
-    if !close_err.is_empty() {
-        let _ = cleanup_temp_file(tmp_path)
-        fail DtpError.IoFailed { path: out_path.clone(), message: close_err }
-    }
-    if pdf_bytes == 0u64 {
-        let _ = cleanup_temp_file(tmp_path)
-        fail DtpError.IoFailed { path: out_path.clone(), message: "bloodpdf produced empty PDF output" }
-    }
-
-    let _ = try {
-        std.sys.Fs.rename(tmp_path, out_path)?
-    } catch {
-        std.sys.IoError { path, .. } => {
-            let _ = cleanup_temp_file(tmp_path)
-            fail DtpError.IoFailed { path, message: "failed to atomically replace PDF '$out_path'" }
-        }
-    }
+    let (page_count, final_bytes) = finish_and_commit_streamed_pdf(
+        mut renderer, move fd, mut pdf_bytes, write_err, tmp_path, out_path,
+    )?
 
     let warnings: Vec<str> = move extra_warnings
     for w in renderer.warnings() {
         warnings.push(w.clone())
     }
     PreparedRenderResult {
-        page_count: renderer.page_count()
-        pdf_bytes
+        page_count
+        pdf_bytes: final_bytes
         internal_links_rewritten: total_rewritten
         warnings: move warnings
     }

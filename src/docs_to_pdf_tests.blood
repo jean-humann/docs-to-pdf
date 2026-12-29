@@ -2,7 +2,27 @@ namespace docs_to_pdf
 
 priv fn push_sanitized_site_css(mut out: std.bytes.Bytes, css: str) -> str {
     let engine = CssPseudoEngine.empty()
-    push_sanitized_site_css_with_engine(mut out, css, mut engine)
+    push_sanitized_site_css_filtered(mut out, css, mut engine, CssUsageFilter.unfiltered())
+}
+
+priv fn lower_css_colors_in_value(val: str) -> str {
+    let empty_vars = Map.new<str, str>()
+    lower_css_colors_in_value_with_vars(val, empty_vars)
+}
+
+priv fn serialize_subtree_compiled(
+    tree: bloodpdf.DomTree,
+    root_id: u32,
+    compiled_excludes: CompiledSelectorSet,
+    opts: SerializeOptions,
+    inlined_assets: Map<str, str>,
+    inlined_iframes: Map<str, str>,
+) -> str {
+    let doc_base = extract_document_base_url(tree, opts.page_url)
+    let svg_cache = Map.new<str, str>()
+    serialize_subtree_cached(
+        tree, root_id, compiled_excludes, opts, doc_base, inlined_assets, inlined_iframes, mut svg_cache,
+    )
 }
 
 priv fn encode_css_class_token(raw: str) -> str {
@@ -1673,7 +1693,7 @@ test "CSS4 color lowering (oklch, oklab, hsl, rgb/alpha, color-mix) and @layer /
     """
     let out = std.bytes.Bytes.new()
     let engine = CssPseudoEngine.empty()
-    let _ = push_sanitized_site_css_with_engine(mut out, tw_css, mut engine)
+    let _ = push_sanitized_site_css_filtered(mut out, tw_css, mut engine, CssUsageFilter.unfiltered())
     let sanitized = std.bytes.Bytes.into_str_lossy(move out)
 
     assert !sanitized.contains("@layer")
@@ -1740,4 +1760,189 @@ test "FastAPI Termynal emits macOS window header bar and crisp inline vector emo
     assert rendered.contains("class=\"dtp-emoji\"")
     assert rendered.contains("Starting development server ")
     assert rendered.contains("main.py")
+}
+
+test "CSS Nesting, @supports, CSS5 colors, calc/min/max/clamp, inline style lowering, and dead-rule tree-shaking" {
+    // CSS5 colors: light-dark(), hwb(), #rrggbbaa, var(--*) inside color-mix()/hsl()/rgb()
+    let vars = Map.new<str, str>()
+    vars.insert("--brand", "#3451b2")
+    vars.insert("--hue", "219.5")
+    vars.insert("--gap", "1rem")
+    assert lower_css_colors_in_value_with_vars("light-dark(#112233, #ddeeff)", vars) == "#112233"
+    assert lower_css_colors_in_value_with_vars("hwb(0 0% 0%)", vars) == "#ff0000"
+    assert lower_css_colors_in_value_with_vars("color-mix(in srgb, var(--brand) 50%, #ffffff)", vars) == "#9aa8d9"
+    assert lower_css_colors_in_value_with_vars("color-mix(in oklab,var(--brand)10%,transparent)", vars) == "rgba(52,81,178,0.1)"
+    assert lower_css_colors_in_value_with_vars("hsl(var(--hue), 84%, 50%)", vars) == "#145eeb"
+
+    // calc() / min() / max() / clamp() + mixed-unit rem+px + zero-unit preservation
+    assert lower_css_calcs_in_value("calc(var(--gap) + 8px)", vars) == "24px"
+    assert lower_css_calcs_in_value("min(24px, 16px)", vars) == "16px"
+    assert lower_css_calcs_in_value("max(10px, 2rem)", vars) == "32px"
+    assert lower_css_calcs_in_value("clamp(8px, 50px, 24px)", vars) == "24px"
+    assert lower_css_calcs_in_value("calc(0% + 10%)", vars) == "10%"
+    assert lower_css_calcs_in_value("calc(0deg + 90deg)", vars) == "90deg"
+
+    // Inline style lowering: oklch + Shiki dual-theme --shiki-light materialization
+    let shiki = lower_inline_style_value("--shiki-light:#0550ae;--shiki-dark:#79c0ff", vars)
+    assert shiki.contains("color:#0550ae")
+    let inline_oklch = lower_inline_style_value("color: oklch(63.7% .237 25.331); width: calc(1rem + 4px)", vars)
+    assert !inline_oklch.contains("oklch(")
+    assert inline_oklch.contains("20px")
+
+    // CSS Nesting desugaring + nested dark skipping + @supports unwrapping + tree-shaking
+    let nested_css = """
+    :root { --accent: #2563eb; }
+    .card {
+      padding: 12px;
+      & .title { color: #11223380; }
+      .sub { margin-top: 4px; }
+    }
+    .dark { .card { color: #ffffff; } }
+    .unused-navbar-only { display: flex; }
+    @supports (color: color-mix(in srgb, red, blue)) {
+      .card { border-color: color-mix(in srgb, var(--accent) 50%, #ffffff); }
+    }
+    @supports not (display: grid) {
+      .card { float: left; }
+    }
+    """
+    let filter = CssUsageFilter.unfiltered()
+    filter.active = true
+    filter.classes.insert("card")
+    filter.classes.insert("title")
+    filter.classes.insert("sub")
+    let out = std.bytes.Bytes.new()
+    let engine = CssPseudoEngine.empty()
+    let _ = push_sanitized_site_css_filtered(mut out, nested_css, mut engine, filter)
+    let css_out = std.bytes.Bytes.into_str_lossy(move out)
+    assert css_out.contains(".card .title")
+    assert css_out.contains("rgba(17,34,51,0.502)")
+    assert css_out.contains(".card .sub")
+    assert css_out.contains("border-color: #92b1f5")
+    assert !css_out.contains(".dark")
+    assert !css_out.contains("unused-navbar-only")
+    assert !css_out.contains("float: left")
+}
+
+test "CssPseudoEngine ::after icons, hidden_state un-hiding, unquoted SVG URLs, cyclic var() budget, and multi-line selectors" {
+    let site_css = """
+    :root {
+      --cycle-a: var(--cycle-b);
+      --cycle-b: var(--cycle-a);
+      --bomb-0: 0123456789abcdef0123456789abcdef;
+      --bomb-1: var(--bomb-0) var(--bomb-0) var(--bomb-0) var(--bomb-0);
+      --bomb-2: var(--bomb-1) var(--bomb-1) var(--bomb-1) var(--bomb-1);
+      --chev-svg: url(data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4 2l6 6-6 6"/></svg>);
+    }
+    .crumb::after { display: none; mask-image: var(--chev-svg); background-color: #334455; }
+    .crumb.active::after { display: inline-block; width: 12px; height: 12px; }
+    .box[data-expr="a]b"]
+      > .tag::before { content: ""; background-image: var(--chev-svg); width: 14px; height: 14px; }
+    """
+    let html = """
+    <span class="crumb">Hidden</span>
+    <span class="crumb active">Shown</span>
+    <div class="box" data-expr="a]b"><span class="tag">Quoted</span></div>
+    """
+    let cfg = Config.default()
+    cfg.disable_cover = true
+    cfg.disable_toc = true
+    let doc = assemble_document(
+        CrawlResult {
+            pages: [CrawledPage { url: "https://docs.example.com/p", title: "P", content_html: html }]
+            site_css
+            html_attrs: " lang=\"en\""
+            body_attrs: ""
+            cover_image_html: ""
+            pages_visited: 1
+            pages_kept: 1
+            assets_inlined: 0
+            warnings: []
+        },
+        cfg,
+    )
+    // Cyclic & nested vars terminate cleanly and bounded
+    let rv = Map.new<str, str>()
+    rv.insert("--a", "var(--b)")
+    rv.insert("--b", "var(--a)")
+    let cyc = resolve_root_vars_only("var(--a, #123456)", rv)
+    assert !cyc.is_empty()
+    // Hidden ::after stays hidden; active ::after is un-hidden and materialized after text
+    assert doc.html.contains("<span class=\"crumb\">Hidden</span>")
+    assert doc.html.contains("dtp-has-after-icon")
+    assert doc.html.contains("Shown<span class=\"dtp-css-icon dtp-css-icon-after\"><svg class=\"dtp-css-svg\" width=\"12\" height=\"12\"")
+    // Multi-line selector + quoted `]` inside `[data-expr="a]b"]` matches cleanly
+    assert doc.html.contains("<span class=\"dtp-has-before-icon tag\"><span class=\"dtp-css-icon\"><svg class=\"dtp-css-svg\" width=\"14\" height=\"14\"")
+}
+
+test "SVG hardening, emoji symbol preservation, <picture> light source, <svg><image>, button bar cleanup, and @import" {
+    // 1. SVG style XML comment safety (commented-out <style> ignored; CDO/CDC & .dark-blue preserved; .dark ignored)
+    let svg_comment = "<svg viewBox=\"0 0 20 20\" width=\"20\" height=\"20\"><!-- <style>.dark-blue { stroke: #ff0000; }</style> --><style>/* ok */ <!-- .dark-blue { fill: #003399; } .dark .x { fill: #fff; } --></style><rect class=\"dark-blue\" width=\"20\" height=\"20\"/></svg>"
+    let svg_prepped = preprocess_svg_markup(svg_comment)
+    assert svg_prepped.contains("fill: #003399")
+    assert !svg_prepped.contains("#ff0000")
+    assert !svg_prepped.contains("#fff")
+
+    // 2. Huge viewBox overflow guard does not panic or emit invalid attributes
+    let huge_svg = preprocess_svg_markup("<svg viewBox=\"0 0 1e30 1\" height=\"10\"><rect width=\"10\" height=\"10\"/></svg>")
+    assert huge_svg.starts_with("<svg")
+    assert !huge_svg.contains("NaN") && !huge_svg.contains("inf")
+
+    // 3. Technical symbols (❯ ➜ ★ ☆ ☐ ☑ ⌈ ⌉) preserved in rich HTML text instead of dropped
+    let rich = escape_html_text_rich("❯ run ➜ ★ ☆ ☐ ☑ ⌈x⌉")
+    assert rich.contains("❯") && rich.contains("➜") && rich.contains("★") && rich.contains("☐") && rich.contains("☑") && rich.contains("⌈x⌉")
+
+    // 4. <picture> light-mode <source> selection, <svg><image href> inlining, and pure UI button bar stripping
+    let dom_html = """
+    <main>
+      <div class="copy-bar"><button aria-label="Copy page">Copy page</button><button data-headlessui-state="">Dropdown</button></div>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="/img/dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="/img/light.png">
+        <img src="/img/fallback.png" alt="Diagram">
+      </picture>
+      <svg viewBox="0 0 100 50" width="100" height="50"><image href="/img/diagram.png" width="100" height="50"/></svg>
+    </main>
+    """
+    let tree = bloodpdf.parse_html(dom_html)
+    let main_id = query_first(tree, tree.root, "main") ?? tree.root
+    let excludes = compile_selectors([])
+    let assets = collect_page_assets(tree, main_id, excludes, "https://docs.example.com/guide", false)
+    assert assets.image_urls.len() == 2
+    assert assets.image_urls[0] == "https://docs.example.com/img/light.png"
+    assert assets.image_urls[1] == "https://docs.example.com/img/diagram.png"
+
+    let inlined = Map.new<str, str>()
+    inlined.insert("https://docs.example.com/img/light.png", "data:image/png;base64,AAA=")
+    inlined.insert("https://docs.example.com/img/diagram.png", "data:image/png;base64,BBB=")
+    let out = serialize_subtree_compiled(
+        tree,
+        main_id,
+        excludes,
+        SerializeOptions {
+            open_details: true
+            extract_iframes: false
+            page_url: "https://docs.example.com/guide"
+            link_base_url: "https://docs.example.com/guide"
+            unwrap_unstyled_tokens: false
+        },
+        inlined,
+        Map.new<str, str>(),
+    )
+    assert !out.contains("copy-bar")
+    assert out.contains("src=\"data:image/png;base64,AAA=\"")
+    assert out.contains("href=\"data:image/png;base64,BBB=\"")
+
+    // 5. CSS @import URL extraction skips print/dark/webfont CDNs and resolves relative imports
+    let css_imp = """
+    @import url("https://fonts.googleapis.com/css2?family=Inter");
+    @import "./theme.css";
+    @import url("../tokens.css") screen;
+    @import "./dark.css" (prefers-color-scheme: dark);
+    @import "./print-only.css" print;
+    """
+    let imports = extract_css_import_urls(css_imp, "https://docs.example.com/assets/css/main.css")
+    assert imports.len() == 2
+    assert imports[0] == "https://docs.example.com/assets/css/theme.css"
+    assert imports[1] == "https://docs.example.com/assets/tokens.css"
 }

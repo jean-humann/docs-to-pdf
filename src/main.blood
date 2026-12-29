@@ -52,6 +52,21 @@ priv fn apply_auth_env_fallback(mut cfg: Config) needs { std.sys.Env } {
     }
 }
 
+priv fn load_fonts_with_fallback_warning(
+    cfg: Config,
+    demand: FontDemand,
+    mut all_warnings: Vec<str>,
+) -> Vec<bloodpdf.FontInput>
+    needs { std.sys.Fs }
+    fails { DtpError }
+{
+    let fonts = load_fonts(cfg.font_specs.view_of(), demand)?
+    if fonts.is_empty() && cfg.font_specs.is_empty() {
+        all_warnings.push("no system TrueType fonts found; falling back to built-in WinAnsi PDF fonts (pass --font to embed UTF-8 TTFs)")
+    }
+    fonts
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -148,6 +163,16 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             return 1u8
         }
 
+        // Load local filesystem cover image when crawling over HTTP (keeps crawl_http free of std.sys.Fs)
+        if crawl.cover_image_html.is_empty()
+            && !cfg.cover_image.is_empty()
+            && !is_http_url(cfg.cover_image)
+            && !matches_ascii_at(cfg.cover_image, 0, "data:")
+        {
+            let empty_assets = Map.new<str, str>()
+            crawl.cover_image_html = load_cover_image_local(cfg, empty_assets, mut crawl.warnings)
+        }
+
         // Step 2 & 3: Assemble Cover + TOC + internal PDF links & render deterministic PDF 1.7
         // Small docs (<= 48 KiB raw) take the zero-copy in-memory fast path; larger docs stream
         // end-to-end page-by-page into `bloodpdf.StreamingRenderer` without materializing a
@@ -184,15 +209,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
 
             let fonts = try {
-                load_fonts(cfg.font_specs.view_of(), assembled.font_demand)?
+                load_fonts_with_fallback_warning(cfg, assembled.font_demand, mut all_warnings)?
             } catch {
                 err => {
                     std.sys.Stdio.eprintln("docs-to-pdf: ${DtpError.describe(err)}")
                     return 1u8
                 }
-            }
-            if fonts.is_empty() && cfg.font_specs.is_empty() {
-                all_warnings.push("no system TrueType fonts found; falling back to built-in WinAnsi PDF fonts (pass --font to embed UTF-8 TTFs)")
             }
 
             toc_count = assembled.toc_entries.len()
@@ -217,15 +239,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             t_after_assemble = std.perf.now_ns()
 
             let fonts = try {
-                load_fonts(cfg.font_specs.view_of(), prepared.font_demand)?
+                load_fonts_with_fallback_warning(cfg, prepared.font_demand, mut all_warnings)?
             } catch {
                 err => {
                     std.sys.Stdio.eprintln("docs-to-pdf: ${DtpError.describe(err)}")
                     return 1u8
                 }
-            }
-            if fonts.is_empty() && cfg.font_specs.is_empty() {
-                all_warnings.push("no system TrueType fonts found; falling back to built-in WinAnsi PDF fonts (pass --font to embed UTF-8 TTFs)")
             }
 
             toc_count = prepared.toc_entries.len()

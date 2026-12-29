@@ -140,15 +140,35 @@ priv fn map_plain_symbol_glyph(cp: u32, html_escape_arrows: bool) -> Option<str>
     match cp {
         0x2705u32 | 0x2714u32 | 0x2713u32 => .Some("[+]")
         0x274Cu32 | 0x2716u32 | 0x274Eu32 | 0x2717u32 => .Some("[-]")
-        0x27A1u32 | 0x2192u32 => .Some(if html_escape_arrows { "-&gt;" } else { "->" })
+        0x2610u32 => .Some("[ ]")
+        0x2611u32 => .Some("[x]")
+        0x2612u32 => .Some("[-]")
+        0x27A1u32 | 0x2192u32 | 0x279Cu32 => .Some(if html_escape_arrows { "-&gt;" } else { "->" })
         0x2B05u32 | 0x2190u32 => .Some(if html_escape_arrows { "&lt;-" } else { "<-" })
+        0x276Fu32 => .Some(if html_escape_arrows { "&gt;" } else { ">" })
         0x26A0u32 => .Some("[!]")
         0x2139u32 => .Some("[i]")
+        // Rounded box-drawing corners & white/black diamond -> standard monospace glyphs (no tofu boxes)
+        0x256Du32 => .Some("┌")
+        0x256Eu32 => .Some("┐")
+        0x256Fu32 => .Some("┘")
+        0x2570u32 => .Some("└")
+        0x25C7u32 => .Some("○")
+        0x25C6u32 => .Some("●")
         _ => map_keyboard_glyph(cp)
     }
 }
 
 priv fn is_dropped_emoji_plane(cp: u32) -> bool {
+    // Preserve technical/math delimiters, stars, checkboxes, and shell prompts that TTF fonts render cleanly
+    if (cp >= 0x2308u32 && cp <= 0x230Bu32)
+        || cp == 0x2329u32 || cp == 0x232Au32
+        || cp == 0x2605u32 || cp == 0x2606u32
+        || (cp >= 0x2610u32 && cp <= 0x2612u32)
+        || cp == 0x276Fu32 || cp == 0x279Cu32
+    {
+        return false
+    }
     // Strip unrenderable color-emoji planes while preserving CJK Extension B+ (U+20000+)
     (cp >= 0x1F000u32 && cp <= 0x1FAFFu32)
         || (cp >= 0x2300u32 && cp <= 0x23FFu32)

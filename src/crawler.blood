@@ -189,18 +189,102 @@ priv fn InlineStyleCollector.add_all(mut col: InlineStyleCollector, inline_style
 
 priv struct RawCrawledEntry {
     url: str
+    doc_base: str
     title: str
     tree: bloodpdf.DomTree
     content_root: u32
 }
 
+/// Extracts light-compatible CSS `@import` stylesheet URLs resolved against `css_base_url`,
+/// skipping `@import` inside comments, dark/print media queries, and pure webfont CDNs.
+priv fn extract_css_import_urls(css: str, css_base_url: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    if !contains_ascii_ci(css, "@import") {
+        return urls
+    }
+    let n = css.len()
+    let i = 0u64
+    while i + 7 < n && urls.len() < 16 {
+        let b = css.byte(i)
+        if b == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            i = skip_css_comment(css, i, n)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            i = skip_css_string(css, i, n)
+            continue
+        }
+        if b == '@' && matches_ascii_at(css, i, "@import") {
+            let p = i + 7
+            while p < n && is_ascii_ws(css.byte(p)) {
+                p += 1
+            }
+            let semi = p
+            while semi < n && css.byte(semi) != ';' {
+                let c = css.byte(semi)
+                if c == '"' || c == '\'' {
+                    semi = skip_css_string(css, semi, n)
+                    continue
+                }
+                semi += 1
+            }
+            let stmt = css[p..semi].trim()
+            let raw_url = ""
+            let rest_start = 0u64
+            if matches_ascii_at(stmt, 0, "url(") {
+                let q = 4u64
+                while q < stmt.len() && is_ascii_ws(stmt.byte(q)) { q += 1 }
+                if q < stmt.len() && (stmt.byte(q) == '"' || stmt.byte(q) == '\'') {
+                    let quote = stmt.byte(q)
+                    let ustart = q + 1
+                    let uend = ustart
+                    while uend < stmt.len() && stmt.byte(uend) != quote { uend += 1 }
+                    raw_url = stmt[ustart..uend].trim()
+                    rest_start = uend
+                    while rest_start < stmt.len() && stmt.byte(rest_start) != ')' { rest_start += 1 }
+                    if rest_start < stmt.len() { rest_start += 1 }
+                } else {
+                    let ustart = q
+                    let uend = ustart
+                    while uend < stmt.len() && stmt.byte(uend) != ')' { uend += 1 }
+                    raw_url = stmt[ustart..uend].trim()
+                    rest_start = if uend < stmt.len() { uend + 1 } else { uend }
+                }
+            } else if !stmt.is_empty() && (stmt.byte(0) == '"' || stmt.byte(0) == '\'') {
+                let quote = stmt.byte(0)
+                let uend = 1u64
+                while uend < stmt.len() && stmt.byte(uend) != quote { uend += 1 }
+                raw_url = stmt[1..uend].trim()
+                rest_start = if uend < stmt.len() { uend + 1 } else { uend }
+            }
+            let media_tail = if rest_start < stmt.len() { stmt[rest_start..stmt.len()].trim() } else { "" }
+            let skip_media = contains_ascii_ci(media_tail, "dark")
+                || contains_ascii_ci(media_tail, "print")
+                || contains_ascii_ci(media_tail, "speech")
+            let skip_webfont = contains_ascii_ci(raw_url, "fonts.googleapis.com")
+                || contains_ascii_ci(raw_url, "fonts.bunny.net")
+                || contains_ascii_ci(raw_url, "use.typekit.net")
+            if !raw_url.is_empty() && !skip_media && !skip_webfont && !matches_ascii_at(raw_url, 0, "data:") {
+                if resolve_url(css_base_url, raw_url) is .Some(resolved) {
+                    urls.push(resolved)
+                }
+            }
+            i = if semi < n { semi + 1 } else { n }
+            continue
+        }
+        i += 1
+    }
+    urls
+}
+
 /// Crawls documentation pages starting from `cfg.initial_doc_urls` over HTTP/HTTPS:
 /// - Prefetches all unique seed URLs concurrently in Wave 1 (zero body clones via `Map.remove`).
 /// - Follows same-origin `cfg.pagination_selector` with canonicalized cycle detection & graceful 404 recovery.
-/// - Hydrates all images, optional site CSS, optional same-origin iframes, and optional cover image
-///   concurrently in Wave 2, releasing each raw HTTP body immediately after encoding.
+/// - Hydrates all images, optional site CSS (including `@import` chains up to depth 3), optional
+///   same-origin iframes, and optional remote/data cover image concurrently in Wave 2, releasing
+///   each raw HTTP body and page `DomTree` incrementally.
 pub fn crawl_http(cfg: Config) -> CrawlResult
-    needs { http.Client, std.sys.Fs, std.sys.Stdio }
+    needs { http.Client, std.sys.Stdio }
     fails { DtpError }
 {
     let auth_header = make_basic_auth_header(cfg.http_auth_user, cfg.http_auth_password)
@@ -215,7 +299,7 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
     let compiled_content = compile_selectors([cfg.content_selector.clone()])
     let compiled_pagination = compile_selectors([cfg.pagination_selector.clone()])
     let visited = Set.new<str>()
-    let raw_entries: Vec<RawCrawledEntry> = []
+    let raw_entries: Vec<Option<RawCrawledEntry>> = []
     let all_image_urls: Vec<str> = []
     let img_url_to_batch_idx = Map.new<str, u64>()
     let seen_images = Set.new<str>()
@@ -442,12 +526,13 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
                     }
                 }
 
-                raw_entries.push(RawCrawledEntry {
+                raw_entries.push(.Some(RawCrawledEntry {
                     url: effective_url
+                    doc_base
                     title
                     tree: move tree
                     content_root
-                })
+                }))
             }
 
             current = next_opt
@@ -522,28 +607,63 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
         fetched_batch[i] = .None
     }
 
-    let site_css_est = inline_styles.bytes
-    for i in css_start..css_end {
-        if fetched_batch[i] is .Some(asset) {
-            let next_est = site_css_est + asset.body.len() + 1
-            if next_est <= MAX_SITE_CSS_BYTES {
-                site_css_est = next_est
-            }
-        }
-    }
-    let site_css_buf = std.bytes.Bytes.with_capacity(site_css_est)
+    let site_css_chunks: Vec<(str, str)> = []
     let site_css_bytes = 0u64
+    let pending_imports: Vec<str> = []
     for i in css_start..css_end {
         if fetched_batch[i] is .Some(asset) {
             if site_css_bytes + asset.body.len() + 1 > MAX_SITE_CSS_BYTES {
                 warnings.push("reached cumulative site CSS byte cap (16 MB); skipping remaining stylesheets")
                 break
             }
-            site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
-            site_css_buf.push_byte('\n')
-            site_css_bytes += asset.body.len() + 1
+            let css_text = std.text.from_utf8_lossy(asset.body.view_of())
+            let css_url = if asset.url.is_empty() { batch_urls[i].clone() } else { asset.url.clone() }
+            for imp in extract_css_import_urls(css_text, css_url) {
+                if is_fetchable_url(imp) && seen_css.len() < MAX_WAVE2_CSS && seen_css.insert(imp.clone()) {
+                    pending_imports.push(imp.clone())
+                }
+            }
+            site_css_bytes += css_text.len() + 1
+            site_css_chunks.push((css_url, move css_text))
         }
         fetched_batch[i] = .None
+    }
+
+    // Follow up to 3 levels of CSS `@import` chains concurrently
+    let import_depth = 0u64
+    let imported_chunks: Vec<str> = []
+    while !pending_imports.is_empty() && import_depth < 3 && site_css_bytes < MAX_SITE_CSS_BYTES {
+        import_depth += 1
+        let imp_batch = fetch_http_batch(
+            pending_imports.view_of(), cfg.timeout_ms, auth_header, allowed_auth_origins, HTTP_BATCH_CONCURRENCY,
+        )
+        let next_imports: Vec<str> = []
+        for ii in 0..imp_batch.len() {
+            if imp_batch[ii] is .Some(asset) {
+                if site_css_bytes + asset.body.len() + 1 <= MAX_SITE_CSS_BYTES {
+                    let css_text = std.text.from_utf8_lossy(asset.body.view_of())
+                    let css_url = if asset.url.is_empty() { pending_imports[ii].clone() } else { asset.url.clone() }
+                    for imp in extract_css_import_urls(css_text, css_url) {
+                        if is_fetchable_url(imp) && seen_css.len() < MAX_WAVE2_CSS && seen_css.insert(imp.clone()) {
+                            next_imports.push(imp.clone())
+                        }
+                    }
+                    site_css_bytes += css_text.len() + 1
+                    imported_chunks.push(move css_text)
+                }
+            }
+        }
+        pending_imports = move next_imports
+    }
+
+    let site_css_buf = std.bytes.Bytes.with_capacity(site_css_bytes + inline_styles.bytes + 64)
+    for ic in imported_chunks {
+        site_css_buf.push_str(ic)
+        site_css_buf.push_byte('\n')
+    }
+    for (_, chunk) in site_css_chunks {
+        site_css_buf.push_str(chunk)
+        site_css_buf.push_byte('\n')
     }
     for blk in inline_styles.blocks {
         if site_css_bytes + blk.len() + 1 > MAX_SITE_CSS_BYTES {
@@ -586,15 +706,26 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
             warnings.push("cover image skipped: fetch failed for '${redact_url(cfg.cover_image)}'")
             ""
         }
+    } else if !cfg.cover_image.is_empty() && matches_ascii_at(cfg.cover_image, 0, "data:") {
+        if decode_svg_data_uri(cfg.cover_image) is .Some(svg) {
+            render_cover_image_tag(svg)
+        } else {
+            render_cover_image_tag(cfg.cover_image)
+        }
     } else {
-        load_cover_image_local(cfg, inlined_assets, mut warnings)
+        ""
     }
 
     fetched_batch.clear()
 
-    // Serialize extracted DOM subtrees directly from cached DomTrees (zero HTML reparse!)
+    // Serialize extracted DOM subtrees directly from cached DomTrees, releasing each DomTree immediately
     let pages: Vec<CrawledPage> = []
-    for entry in raw_entries {
+    let svg_cache = Map.new<str, str>()
+    for i in 0..raw_entries.len() {
+        let entry_opt = std.mem.replace(mut raw_entries[i], .None)
+        let .Some(entry) = entry_opt else {
+            continue
+        }
         let ser_opts = SerializeOptions {
             open_details: cfg.open_detail
             extract_iframes: cfg.extract_iframes
@@ -602,17 +733,19 @@ pub fn crawl_http(cfg: Config) -> CrawlResult
             link_base_url: cfg.base_url.clone()
             unwrap_unstyled_tokens: !cfg.include_site_css
         }
-        let serialized = serialize_subtree_compiled(
+        let serialized = serialize_subtree_cached(
             entry.tree,
             entry.content_root,
             compiled_excludes,
             ser_opts,
+            entry.doc_base,
             inlined_assets,
             inlined_iframes,
+            mut svg_cache,
         )
         pages.push(CrawledPage {
-            url: entry.url.clone()
-            title: entry.title.clone()
+            url: move entry.url
+            title: move entry.title
             content_html: serialized
         })
     }
@@ -676,6 +809,7 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
     let inlined_iframes = Map.new<str, str>()
     let seen_iframes = Set.new<str>()
     let seen_css = Set.new<str>()
+    let svg_cache = Map.new<str, str>()
     let inline_styles = InlineStyleCollector.new()
     let site_css_bytes = 0u64
     let theme_html_attrs = ""
@@ -823,9 +957,42 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
                                     }
                                     continue
                                 }
-                                site_css_buf.push_str(std.text.from_utf8_lossy(asset.body.view_of()))
+                                let css_text = std.text.from_utf8_lossy(asset.body.view_of())
+                                // Follow up to 2 levels of local `@import` stylesheets
+                                let imp_queue = extract_css_import_urls(css_text, cu)
+                                let imp_depth = 0u64
+                                while !imp_queue.is_empty() && imp_depth < 2 {
+                                    imp_depth += 1
+                                    let next_q: Vec<str> = []
+                                    for iu in imp_queue {
+                                        if (iu.starts_with(synthetic_prefix) || iu == synthetic_origin)
+                                            && seen_css.len() < MAX_WAVE2_CSS
+                                            && seen_css.insert(iu.clone())
+                                        {
+                                            let imp_opt: Option<FetchedAsset> = try {
+                                                .Some(read_local_doc_resolved(local_root, iu)?)
+                                            } catch {
+                                                err => {
+                                                    warnings.push("local @import stylesheet skipped: ${DtpError.describe(err)}")
+                                                    .None
+                                                }
+                                            }
+                                            if imp_opt is .Some(iasset) && site_css_bytes + iasset.body.len() + 1 <= MAX_SITE_CSS_BYTES {
+                                                let itext = std.text.from_utf8_lossy(iasset.body.view_of())
+                                                for sub in extract_css_import_urls(itext, iu) {
+                                                    next_q.push(sub.clone())
+                                                }
+                                                site_css_buf.push_str(itext)
+                                                site_css_buf.push_byte('\n')
+                                                site_css_bytes += itext.len() + 1
+                                            }
+                                        }
+                                    }
+                                    imp_queue = move next_q
+                                }
+                                site_css_buf.push_str(css_text)
                                 site_css_buf.push_byte('\n')
-                                site_css_bytes += asset.body.len() + 1
+                                site_css_bytes += css_text.len() + 1
                             }
                         }
                     }
@@ -876,13 +1043,15 @@ pub fn crawl_local_dir(cfg: Config) -> CrawlResult
                     link_base_url: cfg.base_url.clone()
                     unwrap_unstyled_tokens: !cfg.include_site_css
                 }
-                let serialized = serialize_subtree_compiled(
+                let serialized = serialize_subtree_cached(
                     tree,
                     content_root,
                     compiled_excludes,
                     ser_opts,
+                    doc_base,
                     inlined_assets,
                     inlined_iframes,
+                    mut svg_cache,
                 )
                 pages.push(CrawledPage {
                     url: url.clone()
@@ -953,7 +1122,7 @@ priv fn render_cover_image_tag(payload: str) -> str {
     "<div class=\"dtp-cover-logo\"><img src=\"$escaped\" alt=\"Cover\" /></div>"
 }
 
-priv fn load_cover_image_local(cfg: Config, inlined_assets: Map<str, str>, mut warnings: Vec<str>) -> str needs { std.sys.Fs } {
+pub fn load_cover_image_local(cfg: Config, inlined_assets: Map<str, str>, mut warnings: Vec<str>) -> str needs { std.sys.Fs } {
     if cfg.cover_image.is_empty() {
         return ""
     }

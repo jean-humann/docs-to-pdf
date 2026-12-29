@@ -25,7 +25,8 @@ priv struct CompiledSvgRule {
     compounds: Vec<SvgCompound>
     combinators: Vec<SvgCombinator>
     declarations: str
-    pure_class: str // non-empty when rule is a single `.cls` selector
+    index_class: str // rightmost compound's first class for O(1) indexing
+    is_pure_class: bool
 }
 
 pub struct SvgRuleSet {
@@ -39,36 +40,6 @@ pub struct SvgElemFrame {
     pub id_val: str
     pub class_val: str
     pub emitted_as_g: bool
-}
-
-/// Strips `/* ... */` CSS comments from a `<style>` body.
-priv fn strip_css_comments(raw: str) -> str {
-    if !raw.contains("/*") {
-        return raw.clone()
-    }
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let n = raw.len()
-    let i = 0u64
-    let run_start = 0u64
-    while i < n {
-        if i + 1 < n && raw.byte(i) == '/' && raw.byte(i + 1) == '*' {
-            if i > run_start {
-                out.push_str(raw[run_start..i])
-            }
-            i += 2
-            while i + 1 < n && !(raw.byte(i) == '*' && raw.byte(i + 1) == '/') {
-                i += 1
-            }
-            i = if i + 1 < n { i + 2 } else { n }
-            run_start = i
-        } else {
-            i += 1
-        }
-    }
-    if run_start < n {
-        out.push_str(raw[run_start..n])
-    }
-    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn parse_svg_compound(raw: str) -> SvgCompound {
@@ -130,8 +101,8 @@ priv fn compile_svg_rule(raw_sel: str, declarations: str) -> Option<CompiledSvgR
     if sel.is_empty() {
         return .None
     }
-    // Never inline dark-mode SVG rules onto light PDF pages
-    if contains_ascii_ci(sel, "dark") || contains_ascii_ci(sel, "prefers-color-scheme") {
+    // Never inline dark-mode SVG rules onto light PDF pages (without false-positiving on `.dark-blue`)
+    if selector_branch_is_dark(sel, 0, sel.len()) || contains_ascii_ci(sel, "prefers-color-scheme") {
         return .None
     }
     let parts: Vec<str> = []
@@ -185,26 +156,33 @@ priv fn compile_svg_rule(raw_sel: str, declarations: str) -> Option<CompiledSvgR
         compounds.push(move c)
     }
 
-    let pure_class = if compounds.len() == 1
-        && compounds[0].tag_lower.is_empty()
-        && compounds[0].id_val.is_empty()
-        && compounds[0].classes.len() == 1
-    {
-        compounds[0].classes[0].clone()
+    let last_c = compounds[compounds.len() - 1]
+    let index_class = if !last_c.classes.is_empty() {
+        last_c.classes[0].clone()
     } else {
         ""
     }
+    let is_pure_class = compounds.len() == 1
+        && last_c.tag_lower.is_empty()
+        && last_c.id_val.is_empty()
+        && last_c.classes.len() == 1
 
     .Some(CompiledSvgRule {
         compounds: move compounds
         combinators: move combs
         declarations: declarations.clone()
-        pure_class
+        index_class
+        is_pure_class
     })
 }
 
 priv fn parse_svg_style_rules(css_raw: str, mut rules: Vec<CompiledSvgRule>) {
-    let css = strip_css_comments(css_raw)
+    let cleaned = css_raw
+        .replace("<![CDATA[", "")
+        .replace("]]>", "")
+        .replace("<!--", "")
+        .replace("-->", "")
+    let css = strip_css_comments_str(cleaned)
     let n = css.len()
     let pos = 0u64
 
@@ -212,7 +190,12 @@ priv fn parse_svg_style_rules(css_raw: str, mut rules: Vec<CompiledSvgRule>) {
         let open_brace = n
         let k = pos
         while k < n {
-            if css.byte(k) == '{' {
+            let b = css.byte(k)
+            if b == '"' || b == '\'' {
+                k = skip_css_string(css, k, n)
+                continue
+            }
+            if b == '{' {
                 open_brace = k
                 break
             }
@@ -228,6 +211,10 @@ priv fn parse_svg_style_rules(css_raw: str, mut rules: Vec<CompiledSvgRule>) {
         let j = open_brace + 1
         while j < n {
             let b = css.byte(j)
+            if b == '"' || b == '\'' {
+                j = skip_css_string(css, j, n)
+                continue
+            }
             if b == '{' {
                 depth += 1
             } else if b == '}' {
@@ -267,8 +254,8 @@ priv fn build_svg_rule_set(move rules: Vec<CompiledSvgRule>) -> SvgRuleSet {
     let by_class = Map.new<str, Vec<u64>>()
     let generic_indices: Vec<u64> = []
     for idx in 0..rules.len() {
-        if !rules[idx].pure_class.is_empty() {
-            let key = rules[idx].pure_class.clone()
+        if !rules[idx].index_class.is_empty() {
+            let key = rules[idx].index_class.clone()
             let list: Vec<u64> = by_class.remove(key) ?? []
             list.push(idx)
             by_class.insert(key, move list)
@@ -356,6 +343,14 @@ pub fn extract_svg_styles(svg: str) -> (SvgRuleSet, Option<str>) {
     let run_start = 0u64
 
     while pos < n {
+        if svg.byte(pos) == '<' && matches_ascii_at(svg, pos, "<!--") {
+            let end_c = pos + 4
+            while end_c + 3 <= n && !matches_ascii_at(svg, end_c, "-->") {
+                end_c += 1
+            }
+            pos = if end_c + 3 <= n { end_c + 3 } else { n }
+            continue
+        }
         if svg.byte(pos) == '<' && matches_ascii_at(svg, pos, "<style") {
             let after = if pos + 6 < n { svg.byte(pos + 6) } else { '>' }
             if after == '>' || is_ascii_ws(after) {
@@ -435,7 +430,9 @@ pub fn collect_matching_svg_css(rule_set: SvgRuleSet, stack: [SvgElemFrame], ele
                 let tok = elem.class_val[start..p]
                 if rule_set.by_class.get_view(tok) is .Some(idxs) {
                     for ri in idxs {
-                        matched_indices.push(ri)
+                        if rule_set.rules[ri].is_pure_class || svg_rule_matches_stack(rule_set.rules[ri], stack, elem) {
+                            matched_indices.push(ri)
+                        }
                     }
                 }
             }

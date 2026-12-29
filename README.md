@@ -2,15 +2,15 @@
 
 A **100% pure-Blood** documentation-to-PDF 1.7 CLI generator powered by **[bloodpdf](https://github.com/ilyasakin/bloodpdf)** (`caps: []`, zero `unsafe`, deterministic PDF 1.7) — shipped both as **standalone native binaries** and as a **zero-dependency npm package** (`docs-to-pdf`) for seamless continuity with v1.
 
-Replaces the entire Node.js + TypeScript + Puppeteer + Headless Chromium + `pdf-lib` + Express stack (~1.74 GB runtime) with a **single 5.6 MB native binary** (including pure-Blood `bloodpdf v1.2.3`, `image`, and `mermaid`, all at `caps: []`) that crawls any documentation site (Docusaurus, VitePress, MkDocs Material, Starlight, Sphinx, plain HTML — or reads local static builds directly from disk) and renders publication-grade PDFs in **milliseconds**.
+Replaces the entire Node.js + TypeScript + Puppeteer + Headless Chromium + `pdf-lib` + Express stack (~1.74 GB runtime) with a **single ~5.9 MB native binary** (including pure-Blood `bloodpdf v1.2.3`, `image`, and `mermaid`, all at `caps: []`) that crawls any documentation site (Docusaurus, VitePress, MkDocs Material / FastAPI, Astro Starlight, Sphinx, mdBook, Nextra v4, Fumadocs, plain HTML — or reads local static builds directly from disk) and renders publication-grade PDFs in **milliseconds**.
 
-See **[AVANT_APRES.md](AVANT_APRES.md)** for the full measured Before vs After benchmark and side-by-side visual comparison against `v1.4.0` (`master`).
+See **[AVANT_APRES.md](https://github.com/jean-humann/docs-to-pdf/blob/master/AVANT_APRES.md)** for the full measured Before vs After benchmark and side-by-side visual comparison against `v1.4.0` (`master`).
 
 ## Highlights
 
-- **Single 5.6 MB standalone native binary + 9 KB zero-dependency npm wrapper** — zero Chromium, zero Puppeteer, zero `node_modules` bloat.
-- **High-throughput pure-Blood networking & parallel sidebar prefetch** — 5-minute DNS `HostCache`, exponential-backoff HTTP retry (`http.Client.Retry`), tuned HTTP/1.1+2 keep-alive connection pool (`16` idle/host), parallel Wave 1 seed & speculative sidebar prefetch (crawling 10 live HTTPS pages in ~1.5 s instead of `10 × RTT`), and unified Wave 2 asset hydration.
-- **End-to-end streaming & ultra-low memory (~14–17 MiB RSS)** — flat arena HTML5 DOM (`bloodpdf v1.2.3`), single-pass CSS sanitization + accent detection, incremental per-page DOM release, and 64 KiB UTF-8-aligned streaming straight into `bloodpdf.StreamingRenderer` (40 local pages rendered in ~23–32 ms at ~16 MiB peak RSS; 1,000-row table in 27 ms at 14 MiB RSS).
+- **Single ~5.9 MB standalone native binary + 9 KB zero-dependency npm wrapper** — zero Chromium, zero Puppeteer, zero `node_modules` bloat.
+- **High-throughput pure-Blood networking & parallel sidebar prefetch** — 5-minute DNS `HostCache`, exponential-backoff HTTP retry (`http.Client.Retry`), tuned HTTP/1.1+2 keep-alive connection pool (`16` idle/host), parallel Wave 1 seed & speculative sidebar prefetch (crawling 10 live HTTPS pages in ~1.5 s instead of `10 × RTT`), and unified Wave 2 asset hydration (including `<source srcset>`, `data-src`, CSS `url()` assets, and same-origin iframes).
+- **End-to-end streaming, CSS dead-rule tree-shaking & ultra-low memory (~14–17 MiB RSS)** — flat arena HTML5 DOM (`bloodpdf v1.2.3`), `CssUsageFilter` dead-rule tree-shaking cutting shipped site CSS by **40%–74%** and speeding up rendering up to **3.9×**, single-pass CSS sanitization + accent detection, incremental per-page DOM release, and 64 KiB UTF-8-aligned streaming straight into `bloodpdf.StreamingRenderer`.
 - **Native WebP/GIF/BMP/QOI/PPM & Mermaid diagrams (zero FFI, `caps: []`)**:
   - Pure-Blood `pkg/image` natively transcodes WebP, GIF, BMP, QOI, and PPM images (external and inline `data:` URIs) into lossless PNG with a 16M-pixel decompression-bomb cap.
   - Pure-Blood `pkg/mermaid` natively renders unrendered Mermaid blocks (`<pre><code class="language-mermaid">`, `<pre class="mermaid">`, `<div class="mermaid">`) into crisp vector SVG 1.1 flowcharts, sequence, state, pie, and class diagrams.
@@ -20,10 +20,11 @@ See **[AVANT_APRES.md](AVANT_APRES.md)** for the full measured Before vs After b
   - **All standard paper formats** — `A0`, `A1`, `A2`, `A3`, `A4`, `A5`, `A6`, `Letter`, `Legal`, `Tabloid`, `Ledger`.
   - **Full CSS `--pdfMargin` shorthand** — 1, 2, 3, or 4 values (`mm`, `cm`, `in`, `pt`, `px`).
   - **Real `--extractIframes`** — inlines `srcdoc` and same-origin `<iframe src>` content safely in both HTTP and `--docsDir` modes (cross-origin iframes stay blocked).
-- **Publication-grade visual fidelity across frameworks**:
-  - **Generic `--includeSiteCss` engine** — comment-safe & string-safe filter for web-only scrollbar pseudo-elements, auto-extraction of the site's light-mode primary color (`--ifm-*`, `--vp-*`, `--md-*`, `--sl-*`, `--color-primary`, etc.), and generic print-hardening for tables, code blocks, line numbers, dark-mode duplicates, and permalink anchors.
-  - **Pure-Blood SVG `<style>` inliner (`src/svg_prep.blood`)** — resolves internal SVG `<style>` class/id/tag rules, normalizes leading-dot decimals, and synthesizes missing `viewBox` attributes for crisp vector banners and diagrams.
-  - **Inline vector emojis (`src/emoji.blood`)** — renders common documentation emojis as crisp inline vector `<svg>` icons with zero tofu boxes (`□`) while keeping PDF `/Outlines` clean plain text.
+- **100% generic, standards-driven visual fidelity across frameworks (zero framework hardcoding)**:
+  - **Universal CSS4/5 + CSS Nesting engine (`src/css_color.blood`, `src/css_calc.blood`, `src/css_sanitize.blood`)** — lowers `oklch()`, `oklab()`, `hsl()`/`hsla()`, `rgb(... / a)`, `color-mix()`, `calc()` with `var(--*)`, `repeat(auto-fill|auto-fit, minmax(...))`, CSS Nesting (`&` desugaring), `@layer` / `@property`, `@container` / `@supports`, and Tailwind v4 escaped selectors (`\32 xl`, arbitrary values), with dead-rule tree-shaking against the live document DOM.
+  - **Universal `::before` / `::after` icon & content engine (`src/css_icons.blood`)** — resolves `:root` light-mode CSS custom properties (including minified Tailwind v4 `var()` boundaries), evaluates CSS3 specificity + cascade, and materializes `mask-image`, `background` vector SVG icons, and `content: "..."` pseudo-elements (admonitions, package-manager tabs, external-link arrows, terminal dots) with zero framework-specific rules.
+  - **Pure-Blood SVG `<style>` inliner (`src/svg_prep.blood`, `src/svg_style.blood`)** — resolves internal SVG `<style>` class/id/tag rules (including CDO/CDC/CDATA wrappers), normalizes leading-dot decimals and single-quoted attributes, preserves responsive vector banners, and synthesizes intrinsic `viewBox` attributes for crisp vector diagrams.
+  - **Inline vector emojis & monospace glyph fallbacks (`src/emoji.blood`)** — renders documentation emojis as crisp inline vector `<svg>` icons and maps rounded box-drawing / diamond symbols (`╭╮╯╰◇◆`) to universally available monospace glyphs with zero tofu boxes (`□`) while keeping PDF `/Outlines` clean plain text.
   - **Native CSS3 Paged Media via `bloodpdf`** — automatic PDF `/Outlines` bookmarks (`<h1>`–`<h6>`), opt-in `@page` & `@page :first` running headers/footers, clickable cross-page `#anchor` links (`#336`), TrueType UTF-8 font subsetting, and vector SVG cover logos.
 - **Zero-server `--docsDir`** — reads local static builds directly from disk via `std.sys.Fs` (no Express server, no port probing), resolving relative `--coverImage`, `--baseUrl` prefix, local CSS, and local iframes cleanly with 0 warnings.
 - **Capability-enforced security** — `bloodpdf`, `image`, and `mermaid` all declare `caps: []` (mathematically SSRF-impossible rendering & media core), and Blood's `http.Client.Reactor` stays fail-closed (`allow_http: false, allow_private_ips: false`) for public HTTPS sites.
@@ -78,7 +79,7 @@ Requires [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25` (and No
 
 ```sh
 blood pkg fetch
-blood check && blood test && blood lint   # 36 offline Blood tests, 0 lint findings
+blood check && blood test && blood lint   # 44 offline Blood tests, 0 lint findings
 blood build --release -o docs-to-pdf
 npm test                                  # 6 npm wrapper & programmatic API tests
 ```
@@ -162,12 +163,15 @@ src/
 ├── svg_prep.blood           SVG extractor, sanitizer, style inliner, sprite-strip collapser & viewBox synthesizer
 ├── fetch.blood              HTTP/HTTPS client (pkg/http + concurrent execute_all) & direct --docsDir FS
 ├── crawler.blood            Single-parse cached DOM crawler, Wave 1 seed prefetch + Wave 2 asset/CSS/iframe batch
-├── css_sanitize.blood       Comment/string-safe site CSS sanitizer, accent detector & `@page` template builder
+├── css_color.blood          CSS Color 4 & 5 lowering (`oklch`, `oklab`, `hsl`, `rgb / a`, `color-mix`, SVG mask tinting)
+├── css_calc.blood           Constant `calc()` + `var(--*)` evaluator & CSS Grid `repeat(auto-fit/fill)` lowering
+├── css_icons.blood          Universal `:root` variable cascade & `::before`/`::after` vector icon/content engine
+├── css_sanitize.blood       Comment/string-safe site CSS sanitizer, CSS Nesting desugaring, dead-rule tree-shaker & `@page` builder
 ├── print_styles.blood       Shared default print & `--includeSiteCss` print-hardening stylesheets
 ├── document.blood           Cover + TOC + internal PDF link rewriter + demand-driven font analysis
 ├── fonts.blood              Custom `--font` loader + demand-driven system TrueType UTF-8 discovery
 ├── render.blood             Zero-copy owned & `O(1)` streaming bridge to `bloodpdf` (`caps: []` core)
-└── docs_to_pdf_tests.blood  31 offline unit, security, parity & end-to-end PDF 1.7 tests
+└── docs_to_pdf_tests.blood  44 offline unit, security, fidelity & end-to-end PDF 1.7 tests
 tests/npm/wrapper.test.js  6 npm CLI, CommonJS, SHA-256 & API E2E tests
 ```
 

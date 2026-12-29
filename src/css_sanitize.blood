@@ -1,9 +1,28 @@
 namespace docs_to_pdf
 
 // ============================================================================
-// Pure CSS Sanitizer, Print Pruner, Accent Detector & @page Template Engine
-// Single-pass comment/string-safe CSS pruning for static light-mode PDF output.
+// Pure CSS Sanitizer, Tree-Shaker, CSS4/5 Lowering & @page Template Engine
+// Single-pass comment/string-safe CSS lowering & pruning for static light-mode
+// PDF output (caps: [], zero framework hardcoding).
 // ============================================================================
+
+/// Optional DOM usage filter collected during Pass 1 to tree-shake dead site CSS
+/// rules (navbars, sidebars, modals, unused utilities) before lowering and rendering.
+pub struct CssUsageFilter {
+    pub active: bool
+    pub classes: Set<str>
+    pub ids: Set<str>
+    pub tags: Set<str>
+}
+
+pub fn CssUsageFilter.unfiltered() -> CssUsageFilter {
+    CssUsageFilter {
+        active: false
+        classes: Set.new<str>()
+        ids: Set.new<str>()
+        tags: Set.new<str>()
+    }
+}
 
 priv fn extract_template_text(tree: bloodpdf.DomTree, node_id: u32, mut out: std.bytes.Bytes, depth: u64) {
     if depth > 64 {
@@ -150,7 +169,6 @@ priv fn css_quote(s: str) -> str {
             out.push_byte('\\')
             out.push_byte(b)
         } else if b == '<' {
-            // CSS escape for `<` so untrusted strings can never form `</style>` in `<style>`
             out.push_str("\\3c ")
         } else if b == '\n' || b == '\r' || b == 0x0Cu8 || b == 0u8 {
             out.push_byte(' ')
@@ -186,51 +204,10 @@ pub fn build_page_css(cfg: Config, doc_title: str) -> str {
     }
     out.push_str("}\n")
 
-    // Native CSS3 @page :first replaces Puppeteer's double-render + pdf-lib page swap!
     if !cfg.disable_cover && cfg.exclude_cover_page_header_footer {
         out.push_str("@page :first {\n  @top-center { content: none; }\n  @bottom-center { content: none; }\n}\n")
     }
     std.bytes.Bytes.into_str_lossy(move out)
-}
-
-priv fn is_safe_css_color(candidate: str) -> bool {
-    if candidate.is_empty() || candidate.len() > 64 {
-        return false
-    }
-    if candidate.starts_with("#") {
-        let n = candidate.len()
-        if n != 4 && n != 5 && n != 7 && n != 9 {
-            return false
-        }
-        for i in 1..n {
-            if !is_ascii_hex_digit(candidate.byte(i)) {
-                return false
-            }
-        }
-        return true
-    }
-    let lower = std.text.ascii_lower_str(candidate)
-    let open_idx = if lower.starts_with("rgb(") || lower.starts_with("hsl(") {
-        3u64
-    } else if lower.starts_with("rgba(") || lower.starts_with("hsla(") {
-        4u64
-    } else {
-        return false
-    }
-    if !lower.ends_with(")") || lower.len() <= open_idx + 2 {
-        return false
-    }
-    let inner_end = lower.len() - 1
-    for i in (open_idx + 1)..inner_end {
-        let b = lower.byte(i)
-        let ok = (b >= '0' && b <= '9')
-            || (b >= 'a' && b <= 'z')
-            || b == ',' || b == '.' || b == '%' || b == '/' || b == ' ' || b == '-' || b == '+'
-        if !ok {
-            return false
-        }
-    }
-    true
 }
 
 /// Streams `css[start..end]` into `out`, neutralizing case-insensitive `</style` sequences
@@ -263,17 +240,6 @@ priv fn push_style_slice_fast(mut out: std.bytes.Bytes, css: str, start: u64, en
         return
     }
     push_escaped_style_slice(mut out, css, start, end)
-}
-
-/// Neutralizes case-insensitive `</style` sequences so CSS embedded in `<style>...</style>`
-/// can never break out of HTML5 rawtext context.
-pub fn escape_style_rawtext(css: str) -> str {
-    if !contains_ascii_ci(css, "</style") {
-        return css.clone()
-    }
-    let out = std.bytes.Bytes.with_capacity(css.len())
-    push_escaped_style_slice(mut out, css, 0, css.len())
-    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Advances past a CSS `/* ... */` comment starting at `pos` (where `s[pos..pos+2] == "/*"`).
@@ -325,78 +291,6 @@ priv fn skip_balanced_css_block(css: str, open_brace: u64, n: u64) -> u64 {
         p += 1
     }
     p
-}
-
-/// Scans a single light-mode CSS declaration block `css[start..end]` for framework primary
-/// brand/accent CSS custom properties, updating `found` slots in priority order.
-priv fn scan_decl_block_for_accent(css: str, start: u64, end: u64, mut found: Vec<str>) {
-    let needles: Vec<str> = [
-        "--ifm-color-primary:",
-        "--vp-c-brand-1:",
-        "--vp-c-brand:",
-        "--md-primary-fg-color:",
-        "--sl-color-accent:",
-        "--color-primary:",
-        "--brand-color:",
-        "--accent-color:",
-        "--primary-color:",
-    ]
-    let i = start
-    while i < end {
-        let b = css.byte(i)
-        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
-            i = skip_css_comment(css, i, end)
-            continue
-        }
-        if b == '"' || b == '\'' {
-            i = skip_css_string(css, i, end)
-            continue
-        }
-        if b == '-' && i + 1 < end && css.byte(i + 1) == '-' {
-            let at_decl = i == start || {
-                let prev = css.byte(i - 1)
-                prev == '{' || prev == ';' || is_ascii_ws(prev)
-            }
-            if at_decl {
-                let matched_opt: Option<u64> = .None
-                let needle_len = 0u64
-                for p in 0..needles.len() {
-                    if matches_ascii_at(css, i, needles[p]) {
-                        matched_opt = .Some(p)
-                        needle_len = needles[p].len()
-                        break
-                    }
-                }
-                if matched_opt is .Some(matched_idx) {
-                    let val_start = i + needle_len
-                    let val_end = val_start
-                    while val_end < end
-                        && css.byte(val_end) != ';'
-                        && css.byte(val_end) != '}'
-                        && css.byte(val_end) != '!'
-                    {
-                        val_end += 1
-                    }
-                    let candidate = css[val_start..val_end].trim()
-                    if is_safe_css_color(candidate) {
-                        found[matched_idx] = candidate.clone()
-                    }
-                    i = val_end
-                    continue
-                }
-            }
-        }
-        i += 1
-    }
-}
-
-priv fn finalize_accent_color(found: Vec<str>) -> str {
-    for c in found {
-        if !c.is_empty() {
-            return c.clone()
-        }
-    }
-    "#2563eb"
 }
 
 /// Zero-allocation ASCII case-insensitive substring check inside selector slice `hay[start..end]`,
@@ -458,9 +352,10 @@ priv fn statement_should_strip_at_rule(hay: str, start: u64, end: u64) -> bool {
     false
 }
 
-/// Checks if an at-rule block header `hay[start..end]` is a CSS Cascade Layers `@layer ... {`
-/// wrapper whose inner rules should be unwrapped directly into the stylesheet.
-priv fn at_rule_header_is_layer(hay: str, start: u64, end: u64) -> bool {
+/// Checks if an at-rule block header `hay[start..end]` should be unwrapped directly into the
+/// stylesheet (`@layer`, `@supports` for features we lower/support, `@media (prefers-color-scheme: light)`,
+/// or `@container`).
+priv fn at_rule_header_should_unwrap(hay: str, start: u64, end: u64) -> bool {
     let p = start
     while p < end {
         let b = hay.byte(p)
@@ -472,15 +367,47 @@ priv fn at_rule_header_is_layer(hay: str, start: u64, end: u64) -> bool {
             p = skip_css_comment(hay, p, end)
             continue
         }
-        return p + 6 <= end
+        if b != '@' {
+            return false
+        }
+        if p + 6 <= end
             && matches_ascii_at(hay, p, "@layer")
             && (p + 6 == end || is_ascii_ws(hay.byte(p + 6)))
+        {
+            return true
+        }
+        if p + 10 <= end
+            && matches_ascii_at(hay, p, "@container")
+            && (p + 10 == end || is_ascii_ws(hay.byte(p + 10)) || hay.byte(p + 10) == '(')
+        {
+            return true
+        }
+        if p + 9 <= end && matches_ascii_at(hay, p, "@supports") {
+            let is_neg = selector_contains_ascii_ci(hay, p + 9, end, "not ")
+                || selector_contains_ascii_ci(hay, p + 9, end, "not(")
+            if !is_neg {
+                return selector_contains_ascii_ci(hay, p + 9, end, "color-mix(")
+                    || selector_contains_ascii_ci(hay, p + 9, end, "oklch(")
+                    || selector_contains_ascii_ci(hay, p + 9, end, "display:grid")
+                    || selector_contains_ascii_ci(hay, p + 9, end, "display: grid")
+                    || selector_contains_ascii_ci(hay, p + 9, end, "display:flex")
+                    || selector_contains_ascii_ci(hay, p + 9, end, "display: flex")
+            }
+            return false
+        }
+        if p + 6 <= end && matches_ascii_at(hay, p, "@media") {
+            return selector_contains_ascii_ci(hay, p + 6, end, "prefers-color-scheme")
+                && selector_contains_ascii_ci(hay, p + 6, end, "light")
+                && !selector_contains_ascii_ci(hay, p + 6, end, "dark")
+                && !selector_contains_ascii_ci(hay, p + 6, end, "width")
+        }
+        return false
     }
     false
 }
 
 /// Checks if an at-rule header `hay[start..end]` is a CSS `@property --name` declaration,
-/// returning `.Some("--name")` when matched.
+/// stripping comments and returning `.Some("--name")` when matched.
 priv fn extract_at_property_name(hay: str, start: u64, end: u64) -> Option<str> {
     let p = start
     while p < end {
@@ -494,7 +421,7 @@ priv fn extract_at_property_name(hay: str, start: u64, end: u64) -> Option<str> 
             continue
         }
         if p + 9 <= end && matches_ascii_at(hay, p, "@property") {
-            let name = hay[(p + 9)..end].trim()
+            let name = strip_css_comments_str(hay[(p + 9)..end])
             if name.starts_with("--") {
                 return .Some(name)
             }
@@ -505,19 +432,16 @@ priv fn extract_at_property_name(hay: str, start: u64, end: u64) -> Option<str> 
 }
 
 /// Extracts `initial-value` from a `@property { ... }` declaration block, lowering CSS4 colors.
-priv fn extract_at_property_initial_value(css: str, start: u64, end: u64) -> Option<str> {
+priv fn extract_at_property_initial_value(css: str, start: u64, end: u64, root_vars: Map<str, str>) -> Option<str> {
     for (k, v) in parse_css_declarations(css, start, end) {
         if eq_ascii_ci(k, "initial-value") && !v.is_empty() {
-            return .Some(lower_css_colors_in_value(v))
+            return .Some(lower_css_colors_in_value_with_vars(v, root_vars))
         }
     }
     .None
 }
 
-/// Checks if an at-rule header `hay[start..end]` is dead for static light-mode print
-/// (`@font-face`, `@keyframes`, `@-webkit-keyframes`, site-authored `@page` overrides that
-/// would hijack `--pdfMargin`, `@supports (color:color-mix(...))` progressive overrides,
-/// or `@media` targeting dark mode, forced colors, reduced motion, or hover pointers).
+/// Checks if an at-rule header `hay[start..end]` is dead for static light-mode print.
 priv fn at_rule_header_is_dead_for_print(hay: str, start: u64, end: u64) -> bool {
     let p = start
     while p < end {
@@ -541,7 +465,15 @@ priv fn at_rule_header_is_dead_for_print(hay: str, start: u64, end: u64) -> bool
             return true
         }
         if matches_ascii_at(hay, p, "@supports") {
-            return selector_contains_ascii_ci(hay, p, end, "color-mix(")
+            let is_neg = selector_contains_ascii_ci(hay, p + 9, end, "not ")
+                || selector_contains_ascii_ci(hay, p + 9, end, "not(")
+            if is_neg {
+                return selector_contains_ascii_ci(hay, p + 9, end, "color-mix(")
+                    || selector_contains_ascii_ci(hay, p + 9, end, "oklch(")
+                    || selector_contains_ascii_ci(hay, p + 9, end, "display:grid")
+                    || selector_contains_ascii_ci(hay, p + 9, end, "display: grid")
+            }
+            return false
         }
         if matches_ascii_at(hay, p, "@media") {
             return (selector_contains_ascii_ci(hay, p, end, "prefers-color-scheme")
@@ -557,12 +489,12 @@ priv fn at_rule_header_is_dead_for_print(hay: str, start: u64, end: u64) -> bool
 }
 
 /// Checks if a single CSS selector branch `hay[start..end]` contains any browser-UI / non-print
-/// pseudo-element (`::-webkit-*`, `::-moz-*`, `::-ms-*`, `::marker`, `::backdrop`, `::placeholder`,
-/// etc.), interactive-only pseudo-class (`:hover`, `:focus`, `:focus-visible`, `:focus-within`,
-/// `:active`), or explicit dark-theme selector (`[data-theme='dark']`, `:where(.dark ...)`),
-/// properly skipping CSS backslash escapes (`\:`, `\.`, `\32 `) so escaped utility classes
-/// like `.x\:hover\:bg` are never misclassified as pseudo-classes.
+/// pseudo-element, interactive-only pseudo-class, or dark-theme selector (properly skipping
+/// CSS backslash escapes and `:not(...)` negations).
 priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> bool {
+    if selector_branch_is_dark(hay, start, end) {
+        return true
+    }
     let p = start
     while p < end {
         let b = hay.byte(p)
@@ -579,7 +511,6 @@ priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> 
             continue
         }
         if b == ':' && matches_ascii_at(hay, p, ":not(") {
-            // Skip `:not(...)` so `:root:not([data-theme='dark'])` is preserved as light mode!
             let depth = 1u64
             p += 5
             while p < end && depth > 0 {
@@ -593,7 +524,6 @@ priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> 
             continue
         }
         if b == ':' && matches_ascii_at(hay, p, ":where(") {
-            // Drop Tailwind v4 dark-variant `:where(.dark ...)` branches
             let wend = p + 7
             let depth = 1u64
             while wend < end && depth > 0 {
@@ -604,36 +534,18 @@ priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> 
                 else if c == ')' { depth -= 1 }
                 wend += 1
             }
-            if selector_branch_is_dark(hay, p + 7, if wend > 0 { wend - 1 } else { wend }) {
+            let inner_end = if wend > p + 7 && hay.byte(wend - 1) == ')' { wend - 1 } else { wend }
+            if inner_end > p + 7 && selector_branch_is_dark(hay, p + 7, inner_end) {
                 return true
             }
             p = wend
             continue
         }
-        if b == '[' {
-            if matches_ascii_at(hay, p, "[data-theme='dark']")
-                || matches_ascii_at(hay, p, "[data-theme=\"dark\"]")
-                || matches_ascii_at(hay, p, "[data-theme=dark]")
-                || matches_ascii_at(hay, p, "[data-md-color-scheme='slate']")
-                || matches_ascii_at(hay, p, "[data-md-color-scheme=\"slate\"]")
-                || matches_ascii_at(hay, p, "[data-md-color-scheme=slate]")
-            {
-                return true
-            }
-        }
         if b == ':' {
             if p + 1 < end && hay.byte(p + 1) == ':' {
                 let id_start = p + 2
                 let id_end = id_start
-                while id_end < end {
-                    let c = hay.byte(id_end)
-                    let ok = (c >= 'a' && c <= 'z')
-                        || (c >= 'A' && c <= 'Z')
-                        || (c >= '0' && c <= '9')
-                        || c == '-' || c == '_'
-                    if !ok {
-                        break
-                    }
+                while id_end < end && is_css_ident_byte(hay.byte(id_end)) {
                     id_end += 1
                 }
                 if id_end > id_start {
@@ -657,15 +569,7 @@ priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> 
             }
             let id_start = p + 1
             let id_end = id_start
-            while id_end < end {
-                let c = hay.byte(id_end)
-                let ok = (c >= 'a' && c <= 'z')
-                    || (c >= 'A' && c <= 'Z')
-                    || (c >= '0' && c <= '9')
-                    || c == '-' || c == '_'
-                if !ok {
-                    break
-                }
+            while id_end < end && is_css_ident_byte(hay.byte(id_end)) {
                 id_end += 1
             }
             if id_end > id_start {
@@ -685,9 +589,100 @@ priv fn selector_branch_has_non_print_pseudo(hay: str, start: u64, end: u64) -> 
     false
 }
 
+/// Conservatively verifies whether a single selector branch `css[start..end]` can possibly match
+/// any element in the document (tree-shaking unused navbar/sidebar/modal/utility rules).
+/// Always preserves `:root`, `html`, `body`, `*`, `.dtp-*`, and ignores selectors inside `(...)`/`[...]`.
+priv fn selector_branch_matches_usage(css: str, start: u64, end: u64, filter: CssUsageFilter) -> bool {
+    if !filter.active {
+        return true
+    }
+    let p = start
+    let paren_depth = 0u64
+    let bracket_depth = 0u64
+    while p < end {
+        let b = css.byte(p)
+        if b == '/' && p + 1 < end && css.byte(p + 1) == '*' {
+            p = skip_css_comment(css, p, end)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            p = skip_css_string(css, p, end)
+            continue
+        }
+        if b == '(' { paren_depth += 1; p += 1; continue }
+        if b == ')' && paren_depth > 0 { paren_depth -= 1; p += 1; continue }
+        if b == '[' { bracket_depth += 1; p += 1; continue }
+        if b == ']' && bracket_depth > 0 { bracket_depth -= 1; p += 1; continue }
+        if paren_depth > 0 || bracket_depth > 0 {
+            if b == '\\' && p + 1 < end { p += 2; continue }
+            p += 1
+            continue
+        }
+        if b == ':' {
+            // Skip pseudo-class/element identifier
+            p += 1
+            if p < end && css.byte(p) == ':' { p += 1 }
+            while p < end && is_css_ident_byte(css.byte(p)) {
+                p += 1
+            }
+            continue
+        }
+        if b == '.' {
+            let prev_is_digit = p > start && css.byte(p - 1) >= '0' && css.byte(p - 1) <= '9'
+            if !prev_is_digit && p + 1 < end {
+                let (decoded, next_p, _) = scan_css_class_ident(css, p + 1, end)
+                if next_p > p + 1 && !decoded.is_empty() {
+                    if !decoded.starts_with("dtp-") && !filter.classes.contains(decoded) {
+                        return false
+                    }
+                    p = next_p
+                    continue
+                }
+            }
+            p += 1
+            continue
+        }
+        if b == '#' {
+            let (decoded, next_p, _) = scan_css_class_ident(css, p + 1, end)
+            if next_p > p + 1 && !decoded.is_empty() {
+                if !decoded.starts_with("dtp-") && !filter.ids.contains(decoded) {
+                    return false
+                }
+                p = next_p
+                continue
+            }
+            p += 1
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            let prev_ok = p == start || {
+                let prev = css.byte(p - 1)
+                is_ascii_ws(prev) || prev == '>' || prev == '+' || prev == '~' || prev == ','
+            }
+            let tstart = p
+            while p < end && is_css_ident_byte(css.byte(p)) {
+                p += 1
+            }
+            if prev_ok {
+                let tag_l = std.text.ascii_lower_str(css[tstart..p].clone())
+                if tag_l != "html" && tag_l != "body" && !filter.tags.contains(tag_l) {
+                    return false
+                }
+            }
+            continue
+        }
+        if b == '\\' && p + 1 < end {
+            p += 2
+            continue
+        }
+        p += 1
+    }
+    true
+}
+
 /// Emits a selector slice `css[start..end]` into `out`, lowering any backslash-escaped CSS class
 /// selectors (e.g. `.x\:flex`, `.\32 xl\:grid-cols-2`, `.start-0\.5`) into deterministic CSS3
-/// identifiers via `encode_css_class_token` so `bloodpdf` matches Tailwind / CSS-Modules classes.
+/// identifiers via `push_encoded_css_class_token`.
 priv fn push_lowered_selector_slice(
     mut out: std.bytes.Bytes,
     css: str,
@@ -748,9 +743,9 @@ priv fn push_lowered_selector_slice(
     }
 }
 
-/// Filters a comma-separated CSS selector list `css[start..end]`, dropping only the individual
-/// selector branches that contain non-print / interactive / dark-theme selectors while preserving
-/// valid sibling selectors and lowering backslash-escaped utility classes.
+/// Filters a comma-separated CSS selector list `css[start..end]`, dropping non-print,
+/// interactive, dark-theme, and unused (tree-shaken) branches while preserving valid
+/// sibling selectors and lowering backslash-escaped utility classes.
 priv fn emit_filtered_selector_list(
     mut out: std.bytes.Bytes,
     css: str,
@@ -758,9 +753,10 @@ priv fn emit_filtered_selector_list(
     end: u64,
     has_close_style: bool,
     has_backslash: bool,
+    filter: CssUsageFilter,
     mut engine: CssPseudoEngine,
 ) -> bool {
-    if !selector_branch_has_non_print_pseudo(css, start, end) {
+    if !filter.active && !selector_branch_has_non_print_pseudo(css, start, end) {
         push_lowered_selector_slice(mut out, css, start, end, has_close_style, has_backslash, mut engine)
         return true
     }
@@ -786,33 +782,20 @@ priv fn emit_filtered_selector_list(
                 p = skip_css_string(css, p, end)
                 continue
             }
-            if b == '(' {
-                paren_depth += 1
-                p += 1
-                continue
-            }
-            if b == ')' && paren_depth > 0 {
-                paren_depth -= 1
-                p += 1
-                continue
-            }
-            if b == '[' {
-                bracket_depth += 1
-                p += 1
-                continue
-            }
-            if b == ']' && bracket_depth > 0 {
-                bracket_depth -= 1
-                p += 1
-                continue
-            }
+            if b == '(' { paren_depth += 1; p += 1; continue }
+            if b == ')' && paren_depth > 0 { paren_depth -= 1; p += 1; continue }
+            if b == '[' { bracket_depth += 1; p += 1; continue }
+            if b == ']' && bracket_depth > 0 { bracket_depth -= 1; p += 1; continue }
             if b == ',' && paren_depth == 0 && bracket_depth == 0 {
                 at_split = true
             }
         }
         if at_split {
             let trimmed = css[bstart..p].trim()
-            if !trimmed.is_empty() && !selector_branch_has_non_print_pseudo(css, bstart, p) {
+            if !trimmed.is_empty()
+                && !selector_branch_has_non_print_pseudo(css, bstart, p)
+                && selector_branch_matches_usage(css, bstart, p, filter)
+            {
                 if kept > 0 {
                     out.push_byte(',')
                 }
@@ -826,11 +809,39 @@ priv fn emit_filtered_selector_list(
     kept > 0
 }
 
+/// Combines parent selectors with a nested child selector list (CSS Nesting `&` desugaring).
+priv fn flatten_nested_selector(parents: Vec<str>, child_raw: str) -> str {
+    let children = split_css_selector_branches(child_raw, 0, child_raw.len())
+    if parents.is_empty() || children.is_empty() {
+        return child_raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(parents.len() * child_raw.len() + 32)
+    let count = 0u64
+    for par in parents {
+        for ch in children {
+            if count >= 48 {
+                break
+            }
+            if count > 0 {
+                out.push_byte(',')
+            }
+            if ch.contains("&") {
+                out.push_str(ch.replace("&", par))
+            } else {
+                out.push_str(par)
+                out.push_byte(' ')
+                out.push_str(ch)
+            }
+            count += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// Streams a leaf CSS declaration block `css[start..end]` (`{ ... }`) into `out`,
 /// neutralizing `</style` RAWTEXT breakouts, stripping comments, lowering CSS4/5 color
-/// functions (`oklch()`, `oklab()`, `hsl()`, `color-mix()`, CSS4 `rgb(.../...)`), folding
-/// static/`:root`-variable `calc(...)` expressions, lowering responsive `repeat(auto-fill|auto-fit, ...)`
-/// grid tracks, expanding lightningcss-minified `list-style:outside`, and separating adjacent `)var(`.
+/// functions + 4/8-digit hex, folding `calc()`/`min()`/`max()`/`clamp()`, lowering
+/// `repeat(auto-fill|auto-fit, ...)`, expanding `list-style:outside`, and separating `)var(`.
 priv fn push_sanitized_decl_block(
     mut out: std.bytes.Bytes,
     css: str,
@@ -838,6 +849,7 @@ priv fn push_sanitized_decl_block(
     end: u64,
     has_close_style: bool,
     lower_colors: bool,
+    lower_alpha_hex: bool,
     lower_calc: bool,
     lower_auto_grid: bool,
     root_vars: Map<str, str>,
@@ -858,7 +870,7 @@ priv fn push_sanitized_decl_block(
             i = skip_css_string(css, i, end)
             continue
         }
-        if lower_calc && (b == 'c' || b == 'C') {
+        if lower_calc && (b == 'c' || b == 'C' || b == 'm' || b == 'M') {
             if try_lower_css_calc_at(css, start, i, end, root_vars) is .Some((folded, next_pos)) {
                 if i > run_start {
                     push_style_slice_fast(mut out, css, run_start, i, has_close_style)
@@ -870,7 +882,7 @@ priv fn push_sanitized_decl_block(
             }
         }
         if lower_auto_grid && (b == 'r' || b == 'R') {
-            if try_lower_auto_grid_repeat_at(css, start, i, end) is .Some((tracks, next_pos)) {
+            if try_lower_auto_grid_repeat_at_with_vars(css, start, i, end, root_vars) is .Some((tracks, next_pos)) {
                 if i > run_start {
                     push_style_slice_fast(mut out, css, run_start, i, has_close_style)
                 }
@@ -880,14 +892,29 @@ priv fn push_sanitized_decl_block(
                 continue
             }
         }
-        if lower_colors
-            && (b == 'o' || b == 'O' || b == 'c' || b == 'C' || b == 'h' || b == 'H' || b == 'r' || b == 'R')
-        {
-            if try_lower_css_color_fn_at(css, start, i, end) is .Some((rgb, next_pos)) {
+        if lower_alpha_hex && b == '#' {
+            if try_lower_alpha_hex_at(css, start, i, end) is .Some((rgb_c, next_pos)) {
                 if i > run_start {
                     push_style_slice_fast(mut out, css, run_start, i, has_close_style)
                 }
-                out.push_str(format_css_color(rgb))
+                push_formatted_css_color(mut out, rgb_c)
+                i = next_pos
+                run_start = i
+                continue
+            }
+        }
+        if lower_colors
+            && (b == 'o' || b == 'O'
+                || b == 'c' || b == 'C'
+                || b == 'h' || b == 'H'
+                || b == 'r' || b == 'R'
+                || b == 'l' || b == 'L')
+        {
+            if try_lower_css_color_fn_at_with_vars(css, start, i, end, root_vars) is .Some((rgb_c, next_pos)) {
+                if i > run_start {
+                    push_style_slice_fast(mut out, css, run_start, i, has_close_style)
+                }
+                push_formatted_css_color(mut out, rgb_c)
                 i = next_pos
                 run_start = i
                 continue
@@ -942,10 +969,50 @@ priv fn push_sanitized_decl_block(
     }
 }
 
+/// Lowers CSS4/5 colors, `calc()`/`min()`/`max()`/`clamp()`, and Shiki dual-theme `--shiki-light`
+/// tokens inside an inline HTML `style="..."` attribute value.
+pub fn lower_inline_style_value(raw: str, root_vars: Map<str, str>) -> str {
+    let n = raw.len()
+    if n < 5 {
+        return raw.clone()
+    }
+    let has_shiki_light = contains_ascii_ci(raw, "--shiki-light:")
+    let has_paren = raw.contains("(")
+    let has_hash = raw.contains("#")
+    if !has_paren && !has_hash && !has_shiki_light {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 24)
+    push_sanitized_decl_block(
+        mut out, raw, 0, n, false, has_paren, has_hash, has_paren, false, root_vars,
+    )
+    if has_shiki_light {
+        // If Shiki emits `--shiki-light:#color;--shiki-dark:...` without explicit `color:`,
+        // materialize `color:` so light-mode syntax highlighting renders even without site CSS.
+        let has_explicit_color = false
+        let shiki_val = ""
+        let decls = parse_css_declarations(raw, 0, n)
+        for (k, v) in decls {
+            if eq_ascii_ci(k, "color") {
+                has_explicit_color = true
+            } else if eq_ascii_ci(k, "--shiki-light") {
+                shiki_val = v.clone()
+            }
+        }
+        if !has_explicit_color && !shiki_val.is_empty() {
+            if !out.is_empty() && out.view_of()[out.len() - 1] != ';' {
+                out.push_byte(';')
+            }
+            out.push_str("color:")
+            out.push_str(lower_css_colors_in_value_with_vars(shiki_val, root_vars))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// Returns true if a CSS declaration block `css[start..end]` uses `mask-image` / `-webkit-mask-image`
-/// OR uses `background`/`background-image` with an SVG icon (`image/svg+xml` or `var(--icon)`),
-/// which our `CssPseudoEngine` materializes into real inline `<svg>` elements so the browser/PDF
-/// engine should not draw a phantom empty/unmasked pseudo-box next to it.
+/// or an SVG data URI (`data:image/svg+xml` quoted or unquoted) or `var(--icon*)`, which
+/// `CssPseudoEngine` materializes into real inline `<svg>` elements.
 priv fn decl_block_is_css_icon_pseudo(css: str, start: u64, end: u64) -> bool {
     let i = start
     while i < end {
@@ -960,6 +1027,9 @@ priv fn decl_block_is_css_icon_pseudo(css: str, start: u64, end: u64) -> bool {
             }
             i = skip_css_string(css, i, end)
             continue
+        }
+        if (b == 'd' || b == 'D') && matches_ascii_at(css, i, "data:image/svg+xml") {
+            return true
         }
         if b == 'm' || b == 'M' || b == '-' {
             let at_prop_start = i == start || {
@@ -1013,56 +1083,204 @@ pub fn selector_targets_pseudo_content(css: str, start: u64, end: u64) -> bool {
     false
 }
 
-/// Returns true if a CSS selector slice targets `:before` or `::before` outside escapes/strings.
-priv fn selector_targets_before(css: str, start: u64, end: u64) -> bool {
-    let i = start
-    while i < end {
+/// Fast single-pass pre-scan over `css` to populate light-mode `:root` and `@property` custom
+/// properties BEFORE lowering rules (resolving forward-referenced variables inside `color-mix()`,
+/// `hsl()`, `rgb()`, and `calc()` across multiple stylesheets) and detect if SVG icons exist.
+priv fn prescan_root_vars(css: str, mut engine: CssPseudoEngine) -> bool {
+    let n = css.len()
+    let has_svg = false
+    let i = 0u64
+    let seg_start = 0u64
+    let seen_at = false
+    while i < n {
         let b = css.byte(i)
-        if b == '\\' && i + 1 < end {
-            i += 2
-            continue
-        }
-        if b == '/' && i + 1 < end && css.byte(i + 1) == '*' {
-            i = skip_css_comment(css, i, end)
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if b == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            i = skip_css_comment(css, i, n)
             continue
         }
         if b == '"' || b == '\'' {
-            i = skip_css_string(css, i, end)
+            if !has_svg && matches_ascii_at(css, i + 1, "data:image/svg+xml") {
+                has_svg = true
+            }
+            i = skip_css_string(css, i, n)
             continue
         }
-        if b == ':' {
-            let p = if i + 1 < end && css.byte(i + 1) == ':' { i + 2 } else { i + 1 }
-            if matches_ascii_at(css, p, "before") {
-                return true
+        if !has_svg && (b == 'd' || b == 'D') && matches_ascii_at(css, i, "data:image/svg+xml") {
+            has_svg = true
+        }
+        if b == '@' {
+            seen_at = true
+        }
+        if b == '{' {
+            if seen_at && at_rule_header_is_dead_for_print(css, seg_start, i) {
+                i = skip_balanced_css_block(css, i, n)
+                seg_start = i
+                seen_at = false
+                continue
             }
+            if seen_at && at_rule_header_should_unwrap(css, seg_start, i) {
+                i += 1
+                seg_start = i
+                seen_at = false
+                continue
+            }
+            let j = i + 1
+            let has_nested = false
+            let has_prop = false
+            while j < n {
+                let c = css.byte(j)
+                if c == '/' && j + 1 < n && css.byte(j + 1) == '*' {
+                    j = skip_css_comment(css, j, n)
+                    continue
+                }
+                if c == '"' || c == '\'' {
+                    if !has_svg && matches_ascii_at(css, j + 1, "data:image/svg+xml") {
+                        has_svg = true
+                    }
+                    j = skip_css_string(css, j, n)
+                    continue
+                }
+                if !has_svg && (c == 'd' || c == 'D') && matches_ascii_at(css, j, "data:image/svg+xml") {
+                    has_svg = true
+                }
+                if c == '-' && j + 1 < n && css.byte(j + 1) == '-' {
+                    let prev = css.byte(j - 1)
+                    if prev == '{' || prev == ';' || is_ascii_ws(prev) {
+                        has_prop = true
+                    }
+                }
+                if c == '{' { has_nested = true; break }
+                if c == '}' { break }
+                j += 1
+            }
+            if !has_nested && j < n && css.byte(j) == '}' {
+                if seen_at {
+                    if extract_at_property_name(css, seg_start, i) is .Some(prop_name) {
+                        if extract_at_property_initial_value(css, i + 1, j, engine.root_vars) is .Some(init_val) {
+                            CssPseudoEngine.insert_root_var(mut engine, prop_name, init_val, 0u8)
+                        }
+                    }
+                } else if has_prop {
+                    record_root_vars_from_rule(mut engine, css, seg_start, i, css, i + 1, j)
+                }
+                i = j + 1
+                seg_start = i
+                seen_at = false
+                continue
+            }
+            i += 1
+            seg_start = i
+            seen_at = false
+            continue
+        }
+        if b == ';' || b == '}' {
+            i += 1
+            seg_start = i
+            seen_at = false
+            continue
         }
         i += 1
     }
-    false
+    has_svg
 }
 
 @derive(Copy, Eq)
 priv enum CssBlockKind {
     Normal
-    DarkScope
-    LayerUnwrap
+    Unwrap
+    StyleNest
 }
 
-/// Single-pass streaming site-CSS lowering engine:
-///   - Unwraps CSS Cascade Layers (`@layer name { ... }`) and strips `@layer a, b;` statements.
-///   - Lowers CSS `@property --name { initial-value: ... }` defaults to `:root` declarations.
-///   - Lowers CSS4/CSS5 color functions (`oklch()`, `oklab()`, `hsl()`, `color-mix()`, `rgb(.../...)`).
-///   - Lowers backslash-escaped CSS class selectors (`.x\:flex`, `.\32 xl\:grid-cols-2`, `.start-0\.5`)
-///     to deterministic CSS3 identifiers matching the HTML reserializer.
-///   - Strips dead print at-rules (`@font-face`, `@keyframes`, site `@page`, dark/hover/forced-colors/
-///     reduced-motion `@media`, `@supports (color:color-mix(...))`), non-print/interactive/dark selectors,
-///     unrenderable CSS icon pseudo-element rules, comments, and `@import`.
-///   - Feeds light-mode `:root` custom properties and `:before`/`::before` rules into `engine`.
-///   - Detects and returns the primary brand accent color (default `"#2563eb"`).
-pub fn push_sanitized_site_css_with_engine(
+/// Scans a leaf declaration block `css[i+1..j]` once to precisely determine which transforms are needed.
+@derive(Copy)
+priv struct DeclScanFlags {
+    has_nested: bool
+    end_pos: u64
+    has_custom_prop: bool
+    needs_fixup: bool
+    has_color_fn: bool
+    has_alpha_hex: bool
+    has_calc: bool
+    has_auto_grid: bool
+}
+
+priv fn scan_leaf_decl_block(css: str, open_brace: u64, n: u64) -> DeclScanFlags {
+    let j = open_brace + 1
+    let has_nested = false
+    let has_custom_prop = false
+    let needs_fixup = false
+    let has_color_fn = false
+    let has_alpha_hex = false
+    let has_calc = false
+    let has_auto_grid = false
+    while j < n {
+        let c = css.byte(j)
+        if c == '/' && j + 1 < n && css.byte(j + 1) == '*' {
+            needs_fixup = true
+            j = skip_css_comment(css, j, n)
+            continue
+        }
+        if c == '"' || c == '\'' {
+            j = skip_css_string(css, j, n)
+            continue
+        }
+        if c == '{' {
+            has_nested = true
+            break
+        }
+        if c == '}' {
+            break
+        }
+        if c == '-' && j + 1 < n && css.byte(j + 1) == '-' {
+            let prev = css.byte(j - 1)
+            if prev == '{' || prev == ';' || is_ascii_ws(prev) {
+                has_custom_prop = true
+            }
+        } else if c == '(' && j > open_brace + 1 {
+            let prev = css.byte(j - 1)
+            let pl = if prev >= 'A' && prev <= 'Z' { prev + 32u8 } else { prev }
+            if pl == 'h' || pl == 'b' || pl == 'x' || pl == 'l' || pl == 'a' || pl == 'k' {
+                has_color_fn = true
+            }
+            if pl == 'c' || pl == 'n' || pl == 'x' || pl == 'p' {
+                has_calc = true
+            }
+            if pl == 't' {
+                has_auto_grid = true
+            }
+        } else if c == '#' && j + 4 < n {
+            if is_ascii_hex_digit(css.byte(j + 1)) && is_ascii_hex_digit(css.byte(j + 4)) {
+                has_alpha_hex = true
+            }
+        } else if c == ')' && j + 1 < n {
+            let nx = css.byte(j + 1)
+            if (nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') || (nx >= '0' && nx <= '9') || nx == '#' {
+                needs_fixup = true
+            }
+        } else if (c == 'l' || c == 'L') && j + 11 < n && css.byte(j + 4) == '-' && matches_ascii_at(css, j, "list-style:") {
+            needs_fixup = true
+        }
+        j += 1
+    }
+    DeclScanFlags {
+        has_nested
+        end_pos: j
+        has_custom_prop
+        needs_fixup
+        has_color_fn
+        has_alpha_hex
+        has_calc
+        has_auto_grid
+    }
+}
+
+/// Core streaming site-CSS lowering + tree-shaking engine with CSS Nesting desugaring.
+pub fn push_sanitized_site_css_filtered(
     mut out: std.bytes.Bytes,
     css: str,
     mut engine: CssPseudoEngine,
+    filter: CssUsageFilter,
 ) -> str {
     let n = css.len()
     if n == 0 {
@@ -1071,17 +1289,10 @@ pub fn push_sanitized_site_css_with_engine(
     }
     engine.has_site_css = true
     let has_close_style = contains_ascii_ci(css, "</style")
-    let css_has_modern_color = contains_ascii_ci(css, "oklch(")
-        || contains_ascii_ci(css, "oklab(")
-        || contains_ascii_ci(css, "color-mix(")
-        || contains_ascii_ci(css, "hsl(")
-        || contains_ascii_ci(css, "hsla(")
-        || (contains_ascii_ci(css, "rgb(") && css.contains("/"))
-    let css_has_calc = contains_ascii_ci(css, "calc(")
-    let css_has_auto_grid = contains_ascii_ci(css, "auto-fill") || contains_ascii_ci(css, "auto-fit")
-    let accent_found: Vec<str> = ["", "", "", "", "", "", "", "", ""]
+    let css_has_svg_data_uri = prescan_root_vars(css, mut engine)
+
     let block_stack: Vec<CssBlockKind> = []
-    let dark_depth = 0u64
+    let nest_stack: Vec<Vec<str>> = []
     let i = 0u64
     let seg_start = 0u64
     let seen_colon = false
@@ -1126,8 +1337,8 @@ pub fn push_sanitized_site_css_with_engine(
                 seen_backslash = false
                 continue
             }
-            if seen_at && at_rule_header_is_layer(css, seg_start, i) {
-                block_stack.push(CssBlockKind.LayerUnwrap)
+            if seen_at && at_rule_header_should_unwrap(css, seg_start, i) {
+                block_stack.push(CssBlockKind.Unwrap)
                 i += 1
                 seg_start = i
                 seen_colon = false
@@ -1136,56 +1347,21 @@ pub fn push_sanitized_site_css_with_engine(
                 seen_backslash = false
                 continue
             }
-            let j = i + 1
-            let has_nested = false
-            let decl_needs_fixup = false
-            let decl_has_custom_prop = false
-            let decl_has_paren = false
-            while j < n {
-                let c = css.byte(j)
-                if c == '/' && j + 1 < n && css.byte(j + 1) == '*' {
-                    decl_needs_fixup = true
-                    j = skip_css_comment(css, j, n)
-                    continue
-                }
-                if c == '"' || c == '\'' {
-                    j = skip_css_string(css, j, n)
-                    continue
-                }
-                if c == ')' || c == 'l' || c == 'L' {
-                    decl_needs_fixup = true
-                }
-                if c == '-' && j + 1 < n && css.byte(j + 1) == '-' {
-                    decl_has_custom_prop = true
-                }
-                if c == '(' {
-                    decl_has_paren = true
-                }
-                if c == '{' {
-                    has_nested = true
-                    break
-                }
-                if c == '}' {
-                    break
-                }
-                j += 1
-            }
 
-            if !has_nested && j < n && css.byte(j) == '}' {
-                // Lower CSS `@property --name { ... initial-value: val; }` into `:root` defaults
+            let scan = scan_leaf_decl_block(css, i, n)
+            let j = scan.end_pos
+
+            if !scan.has_nested && j < n && css.byte(j) == '}' {
+                // Lower CSS `@property --name { initial-value: val; }` into `:root` defaults
                 if seen_at {
                     if extract_at_property_name(css, seg_start, i) is .Some(prop_name) {
-                        if dark_depth == 0 {
-                            if extract_at_property_initial_value(css, i + 1, j) is .Some(init_val) {
-                                if !engine.root_vars.contains(prop_name) {
-                                    out.push_str(":root{")
-                                    out.push_str(prop_name)
-                                    out.push_byte(':')
-                                    push_style_slice_fast(mut out, init_val, 0, init_val.len(), has_close_style)
-                                    out.push_byte('}')
-                                    CssPseudoEngine.insert_root_var(mut engine, prop_name, init_val, 0u8)
-                                }
-                            }
+                        if extract_at_property_initial_value(css, i + 1, j, engine.root_vars) is .Some(init_val) {
+                            out.push_str(":root{")
+                            out.push_str(prop_name)
+                            out.push_byte(':')
+                            push_style_slice_fast(mut out, init_val, 0, init_val.len(), has_close_style)
+                            out.push_byte('}')
+                            CssPseudoEngine.insert_root_var(mut engine, prop_name, init_val, 0u8)
                         }
                         i = j + 1
                         seg_start = i
@@ -1197,42 +1373,53 @@ pub fn push_sanitized_site_css_with_engine(
                     }
                 }
 
-                if dark_depth == 0 {
-                    if decl_has_custom_prop {
-                        record_root_vars_from_rule(mut engine, css, seg_start, i, i + 1, j)
-                    }
-                    if seen_colon && selector_targets_before(css, seg_start, i) {
-                        record_before_rule(mut engine, css, seg_start, i, i + 1, j)
-                    }
+                // Resolve effective selector (flattening if inside a CSS Nesting block)
+                let eff_sel = if !nest_stack.is_empty() && !seen_at {
+                    let parents = nest_stack[nest_stack.len() - 1]
+                    flatten_nested_selector(parents, strip_css_comments_str(css[seg_start..i]))
+                } else {
+                    ""
+                }
+                let use_eff = !eff_sel.is_empty()
+                let sel_src: view str = if use_eff { eff_sel } else { css }
+                let s_start = if use_eff { 0u64 } else { seg_start }
+                let s_end = if use_eff { eff_sel.len() } else { i }
+                let eff_has_colon = seen_colon || (use_eff && eff_sel.contains(":"))
+                let eff_has_bracket = seen_bracket || (use_eff && eff_sel.contains("["))
+                let eff_has_bs = seen_backslash || (use_eff && eff_sel.contains("\\"))
+
+                if scan.has_custom_prop {
+                    record_root_vars_from_rule(mut engine, sel_src, s_start, s_end, css, i + 1, j)
+                }
+                if css_has_svg_data_uri && eff_has_colon && selector_targets_pseudo_content(sel_src, s_start, s_end) {
+                    record_pseudo_rule(mut engine, sel_src, s_start, s_end, css, i + 1, j)
                 }
 
-                let is_icon_pseudo = seen_colon
-                    && selector_targets_pseudo_content(css, seg_start, i)
+                let is_icon_pseudo = eff_has_colon
+                    && selector_targets_pseudo_content(sel_src, s_start, s_end)
                     && decl_block_is_css_icon_pseudo(css, i, j + 1)
                 if !is_icon_pseudo {
-                    let kept_sel = if seen_colon || seen_bracket || seen_backslash {
+                    let kept_sel = if eff_has_colon || eff_has_bracket || eff_has_bs || filter.active {
                         emit_filtered_selector_list(
-                            mut out, css, seg_start, i, has_close_style, seen_backslash, mut engine,
+                            mut out, sel_src, s_start, s_end, has_close_style, eff_has_bs, filter, mut engine,
                         )
                     } else {
-                        push_style_slice_fast(mut out, css, seg_start, i, has_close_style)
+                        push_style_slice_fast(mut out, sel_src, s_start, s_end, has_close_style)
                         true
                     }
                     if kept_sel {
-                        if decl_has_custom_prop
-                            && dark_depth == 0
-                            && !selector_branch_is_dark(css, seg_start, i)
-                            && !selector_contains_ascii_ci(css, seg_start, i, "data-md-color-primary")
-                            && !selector_contains_ascii_ci(css, seg_start, i, "data-md-color-accent")
-                        {
-                            scan_decl_block_for_accent(css, i + 1, j, mut accent_found)
-                        }
-                        let do_color = css_has_modern_color && decl_has_paren
-                        let do_calc = css_has_calc && decl_has_paren
-                        let do_grid = css_has_auto_grid && decl_has_paren
-                        if decl_needs_fixup || do_color || do_calc || do_grid {
+                        if scan.needs_fixup || scan.has_color_fn || scan.has_alpha_hex || scan.has_calc || scan.has_auto_grid {
                             push_sanitized_decl_block(
-                                mut out, css, i, j + 1, has_close_style, do_color, do_calc, do_grid, engine.root_vars,
+                                mut out,
+                                css,
+                                i,
+                                j + 1,
+                                has_close_style,
+                                scan.has_color_fn,
+                                scan.has_alpha_hex,
+                                scan.has_calc,
+                                scan.has_auto_grid,
+                                engine.root_vars,
                             )
                         } else {
                             push_style_slice_fast(mut out, css, i, j + 1, has_close_style)
@@ -1247,13 +1434,49 @@ pub fn push_sanitized_site_css_with_engine(
                 seen_backslash = false
                 continue
             } else {
-                let is_dark_scope = dark_depth == 0 && selector_branch_is_dark(css, seg_start, i)
-                if is_dark_scope {
-                    block_stack.push(CssBlockKind.DarkScope)
-                    dark_depth += 1
-                } else {
-                    block_stack.push(CssBlockKind.Normal)
+                // Nested block: either an at-rule (`@media (...) { ... }`) or a CSS Nesting style rule!
+                if !seen_at {
+                    // Pure CSS Nesting block: check if all selector branches are dark/non-print -> skip completely!
+                    let raw_parent = strip_css_comments_str(css[seg_start..i])
+                    let raw_branches = split_css_selector_branches(raw_parent, 0, raw_parent.len())
+                    let kept_parents: Vec<str> = []
+                    let cur_parents: Vec<str> = if !nest_stack.is_empty() {
+                        nest_stack[nest_stack.len() - 1].clone()
+                    } else {
+                        []
+                    }
+                    for br in raw_branches {
+                        if !selector_branch_has_non_print_pseudo(br, 0, br.len()) {
+                            if cur_parents.is_empty() {
+                                kept_parents.push(br.clone())
+                            } else {
+                                let flat = flatten_nested_selector(cur_parents, br)
+                                for fb in split_css_selector_branches(flat, 0, flat.len()) {
+                                    kept_parents.push(fb.clone())
+                                }
+                            }
+                        }
+                    }
+                    if kept_parents.is_empty() {
+                        i = skip_balanced_css_block(css, i, n)
+                        seg_start = i
+                        seen_colon = false
+                        seen_bracket = false
+                        seen_at = false
+                        seen_backslash = false
+                        continue
+                    }
+                    block_stack.push(CssBlockKind.StyleNest)
+                    nest_stack.push(move kept_parents)
+                    i += 1
+                    seg_start = i
+                    seen_colon = false
+                    seen_bracket = false
+                    seen_at = false
+                    seen_backslash = false
+                    continue
                 }
+                block_stack.push(CssBlockKind.Normal)
                 push_style_slice_fast(mut out, css, seg_start, i + 1, has_close_style)
                 i += 1
                 seg_start = i
@@ -1266,7 +1489,25 @@ pub fn push_sanitized_site_css_with_engine(
         }
         if b == ';' {
             if !(seen_at && statement_should_strip_at_rule(css, seg_start, i)) {
-                push_style_slice_fast(mut out, css, seg_start, i + 1, has_close_style)
+                if !nest_stack.is_empty() && !seen_at {
+                    // Direct declaration inside a CSS Nesting block: emit flattened as `parent{decl;}`
+                    let decl_slice = css[seg_start..(i + 1)].trim()
+                    if !decl_slice.is_empty() && decl_slice.contains(":") {
+                        let parent_sel = std.text.join(nest_stack[nest_stack.len() - 1], ",")
+                        let pbs = parent_sel.contains("\\")
+                        if emit_filtered_selector_list(
+                            mut out, parent_sel, 0, parent_sel.len(), has_close_style, pbs, filter, mut engine,
+                        ) {
+                            out.push_byte('{')
+                            push_sanitized_decl_block(
+                                mut out, decl_slice, 0, decl_slice.len(), has_close_style, true, true, true, true, engine.root_vars,
+                            )
+                            out.push_byte('}')
+                        }
+                    }
+                } else {
+                    push_style_slice_fast(mut out, css, seg_start, i + 1, has_close_style)
+                }
             }
             i += 1
             seg_start = i
@@ -1278,15 +1519,34 @@ pub fn push_sanitized_site_css_with_engine(
         }
         if b == '}' {
             let emit_close = true
+            let was_style_nest = false
             if !block_stack.is_empty() {
                 let kind = try { block_stack.pop()? } catch { NotFound => CssBlockKind.Normal }
-                if kind == CssBlockKind.DarkScope && dark_depth > 0 {
-                    dark_depth -= 1
-                } else if kind == CssBlockKind.LayerUnwrap {
+                if kind == CssBlockKind.Unwrap {
                     emit_close = false
+                } else if kind == CssBlockKind.StyleNest {
+                    emit_close = false
+                    was_style_nest = true
                 }
             }
-            if emit_close {
+            if was_style_nest {
+                // Flush any trailing declaration without semicolon before closing `}`
+                let tail_decl = css[seg_start..i].trim()
+                if !tail_decl.is_empty() && tail_decl.contains(":") && !nest_stack.is_empty() {
+                    let parent_sel = std.text.join(nest_stack[nest_stack.len() - 1], ",")
+                    let pbs = parent_sel.contains("\\")
+                    if emit_filtered_selector_list(
+                        mut out, parent_sel, 0, parent_sel.len(), has_close_style, pbs, filter, mut engine,
+                    ) {
+                        out.push_byte('{')
+                        push_sanitized_decl_block(
+                            mut out, tail_decl, 0, tail_decl.len(), has_close_style, true, true, true, true, engine.root_vars,
+                        )
+                        out.push_byte('}')
+                    }
+                }
+                let _ = try { nest_stack.pop()? } catch { NotFound => [] }
+            } else if emit_close {
                 push_style_slice_fast(mut out, css, seg_start, i + 1, has_close_style)
             } else if i > seg_start {
                 push_style_slice_fast(mut out, css, seg_start, i, has_close_style)
@@ -1305,5 +1565,5 @@ pub fn push_sanitized_site_css_with_engine(
         push_style_slice_fast(mut out, css, seg_start, n, has_close_style)
     }
     CssPseudoEngine.finalize(mut engine)
-    finalize_accent_color(accent_found)
+    resolve_brand_accent_from_root_vars(engine.root_vars)
 }
