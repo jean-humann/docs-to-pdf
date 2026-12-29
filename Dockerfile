@@ -7,14 +7,13 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    fonts-liberation \
     fonts-dejavu-core \
+    fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /rootfs/usr/share/fonts/truetype/liberation \
                 /rootfs/usr/share/fonts/truetype/dejavu \
                 /rootfs/etc/ssl/certs \
                 /rootfs/work \
-                /rootfs/tmp \
     && find /usr/share/fonts/truetype -type f \
       \( -name 'LiberationSans-Regular.ttf' \
       -o -name 'LiberationSans-Bold.ttf' \
@@ -30,7 +29,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && printf 'hosts: files dns\n' > /rootfs/etc/nsswitch.conf \
     && printf 'nonroot:x:1000:1000:nonroot:/work:/sbin/nologin\n' > /rootfs/etc/passwd \
     && printf 'nonroot:x:1000:\n' > /rootfs/etc/group \
-    && chmod 1777 /rootfs/tmp \
     && chown 1000:1000 /rootfs/work
 
 # Target-architecture glibc source (zero RUN commands -> zero QEMU overhead on multi-arch builds)
